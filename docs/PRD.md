@@ -1,0 +1,272 @@
+# MT5 trading bot — product requirements
+
+Oct 18, 2026 · @Arnold · (Markdown copy of "MT5 trading bot - MacoS.pdf")
+
+A Python trading bot that trades forex majors and crypto on an Exness MT5 demo account, controlled and monitored from a
+web dashboard, all running directly on the MacBook during development.
+
+## Goals and scope
+
+The MVP must prove one thing: a strategy that survives realistic backtesting also behaves the same way on a live Exness
+demo account, under the owner's control.
+
+**MVP goals**
+
+1. Connect a Python bot to MT5 (Exness demo) and place, modify and close orders reliably.
+2. Run one strategy (the quiet-range engine) on 2–3 forex majors plus BTCUSD.
+3. Start every session in Off; the owner switches the bot between Off, Watch, Approve and Auto.
+4. Record every signal, order, fill, mode change and error in a database.
+5. Show live status, open positions, P&L and performance analytics on a dashboard, and let the owner change settings
+   there.
+6. Compare live demo results against the backtest and flag drift.
+
+**Out of scope for the MVP**
+
+- Real-money trading and VPS hosting (Phase 7).
+- A sellable MQL5 Expert Advisor, licensing and a sales website (Phase 8, only if we decide to sell).
+- More than one strategy engine running live.
+- Machine learning models.
+- Mobile app (Telegram alerts cover mobile).
+
+**Success criteria (to confirm — see Open decisions)**
+
+| Metric | Target |
+|---|---|
+| Profit factor (after spread, commission, swap) | ≥ 1.3 |
+| Maximum drawdown | ≤ 15% |
+| Out-of-sample years | Profitable in each |
+| Live demo vs backtest | Win rate and average R within agreed tolerance |
+| Bot uptime during trading windows | No missed sessions due to crashes |
+
+## Architecture
+
+During development everything runs directly on the MacBook, with no virtual machine: MT5 for Mac, the Python bot and
+Docker Desktop.
+
+- **MT5 for Mac (built-in Wine):** MetaTrader 5 terminal logged in to Exness demo; Bridge = Windows Python + MetaTrader5
+  (fallback: EA file bridge).
+- **Python bot engine:** runs natively on macOS, boots in Off; modes, strategy, risk, orders.
+- **Docker Desktop on macOS:** PostgreSQL (trades, configs), Redis (live state, mode), FastAPI (REST + WebSocket),
+  Streamlit (owner dashboard).
+- **External:** Exness demo servers (prices and order fills); Telegram (alerts, approvals, /off).
+
+MT5 for Mac is the Windows terminal running inside its own built-in Wine. The official `MetaTrader5` Python package only
+runs on Windows, so a bridge sits inside that Wine: Windows Python with the package, which the bot on macOS calls over a
+local port (`mt5linux`). If that proves unstable, the fallback is a small MQL5 EA that exchanges order and position
+messages with the bot through files in a shared folder. The database, API and dashboard run in Docker Desktop on the Mac.
+
+The bot talks to MT5 only through `mt5_client.py`, which has three interchangeable adapters chosen by `MT5_BRIDGE` in
+`.env`: `mt5linux` (Mac, primary), `ea_files` (Mac, fallback) and `native` (Windows VPS later). Moving to a VPS changes
+that one setting, not the bot code.
+
+## Bot control
+
+The bot never trades on its own initiative: it boots in Off every time, and only the owner moves it to a mode that
+places orders.
+
+| Mode | Analyses market | Places orders | Use it for |
+|---|---|---|---|
+| Off | No | No | Default on start. Still connected; shows prices and account. |
+| Watch | Yes | No | Logs "paper" signals with entry, SL and TP to compare against what the market did. |
+| Approve | Yes | Only after the owner taps Yes | Each signal goes to the dashboard and Telegram with Yes / No and an expiry (default 60 s). |
+| Auto | Yes | Yes, within risk limits | Only after Watch and Approve results are trusted. |
+
+**Controls available in every mode**
+
+- **Stop:** switch to Off immediately, choosing to leave open trades or close all of them.
+- **Close all:** flatten every position the bot opened (identified by magic number).
+- **Per-strategy and per-symbol switches:** e.g. range engine on EURUSD only.
+- **Mode changes from:** the dashboard (primary) and Telegram commands (`/status`, `/off`, `/watch`, `/approve`,
+  `/auto`, `/closeall`) as backup.
+
+**Automatic fall back to Off** (with an alert) when:
+
+- daily loss limit or max drawdown is hit,
+- the MT5 connection or account login is lost,
+- spread exceeds the per-symbol maximum for longer than a set time,
+- the bot's heartbeat to the database stops, or the reconciler finds positions it cannot explain.
+
+Every mode change is written to the audit log with who changed it, from where, when and why.
+
+## Strategy
+
+The MVP runs one engine: a quiet-hours range strategy, the same public concept Forex Fury describes (range-based, low
+volatility, one hour a day, one pair per account), rebuilt from scratch with our own code and validated on Exness data.
+
+**Baseline quiet-range engine**
+
+1. **Window:** a low-volatility hour per symbol, found from Exness data (not assumed).
+2. **Volatility filter:** trade only when ATR or Bollinger width is below its N-day percentile.
+3. **Range:** high and low of the last N bars before the window.
+4. **Entry:** fade price at the range edge, confirmed by RSI or Bollinger extreme.
+5. **Exit:** TP at range midpoint or opposite edge; SL a fixed ATR multiple beyond the range; time exit when the window
+   closes.
+6. **Guards:** max spread, news blackout, one trade per symbol per day, daily loss kill switch.
+
+All parameters live in a versioned config (YAML in the repo, editable copy in the database) and are tuned per symbol.
+
+**How we beat Forex Fury**
+
+| Forex Fury | Ours |
+|---|---|
+| One strategy, one hour | Engine plug-in design; a trend/breakout engine follows after the MVP |
+| Fixed downloadable set files | Per-broker, per-pair parameters from walk-forward testing |
+| Volatility filter | Plus regime detection and spread-aware entries at rollover |
+| Forex only | Forex plus crypto |
+| Myfxbook widgets | Own dashboard with expectancy, drawdown, slippage, spread cost, drift alerts |
+| Static risk presets | Risk that scales down after drawdown or high volatility |
+
+**Validation before any demo trading**
+
+- Backtest on real ticks with Exness spreads, commission and swap.
+- Walk-forward optimisation; hold out the last 12 months as untouched out-of-sample data.
+- Monte Carlo reshuffle of trades to estimate worst-case drawdown.
+- Stress test on high-impact news days and rollover spread spikes.
+- Benchmark against Forex Fury's public Myfxbook profit factor and drawdown.
+
+## Functional requirements
+
+Seven components, each a separate module with its own tests; IDs (FR-x) are for referencing in Claude Code tasks.
+
+**Bot engine (Python on macOS, reaching MT5 through the bridge)**
+
+- FR-1 Connect to MT5 through the adapter set by MT5_BRIDGE and log in with credentials from `.env`; retry with backoff;
+  expose connection state.
+- FR-2 Discover symbols with `symbols_get()`; read contract specs (`symbol_info`) every session — never hardcode
+  suffixes, lot sizes or tick values.
+- FR-3 Pull candles and ticks per symbol and timeframe; run strategies on each closed candle.
+- FR-4 Strategy plug-in interface: `generate_signal(data, config) -> Signal | None` with side, entry, SL, TP and reason
+  text.
+- FR-5 Mode controller (Off / Watch / Approve / Auto) read from Redis; boots in Off.
+- FR-6 Reconciler: every loop, compare MT5 positions with the database and fix or flag drift.
+- FR-7 Heartbeat to Redis every 5 s.
+
+**Risk manager**
+
+- FR-8 Position size from % risk per trade and SL distance, using symbol tick value.
+- FR-9 Limits: max daily loss, max drawdown, max open trades (per symbol and total), max spread, news blackout, weekend
+  rule for forex, crypto swap check.
+- FR-10 Any breached limit blocks new orders and can force Off.
+
+**Order manager**
+
+- FR-11 Send market orders with SL and TP; magic number per strategy; comment carries signal ID.
+- FR-12 Handle requotes and rejections with bounded retries; log every MT5 return code.
+- FR-13 Break-even and trailing stop rules per strategy; Close all.
+
+**Data layer (PostgreSQL + Redis)**
+
+- FR-14 Tables: `signals`, `orders`, `trades`, `equity_snapshots` (every minute), `strategy_configs` (versioned),
+  `mode_changes`, `audit_log`, `errors`.
+- FR-15 Redis keys for live state (mode, positions, heartbeat) and a pub/sub channel for dashboard updates and approval
+  requests.
+
+**API (FastAPI)**
+
+- FR-16 REST: status, positions, trades (filterable), stats, configs (read, validate, save as new version), mode change,
+  close all, approve/reject signal.
+- FR-17 WebSocket: live prices, positions, P&L, signals, alerts.
+- FR-18 Login with a single owner account (JWT); every write is audited.
+
+**Dashboard (Streamlit for MVP)**
+
+- FR-19 Live page: mode switch, Stop and Close all buttons, heartbeat, open positions, today's P&L, risk budget used,
+  pending approvals.
+- FR-20 Analytics page: equity curve, win rate, profit factor, expectancy, max drawdown, average R, P&L by symbol,
+  session and weekday, spread and slippage cost.
+- FR-21 Journal page: each trade on a price chart with entry, exit and the signal's reason.
+- FR-22 Settings page: edit strategy and risk parameters with validation; show diff against the current version before
+  saving.
+- FR-23 Backtest vs live page: same metrics side by side, with drift flagged.
+
+**Alerts (Telegram)**
+
+- FR-24 Trade opened/closed, approval requests, mode changes, limit breaches, errors, daily summary; accepts the control
+  commands listed under Bot control.
+
+## Non-functional requirements
+
+The bot must fail safe: any failure leaves it in Off with positions protected by their broker-side SL and TP.
+
+- **NFR-1 Fail safe:** every order carries SL and TP at the broker, so a crashed bot or sleeping Mac never leaves a
+  position unprotected.
+- **NFR-2 Recovery:** on restart the bot boots in Off, reconciles with MT5 and reports what it found.
+- **NFR-3 Portability:** all host-specific values (MT5 path, DB URL, credentials) live in `.env`; moving to a Windows VPS
+  requires no code change.
+- **NFR-4 Secrets:** MT5 password, Telegram token and JWT secret never committed; `.env` in `.gitignore`.
+- **NFR-5 Access:** dashboard and API bind to the VM only during development; login required even locally.
+- **NFR-6 Logging:** structured logs (`loguru`, JSON) rotated daily; every MT5 call and return code logged.
+- **NFR-7 Testing:** unit tests for risk sizing, signal logic and order handling; a mock MT5 client so tests run without
+  a terminal.
+- **NFR-8 Time:** all timestamps stored in UTC; dashboard shows Kampala time (UTC+3) and broker server time.
+- **NFR-9 Performance:** strategy evaluation and order send within 2 s of candle close on M5 and higher.
+- **NFR-10 Reproducibility:** each trade records the strategy config version that produced it.
+
+## Workplan
+
+Mac-only plan: everything up to Phase 8 runs directly on the MacBook (MT5 for Mac, Docker Desktop, Python) with no
+virtual machine and no hosting cost; a Windows VPS arrives only with real money in Phase 9.
+
+1. **Decisions and Mac setup** — answer the Open decisions; open the Exness demo MT5 account and log in with MT5 for
+   Mac; enable Algo Trading; install Python 3.11 on the Mac; start PostgreSQL and Redis in Docker Desktop.
+   Gate: demo account logged in on the Mac and `docker compose ps` shows the database running.
+2. **Bridge test (Mac to MT5)** — install Windows Python 3.11, `MetaTrader5` and `mt5linux` inside MT5's built-in Wine;
+   run the bridge server and the connection test from Mac Python. If it is unstable, build the fallback: a small MQL5 EA
+   that exchanges order and position messages with Python through files in a shared folder.
+   Gate: from the Mac, the bot reads the demo balance, opens and closes one 0.01-lot demo trade, and reconnects after
+   MT5 restarts.
+3. **Data and research lab** — export Exness history for the chosen symbols from MT5 for Mac (or pull it through the
+   bridge); find each symbol's quietest hours and rollover spread behaviour.
+   Gate: a ranked list of candidate trading windows per symbol.
+4. **Backtester and baseline** — backtester with real spread, commission and swap; baseline quiet-range engine;
+   benchmark against Forex Fury's public stats. Gate: baseline results on Exness data.
+5. **Make it better** — regime, spread and news filters; adaptive risk; crypto; walk-forward, out-of-sample and Monte
+   Carlo testing. Gate: the strategy meets the success criteria.
+6. **Execution bot** — engine, risk manager, order manager, reconciler, mode controller and Telegram alerts, running on
+   the Mac through the bridge chosen in Phase 2; the bridge server auto-restarts if it dies.
+   Gate: runs a full week in Watch, then Approve, without manual fixes.
+7. **API and dashboard** — FastAPI and Streamlit added to Docker Desktop on the Mac, beside PostgreSQL and Redis.
+   Gate: the owner can monitor and control the bot only from the dashboard.
+8. **Demo forward test** — run in Auto on demo during trading windows; Mac on power and kept awake (`caffeinate -dis`,
+   sleep disabled); compare against backtest. Gate: live demo results within tolerance of the backtest.
+9. **VPS and small live account** — move to a Windows VPS (or Exness's free VPS if eligible); the bot switches from the
+   Mac bridge to the native `MetaTrader5` package by changing one setting in `.env`; go live at minimum size.
+   Gate: live results consistent with demo.
+10. **Product track (only if selling)** — MQL5 EA port (reusing the Phase 2 fallback EA if built), licence keys, set
+    files, verified Myfxbook accounts, legal review.
+11. **Scale** — Next.js dashboard, more engines and symbols, portfolio-level risk.
+
+Fallback if neither bridge works reliably: the Parallels Windows VM setup (Pro edition for Docker), with no change to
+the bot code. Phases 3–5 (research) and 6–7 (building) can overlap: the bot and dashboard can be built in Watch mode
+while the strategy is still being tuned.
+
+## Setup guide (summary)
+
+Setup is done when Python on the Mac prints the Exness demo balance through the bridge and the database is running in
+Docker. See README.md for the commands as implemented in this repo (they differ in two places: Docker ports 5433/6380,
+and the bridge uses plain rpyc because mt5linux 1.x became a container runtime).
+
+## Rules for Claude Code
+
+- Never place orders on a live account; refuse if `account_info().trade_mode` is not demo unless `ALLOW_LIVE=true` is
+  set by the owner.
+- Only `mt5_client.py` imports `MetaTrader5`; everything else uses its interface so tests can mock it.
+- Every order must have SL and TP; risk sizing goes through `risk.py` only.
+- The bot boots in Off; never add code that starts trading without a mode change.
+- Never read, print or commit `.env` values.
+- Each feature ships with pytest tests; run `pytest` before declaring a task done.
+- Timestamps in UTC; config changes create a new version, never overwrite.
+
+## Open decisions
+
+These must be answered before the MVP plan is final.
+
+- [ ] Goal: trade it ourselves, sell it like Forex Fury, or both?
+- [ ] MVP symbols: which 2–3 forex majors plus BTCUSD?
+- [ ] Exness account type: Standard, Raw Spread or Zero (spread vs commission changes the strategy's economics).
+- [ ] Risk limits: risk per trade, max daily loss, max drawdown before the bot switches Off.
+- [ ] Success criteria: confirm or change the targets under Goals and scope.
+- [ ] Bridge: Wine Python (mt5linux) or the EA file bridge, decided by the Phase 2 test; Parallels VM only if both fail.
+- [ ] News calendar source for the blackout filter (free or paid API).
+- [ ] Who receives Telegram alerts and what happens if the Mac is off during a trading window.
+- [ ] Who writes and maintains the code: the owner with Claude Code, a hired developer, or both.

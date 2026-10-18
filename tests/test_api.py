@@ -1,0 +1,151 @@
+"""API -> Redis bus -> bot engine, end to end on the mock broker (FR-16, FR-17, FR-18)."""
+
+import threading
+import time
+
+import fakeredis
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from api.auth import create_token, hash_password
+from api.main import create_app
+from bot.bus import Bus
+from bot.domain import Mode
+from bot.engine import Engine
+from bot.mt5_client import MT5Client
+from db.repo import Repo
+from tests.test_engine import OneShot
+
+
+@pytest.fixture
+def stack(settings, broker, tmp_path):
+    settings = settings.model_copy(update={"owner_password_hash": hash_password("pw"), "owner_username": "owner"})
+    server = fakeredis.FakeServer()
+    bus = Bus(fakeredis.FakeRedis(server=server, decode_responses=True))
+    repo = Repo(f"sqlite:///{tmp_path / 'api.sqlite'}")
+    repo.create_all()
+    eng = Engine(settings, MT5Client(broker, sleep=lambda s: None), repo, bus,
+                 strategies={"quiet_range": OneShot()}, order_sleep=lambda s: None)
+    eng.boot(connect_attempts=1)
+    stop = threading.Event()
+
+    def bot_loop():
+        while not stop.is_set():
+            eng.process_commands()
+            eng.heartbeat()
+            time.sleep(0.02)
+
+    th = threading.Thread(target=bot_loop, daemon=True)
+    th.start()
+    app = create_app(settings, repo, bus,
+                     aredis_factory=lambda: fakeredis.aioredis.FakeRedis(server=server, decode_responses=True))
+    client = TestClient(app)
+    yield client, eng, repo, bus, settings
+    stop.set()
+    th.join(2)
+
+
+def auth(client, password="pw"):
+    r = client.post("/auth/login", json={"username": "owner", "password": password})
+    return r
+
+
+def headers(client):
+    return {"Authorization": f"Bearer {auth(client).json()['access_token']}", "X-Source": "dashboard"}
+
+
+def test_login_required(stack):
+    client, *_ = stack
+    assert client.get("/status").status_code == 401
+    assert auth(client, "wrong").status_code == 401
+    assert auth(client).status_code == 200
+    assert client.get("/health").json() == {"ok": True}
+
+
+def test_wrong_user_token_forbidden(stack):
+    client, _, _, _, settings = stack
+    tok = create_token("mallory", settings.jwt_secret.get_secret_value())
+    assert client.get("/status", headers={"Authorization": f"Bearer {tok}"}).status_code == 403
+
+
+def test_status_and_mode_change_audited(stack):
+    client, eng, repo, _, _ = stack
+    h = headers(client)
+    st = client.get("/status", headers=h).json()
+    assert st["online"] and st["mode"] == "off"
+    r = client.post("/mode", json={"mode": "watch", "reason": "testing"}, headers=h).json()
+    assert r["ok"] and eng.modes.mode is Mode.WATCH
+    mc = repo.mode_changes()[0]
+    assert mc.to_mode == "watch" and mc.actor == "owner" and mc.source == "dashboard"
+    actions = {a.action for a in repo.audit_log()}
+    assert {"login", "api:set_mode", "cmd:set_mode", "mode_change"} <= actions
+
+
+def test_approve_mode_refused_without_risk_limits(stack):
+    client, eng, *_ = stack
+    r = client.post("/mode", json={"mode": "auto"}, headers=headers(client)).json()
+    assert not r["ok"] and "risk settings" in r["message"] and eng.modes.mode is Mode.OFF
+
+
+def test_config_versioning_and_validation(stack):
+    client, eng, repo, _, _ = stack
+    h = headers(client)
+    cur = client.get("/configs/risk", headers=h).json()
+    assert cur["version"] == 1 and cur["data"]["limits"]["risk_per_trade_pct"] is None
+    bad = dict(cur["data"], limits={**cur["data"]["limits"], "risk_per_trade_pct": -5})
+    v = client.post("/configs/risk/validate", json={"data": bad}, headers=h).json()
+    assert not v["ok"] and "risk_per_trade_pct" in v["errors"][0]["loc"]
+    assert client.post("/configs/risk", json={"data": bad}, headers=h).status_code == 422
+    good = dict(cur["data"], limits={"risk_per_trade_pct": 0.5, "max_daily_loss_pct": 2, "max_drawdown_pct": 8,
+                                     "max_open_trades_total": 2, "max_open_trades_per_symbol": 1})
+    good["symbols"] = {s: {"max_spread_points": 50} for s in ("EURUSD", "GBPUSD", "USDJPY")} | \
+        {"BTCUSD": {"max_spread_points": 3000}}
+    saved = client.post("/configs/risk", json={"data": good, "comment": "owner limits"}, headers=h).json()
+    assert saved["version"] == 2 and saved["reload"]["ok"]
+    assert eng.risk_cfg.limits.risk_per_trade_pct == 0.5
+    assert [r.version for r in repo.config_versions("risk")] == [2, 1]  # never overwritten
+    assert client.post("/mode", json={"mode": "approve"}, headers=h).json()["ok"]
+
+
+def test_offline_bot_returns_503(stack):
+    client, _, _, bus, _ = stack
+    h = headers(client)
+    bus.r.delete("bot:heartbeat")
+    time.sleep(0.01)
+    bus.r.set("bot:heartbeat", '{"ts": 0}')
+    # the bot thread re-beats only every heartbeat_interval_s, so the stale value is visible now
+    assert client.post("/close-all", headers=h).status_code == 503
+
+
+def test_reads(stack):
+    client, *_ = stack
+    h = headers(client)
+    for path in ("/signals", "/trades", "/stats", "/equity", "/approvals", "/positions", "/mode-changes", "/audit",
+                 "/errors", "/backtests", "/configs/quiet_range", "/configs/quiet_range/versions"):
+        assert client.get(path, headers=h).status_code == 200, path
+    assert client.get("/configs/nope", headers=h).status_code == 404
+
+
+def test_backtest_compare(stack):
+    import pandas as pd
+
+    client, _, repo, _, _ = stack
+    run_id = repo.save_backtest(name="bt", strategy="quiet_range", config_version=1, config={}, symbols=["EURUSD"],
+                                start=pd.Timestamp("2025-01-01", tz="UTC").to_pydatetime(),
+                                end=pd.Timestamp("2026-01-01", tz="UTC").to_pydatetime(),
+                                metrics={"trades": 100, "win_rate": 0.55, "avg_r": 0.2, "profit_factor": 1.4},
+                                trades=pd.DataFrame())
+    out = client.get(f"/backtests/{run_id}/compare", headers=headers(client)).json()
+    assert out["backtest"]["win_rate"] == 0.55
+    assert {d["metric"] for d in out["drift"]} == {"win_rate", "avg_r", "profit_factor"}
+
+
+def test_websocket(stack):
+    client, _, _, _, settings = stack
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws?token=bad") as ws:
+        ws.receive_text()
+    tok = create_token("owner", settings.jwt_secret.get_secret_value())
+    with client.websocket_connect(f"/ws?token={tok}") as ws:
+        msg = ws.receive_json()
+        assert msg["type"] in ("state_full", "state", "mode_changed")

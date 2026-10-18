@@ -1,0 +1,23 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# runtime
+logs/
+*.log
+research/data/
+research/reports/
+bridge/ea/files/
+*.sqlite
+.DS_Store

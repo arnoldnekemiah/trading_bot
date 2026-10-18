@@ -1,0 +1,232 @@
+"""The one interface the bot uses for MT5 (FR-1, FR-2, FR-3).
+
+- picks the adapter from MT5_BRIDGE, reconnects with exponential backoff, exposes connection state;
+- refuses non-demo accounts unless ALLOW_LIVE=true;
+- maps our symbol names (EURUSD) to broker names (EURUSDm) discovered each session, never hardcoded;
+- serializes every MT5 call (the MetaTrader5 package is not thread-safe) and logs each call + retcode.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+import pandas as pd
+from loguru import logger
+
+from bot import retcodes as rc
+from bot.adapters.base import AdapterError, MT5Adapter
+from bot.domain import (
+    AccountInfo,
+    AccountTradeMode,
+    Deal,
+    OrderRequest,
+    OrderResult,
+    Position,
+    SymbolSpec,
+    TerminalInfo,
+    Tick,
+)
+
+
+class ConnectionState(StrEnum):
+    DISCONNECTED = "disconnected"
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+
+
+class LiveAccountRefused(RuntimeError):
+    pass
+
+
+class NotConnected(AdapterError):
+    pass
+
+
+_SUFFIX = re.compile(r"^[._-]?[a-z0-9]{0,4}$")
+
+
+def resolve_symbol(base: str, names: list[str]) -> str:
+    """Broker name for `base`: exact match, else base + short lowercase suffix (EURUSDm, EURUSD.r).
+    Uppercase continuations are different instruments (BTCUSDT is not BTCUSD)."""
+    if base in names:
+        return base
+    candidates = sorted((n for n in names if n.startswith(base) and _SUFFIX.match(n[len(base):])), key=len)
+    if not candidates:
+        raise KeyError(f"no broker symbol for {base}")
+    return candidates[0]
+
+
+class MT5Client:
+    def __init__(self, adapter: MT5Adapter, *, allow_live: bool = False, sleep: Callable[[float], None] = time.sleep,
+                 backoff_base: float = 1.0, backoff_max: float = 60.0,
+                 on_state_change: Callable[[ConnectionState, ConnectionState], None] | None = None):
+        self.adapter = adapter
+        self.allow_live = allow_live
+        self._sleep = sleep
+        self._backoff_base, self._backoff_max = backoff_base, backoff_max
+        self._on_state_change = on_state_change
+        self._lock = threading.RLock()
+        self.state = ConnectionState.DISCONNECTED
+        self.account: AccountInfo | None = None
+        self._names: dict[str, str] = {}  # base -> broker
+        self._bases: dict[str, str] = {}  # broker -> base
+        self._specs: dict[str, SymbolSpec] = {}
+
+    # ------------------------------------------------------------------ connection
+
+    def _set_state(self, new: ConnectionState) -> None:
+        old, self.state = self.state, new
+        if old != new:
+            logger.info("mt5 connection {} -> {}", old.value, new.value)
+            if self._on_state_change:
+                self._on_state_change(old, new)
+
+    def check_account(self, acc: AccountInfo) -> None:
+        if acc.trade_mode is not AccountTradeMode.DEMO and not self.allow_live:
+            raise LiveAccountRefused(
+                f"account {acc.login} on {acc.server} is {acc.trade_mode.value}; refusing (ALLOW_LIVE is not true)")
+
+    def connect(self, attempts: int | None = None) -> bool:
+        """Connect with exponential backoff. attempts=None retries forever. Raises LiveAccountRefused."""
+        attempt = 0
+        while True:
+            attempt += 1
+            self._set_state(ConnectionState.CONNECTING)
+            try:
+                with self._lock:
+                    self.adapter.connect()
+                    acc = self.adapter.account_info()
+                self.check_account(acc)
+                self.account = acc
+                self._names.clear()
+                self._bases.clear()
+                self._specs.clear()  # contract specs are re-read every session (FR-2)
+                self._set_state(ConnectionState.CONNECTED)
+                logger.info("connected via {} to {} on {} ({})", self.adapter.name, acc.login, acc.server,
+                            acc.trade_mode.value)
+                return True
+            except LiveAccountRefused:
+                self.adapter.shutdown()
+                self._set_state(ConnectionState.DISCONNECTED)
+                raise
+            except AdapterError as e:
+                self._set_state(ConnectionState.DISCONNECTED)
+                delay = min(self._backoff_base * 2 ** (attempt - 1), self._backoff_max)
+                logger.warning("mt5 connect attempt {} failed: {} (last_error={})", attempt, e,
+                               self.adapter.last_error())
+                if attempts is not None and attempt >= attempts:
+                    return False
+                self._sleep(delay)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self.adapter.shutdown()
+        self._set_state(ConnectionState.DISCONNECTED)
+
+    @property
+    def connected(self) -> bool:
+        return self.state is ConnectionState.CONNECTED
+
+    def healthy(self) -> bool:
+        """Ping bridge + terminal; flips state to DISCONNECTED if it fails."""
+        if not self.connected:
+            return False
+        with self._lock:
+            ok = self.adapter.ping()
+        if not ok:
+            self._set_state(ConnectionState.DISCONNECTED)
+        return ok
+
+    def _call(self, name: str, fn: Callable[..., Any], *args: Any) -> Any:
+        if not self.connected:
+            raise NotConnected(f"{name}: not connected")
+        t0 = time.perf_counter()
+        try:
+            with self._lock:
+                result = fn(*args)
+        except AdapterError as e:
+            logger.bind(mt5_call=name).error("mt5 {} failed: {}", name, e)
+            self._set_state(ConnectionState.DISCONNECTED)
+            raise
+        logger.bind(mt5_call=name, ms=round((time.perf_counter() - t0) * 1000, 1)).debug("mt5 {}", name)
+        return result
+
+    # ------------------------------------------------------------------ symbols
+
+    def broker_name(self, base: str) -> str:
+        if base not in self._names:
+            names = self._call("symbols_get", self.adapter.symbol_names)
+            broker = resolve_symbol(base, names)
+            self._names[base], self._bases[broker] = broker, base
+        return self._names[base]
+
+    def base_name(self, broker: str) -> str:
+        return self._bases.get(broker, broker)
+
+    def spec(self, base: str) -> SymbolSpec:
+        if base not in self._specs:
+            self._specs[base] = self._call("symbol_info", self.adapter.symbol_spec, self.broker_name(base), base)
+        return self._specs[base]
+
+    # ------------------------------------------------------------------ data
+
+    def account_info(self) -> AccountInfo:
+        self.account = self._call("account_info", self.adapter.account_info)
+        return self.account
+
+    def terminal_info(self) -> TerminalInfo:
+        return self._call("terminal_info", self.adapter.terminal_info)
+
+    def tick(self, base: str) -> Tick:
+        t = self._call("symbol_info_tick", self.adapter.tick, self.broker_name(base))
+        return replace(t, symbol=base)
+
+    def bars(self, base: str, timeframe: str, start_pos: int, count: int) -> pd.DataFrame:
+        return self._call("copy_rates_from_pos", self.adapter.bars, self.broker_name(base), timeframe, start_pos, count)
+
+    def bars_range(self, base: str, timeframe: str, start: datetime, end: datetime) -> pd.DataFrame:
+        return self._call("copy_rates_range", self.adapter.bars_range, self.broker_name(base), timeframe, start, end)
+
+    def ticks_range(self, base: str, start: datetime, end: datetime) -> pd.DataFrame:
+        return self._call("copy_ticks_range", self.adapter.ticks_range, self.broker_name(base), start, end)
+
+    def server_time(self) -> datetime:
+        return self._call("server_time", self.adapter.server_time)
+
+    def positions(self, magics: set[int] | None = None) -> list[Position]:
+        out = self._call("positions_get", self.adapter.positions)
+        return [replace(p, symbol=self.base_name(p.symbol)) for p in out if magics is None or p.magic in magics]
+
+    def deals(self, start: datetime, end: datetime, position: int | None = None) -> list[Deal]:
+        out = self._call("history_deals_get", self.adapter.history_deals, start, end, position)
+        return [replace(d, symbol=self.base_name(d.symbol)) for d in out]
+
+    def loss_per_lot(self, base: str, side: str, price_open: float, price_sl: float) -> float | None:
+        return self._call("order_calc_profit", self.adapter.loss_per_lot, self.broker_name(base), side, price_open,
+                          price_sl)
+
+    # ------------------------------------------------------------------ trading
+
+    def order_check(self, request: OrderRequest) -> OrderResult:
+        req = replace(request, symbol=self.broker_name(request.symbol))
+        res = self._call("order_check", self.adapter.order_check, req)
+        logger.bind(mt5_call="order_check", retcode=res.retcode).info(
+            "order_check {} {} -> {} {}", req.action.value, req.symbol, res.retcode, res.comment)
+        return res
+
+    def order_send(self, request: OrderRequest) -> OrderResult:
+        req = replace(request, symbol=self.broker_name(request.symbol))
+        if self.account is not None:
+            self.check_account(self.account)
+        res = self._call("order_send", self.adapter.order_send, req)
+        logger.bind(mt5_call="order_send", retcode=res.retcode).info(
+            "order_send {} {} {} {} @ {} sl={} tp={} -> {} ({}) {}", req.action.value, req.side.value, req.volume,
+            req.symbol, req.price, req.sl, req.tp, res.retcode, rc.name(res.retcode), res.comment)
+        return res

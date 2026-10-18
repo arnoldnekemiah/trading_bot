@@ -1,0 +1,76 @@
+"""Plotly figures for the dashboard. Colors follow the dataviz reference palette: categorical slots in fixed
+order per symbol, blue/red diverging pair for P&L sign, status colors only with a label. One y-axis per chart,
+2px lines, recessive grid, hover on every mark."""
+
+from __future__ import annotations
+
+import pandas as pd
+import plotly.graph_objects as go
+
+SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948"]
+SYMBOL_ORDER = ["EURUSD", "GBPUSD", "USDJPY", "BTCUSD"]  # fixed: color follows the symbol, never its rank
+POS, NEG = "#2a78d6", "#e34948"  # diverging poles (blue = gain, red = loss)
+GOOD, CRITICAL = "#0ca30c", "#d03b3b"
+GRID = "rgba(128,128,128,0.18)"
+
+
+def symbol_color(symbol: str) -> str:
+    i = SYMBOL_ORDER.index(symbol) if symbol in SYMBOL_ORDER else len(SYMBOL_ORDER) + hash(symbol) % 4
+    return SERIES[i % len(SERIES)]
+
+
+def _layout(fig: go.Figure, title: str, y_title: str = "", height: int = 320) -> go.Figure:
+    fig.update_layout(title={"text": title, "x": 0, "font": {"size": 15}}, height=height,
+                      margin={"l": 10, "r": 10, "t": 40, "b": 10}, showlegend=False, hovermode="closest",
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    fig.update_xaxes(showgrid=False, zeroline=False)
+    fig.update_yaxes(gridcolor=GRID, zeroline=True, zerolinecolor=GRID, title=y_title)
+    return fig
+
+
+def equity_curve(x: list, y: list, title: str, y_title: str) -> go.Figure:
+    fig = go.Figure(go.Scatter(x=x, y=y, mode="lines", line={"width": 2, "color": SERIES[0]},
+                               hovertemplate="%{x}<br>%{y:,.2f}<extra></extra>"))
+    fig.update_layout(hovermode="x unified")
+    return _layout(fig, title, y_title)
+
+
+def signed_bars(groups: dict, title: str, unit: str) -> go.Figure | None:
+    """Net result per group; color by sign (diverging pair), value in the tooltip."""
+    if not groups:
+        return None
+    names = list(groups)
+    vals = [groups[n].get("net_profit") or 0 for n in names]
+    trades = [groups[n].get("trades") or 0 for n in names]
+    fig = go.Figure(go.Bar(
+        x=names, y=vals, marker={"color": [POS if v >= 0 else NEG for v in vals], "cornerradius": 4,
+                                 "line": {"width": 0}},
+        customdata=trades, hovertemplate=f"%{{x}}<br>net %{{y:,.2f}} {unit}<br>%{{customdata}} trades<extra></extra>"))
+    fig.update_layout(bargap=0.35)
+    return _layout(fig, title, unit)
+
+
+def trade_chart(chart: dict, trade: dict) -> go.Figure:
+    """Candles around one trade with entry/exit markers and SL/TP levels (FR-21)."""
+    t = pd.to_datetime(chart["t"], format="ISO8601")
+    fig = go.Figure(go.Candlestick(x=t, open=chart["o"], high=chart["h"], low=chart["l"], close=chart["c"],
+                                   increasing={"line": {"color": POS, "width": 1}, "fillcolor": POS},
+                                   decreasing={"line": {"color": NEG, "width": 1}, "fillcolor": NEG},
+                                   name="price"))
+    for level, label, color in ((trade.get("sl"), "SL", CRITICAL), (trade.get("tp"), "TP", GOOD),
+                                (trade.get("initial_sl"), "initial SL", "#888888")):
+        if level and (label != "initial SL" or level != trade.get("sl")):
+            fig.add_hline(y=level, line={"color": color, "width": 1, "dash": "dash"},
+                          annotation_text=f"{label} {level}", annotation_position="top left")
+    pts = [(trade["open_time"], trade["open_price"], "Entry", "triangle-up" if trade["side"] == "buy" else
+            "triangle-down")]
+    if trade.get("close_time"):
+        pts.append((trade["close_time"], trade["close_price"], f"Exit ({trade.get('close_reason')})", "x"))
+    for when, price, label, symbol in pts:
+        fig.add_trace(go.Scatter(x=[pd.to_datetime(when)], y=[price], mode="markers+text", text=[label],
+                                 textposition="top center",
+                                 marker={"size": 12, "symbol": symbol, "color": "#111111",
+                                         "line": {"width": 2, "color": "#ffffff"}},
+                                 hovertemplate=f"{label}<br>%{{x}}<br>%{{y}}<extra></extra>"))
+    fig.update_layout(xaxis_rangeslider_visible=False)
+    return _layout(fig, f"{trade['symbol']} {trade['side']} - trade {trade['id']}", height=460)

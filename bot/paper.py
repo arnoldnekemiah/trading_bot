@@ -1,0 +1,77 @@
+"""Watch-mode paper trades: log the signal's entry, SL and TP and record what the market then did.
+
+Outcomes use bot.fills (same rules as the backtester): closed M1 bars since the last check, then the live tick;
+time exit at the window close. Paper trades have no size: results are in R (profit stays empty).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+import pandas as pd
+from loguru import logger
+
+from bot.bus import Bus, EventType
+from bot.domain import Side, Signal, Tick
+from bot.fills import r_multiple, resolve_bar_exit, resolve_tick_exit
+from bot.market import chart_payload
+from bot.mt5_client import MT5Client
+
+
+class PaperTracker:
+    def __init__(self, client: MT5Client, repo, bus: Bus):
+        self.client, self.repo, self.bus = client, repo, bus
+        self._checked: dict[int, datetime] = {}
+
+    def open(self, signal: Signal, tick: Tick, spread_pts: float) -> int:
+        trade_id = self.repo.open_trade(
+            kind="paper", signal_id=signal.id, strategy=signal.strategy, config_version=signal.config_version,
+            symbol=signal.symbol, side=signal.side.value, magic=0, position_ticket=None, volume=0.0,
+            open_time=tick.time, open_price=signal.entry, requested_price=signal.entry, sl=signal.sl, tp=signal.tp,
+            initial_sl=signal.sl, expires_at=signal.expires_at, spread_at_entry=spread_pts, slippage_points=0.0)
+        self._checked[trade_id] = tick.time
+        return trade_id
+
+    def update(self, now: datetime) -> int:
+        closed = 0
+        for t in self.repo.open_trades("paper"):
+            try:
+                if self._update_one(t, now):
+                    closed += 1
+            except Exception as e:
+                logger.error("paper trade {} update failed: {}", t.id, e)
+        return closed
+
+    def _update_one(self, t, now: datetime) -> bool:
+        side = Side(t.side)
+        spec = self.client.spec(t.symbol)
+        since = self._checked.get(t.id, t.open_time)
+        hit, when = None, now
+        m1 = self.client.bars_range(t.symbol, "M1", since, now)
+        m1 = m1[(m1.index > pd.Timestamp(t.open_time)) & (m1.index + timedelta(minutes=1) <= pd.Timestamp(now))]
+        for ts, r in m1.iterrows():
+            hit = resolve_bar_exit(side, t.sl, t.tp, float(r["high"]), float(r["low"]), float(r["spread"]) * spec.point,
+                                   open_bid=float(r["open"]))
+            if hit:
+                when = ts.to_pydatetime() + timedelta(seconds=59)
+                break
+        if len(m1):
+            self._checked[t.id] = m1.index[-1].to_pydatetime() + timedelta(minutes=1)
+        tick = None
+        if hit is None:
+            tick = self.client.tick(t.symbol)
+            hit = resolve_tick_exit(side, t.sl, t.tp, tick.bid, tick.ask)
+        reason = hit.reason if hit else None
+        price = hit.price if hit else None
+        if hit is None and t.expires_at is not None and now >= t.expires_at:
+            reason, price = "time", tick.price_for(side, closing=True)
+        if reason is None:
+            return False
+        r = round(r_multiple(side, t.open_price, price, t.initial_sl), 3)
+        self.repo.close_trade(t.id, close_time=when, close_price=spec.round_price(price), close_reason=reason,
+                              profit=None, commission=None, swap=None, r_multiple=r,
+                              chart=chart_payload(self.client, t.symbol, t.open_time, when))
+        self._checked.pop(t.id, None)
+        self.bus.publish_event(EventType.PAPER_CLOSED, {"trade_id": t.id, "signal_id": t.signal_id, "symbol": t.symbol,
+                                                         "side": t.side, "reason": reason, "r": r})
+        return True

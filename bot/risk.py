@@ -1,0 +1,183 @@
+"""Risk manager (FR-8, FR-9, FR-10). The only place position size is computed; shared with the backtester.
+
+check_entry() is the strict path for real orders: incomplete owner config, an account limit, an open-trade
+cap or any guard blocks the order, and account limits ask for a fall back to Off. entry_guards() is the
+lenient path for Watch-mode paper signals (no sizing, unset spread limits skipped).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from decimal import ROUND_FLOOR, Decimal
+from enum import StrEnum
+from typing import Protocol
+
+from bot.config import AdaptiveRisk, RiskConfig, WeekendGuard, parse_hhmm
+from bot.domain import Signal, SymbolSpec, Tick
+
+
+class Verdict(StrEnum):
+    ALLOW = "allow"
+    BLOCK = "block"
+    FORCE_OFF = "force_off"
+
+
+@dataclass(frozen=True)
+class SizeResult:
+    volume: float
+    risk_amount: float
+    loss_per_lot: float
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class RiskDecision:
+    verdict: Verdict
+    reason: str = ""
+    volume: float = 0.0
+    risk_pct: float = 0.0
+
+    @property
+    def allowed(self) -> bool:
+        return self.verdict is Verdict.ALLOW
+
+
+@dataclass
+class AccountState:
+    equity: float
+    day_start_equity: float
+    peak_equity: float
+    open_total: int = 0
+    open_by_symbol: dict[str, int] = field(default_factory=dict)
+    trades_today: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def daily_loss_pct(self) -> float:
+        if not self.day_start_equity:
+            return 0.0
+        return max(0.0, (self.day_start_equity - self.equity) / self.day_start_equity * 100)
+
+    @property
+    def drawdown_pct(self) -> float:
+        return max(0.0, (self.peak_equity - self.equity) / self.peak_equity * 100) if self.peak_equity else 0.0
+
+
+class NewsCalendar(Protocol):
+    def blackout(self, symbol: str, at: datetime, minutes_before: int, minutes_after: int,
+                 impacts: list[str]) -> str | None:
+        """Reason string if `at` is inside a blackout for `symbol`, else None."""
+
+
+# --------------------------------------------------------------------------- sizing (FR-8)
+
+
+def size_position(equity: float, risk_pct: float, entry: float, sl: float, spec: SymbolSpec,
+                  loss_per_lot: float | None = None) -> SizeResult:
+    """Lots so that hitting SL loses `risk_pct` of equity. Rounds DOWN to the volume step; never up."""
+    dist = abs(entry - sl)
+    if dist <= 0:
+        return SizeResult(0.0, 0.0, 0.0, "zero SL distance")
+    ticks = round(dist / spec.tick_size, 6)  # prices sit on the tick grid; drop float noise
+    lpl = loss_per_lot if loss_per_lot and loss_per_lot > 0 else ticks * spec.tick_value
+    risk_amount = equity * risk_pct / 100
+    raw = risk_amount / lpl
+    step = Decimal(str(spec.volume_step))
+    # round(…, 9) only removes float noise (0.49999999999 -> 0.5); real fractions still round down
+    vol = (Decimal(str(round(raw, 9))) / step).to_integral_value(rounding=ROUND_FLOOR) * step
+    vol = min(vol, Decimal(str(spec.volume_max)))
+    if vol < Decimal(str(spec.volume_min)):
+        return SizeResult(0.0, risk_amount, lpl, f"size {raw:.4f} lots is below the minimum {spec.volume_min}")
+    return SizeResult(float(vol), risk_amount, lpl)
+
+
+def effective_risk_pct(base: float, drawdown_pct: float, atr_ratio: float | None, adaptive: AdaptiveRisk) -> float:
+    mult = 1.0
+    for dd, m in sorted(adaptive.drawdown_steps):
+        if drawdown_pct >= dd:
+            mult = min(mult, m)
+    if adaptive.high_vol_atr_ratio and atr_ratio and atr_ratio >= adaptive.high_vol_atr_ratio:
+        mult *= adaptive.high_vol_multiplier
+    return base * mult
+
+
+# --------------------------------------------------------------------------- guards (FR-9)
+
+
+def spread_points(tick: Tick, spec: SymbolSpec) -> float:
+    return round((tick.ask - tick.bid) / spec.point, 1)
+
+
+def weekend_blocked(now: datetime, guard: WeekendGuard) -> bool:
+    fh, fm = parse_hhmm(guard.friday_cutoff_utc)
+    sh, sm = parse_hhmm(guard.sunday_open_utc)
+    wd, minutes = now.weekday(), now.hour * 60 + now.minute
+    return (wd == 4 and minutes >= fh * 60 + fm) or wd == 5 or (wd == 6 and minutes < sh * 60 + sm)
+
+
+def crosses_rollover(now: datetime, until: datetime, rollover_utc: str) -> bool:
+    h, m = parse_hhmm(rollover_utc)
+    nxt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    if nxt <= now:
+        nxt += timedelta(days=1)
+    return nxt <= until
+
+
+def account_breach(state: AccountState, cfg: RiskConfig) -> str | None:
+    lim = cfg.limits
+    if lim.max_daily_loss_pct is not None and state.daily_loss_pct >= lim.max_daily_loss_pct:
+        return f"daily loss {state.daily_loss_pct:.2f}% >= limit {lim.max_daily_loss_pct}%"
+    if lim.max_drawdown_pct is not None and state.drawdown_pct >= lim.max_drawdown_pct:
+        return f"drawdown {state.drawdown_pct:.2f}% >= limit {lim.max_drawdown_pct}%"
+    return None
+
+
+def entry_guards(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, now: datetime,
+                 news: NewsCalendar | None, trades_today: int, *, strict: bool) -> str | None:
+    if signal.expires_at is not None and now >= signal.expires_at:
+        return "window already closed"
+    if trades_today >= 1:
+        return f"already traded {signal.symbol} today"
+    max_spread = cfg.symbol(signal.symbol).max_spread_points
+    spr = spread_points(tick, spec)
+    if max_spread is None:
+        if strict:
+            return f"max spread for {signal.symbol} not set"
+    elif spr > max_spread:
+        return f"spread {spr:g} pts > max {max_spread:g}"
+    if not spec.is_crypto and weekend_blocked(now, cfg.weekend):
+        return "forex weekend rule"
+    if (spec.is_crypto and cfg.crypto_block_over_rollover and signal.expires_at is not None
+            and crosses_rollover(now, signal.expires_at, cfg.rollover_utc)):
+        return "crypto trade would be held over rollover (swap)"
+    if news is not None and cfg.news.enabled:
+        reason = news.blackout(signal.symbol, now, cfg.news.minutes_before, cfg.news.minutes_after, cfg.news.impact)
+        if reason:
+            return f"news blackout: {reason}"
+    return None
+
+
+def check_entry(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, state: AccountState, now: datetime,
+                news: NewsCalendar | None = None, loss_per_lot: float | None = None,
+                atr_ratio: float | None = None) -> RiskDecision:
+    """Strict pre-order check (FR-10): any breached limit blocks the order; account limits force Off."""
+    missing = cfg.missing([signal.symbol])
+    if missing:
+        return RiskDecision(Verdict.BLOCK, f"risk config incomplete: {', '.join(missing)}")
+    breach = account_breach(state, cfg)
+    if breach:
+        return RiskDecision(Verdict.FORCE_OFF, breach)
+    lim = cfg.limits
+    if state.open_total >= lim.max_open_trades_total:
+        return RiskDecision(Verdict.BLOCK, f"open trades {state.open_total} >= max {lim.max_open_trades_total}")
+    if state.open_by_symbol.get(signal.symbol, 0) >= lim.max_open_trades_per_symbol:
+        return RiskDecision(Verdict.BLOCK, f"open trades on {signal.symbol} >= max {lim.max_open_trades_per_symbol}")
+    guard = entry_guards(signal, spec, tick, cfg, now, news, state.trades_today.get(signal.symbol, 0), strict=True)
+    if guard:
+        return RiskDecision(Verdict.BLOCK, guard)
+    risk_pct = effective_risk_pct(lim.risk_per_trade_pct, state.drawdown_pct, atr_ratio, cfg.adaptive)
+    size = size_position(state.equity, risk_pct, signal.entry, signal.sl, spec, loss_per_lot)
+    if size.volume <= 0:
+        return RiskDecision(Verdict.BLOCK, size.reason or "zero size", risk_pct=risk_pct)
+    return RiskDecision(Verdict.ALLOW, f"{size.volume} lots risking {size.risk_amount:.2f} ({risk_pct:g}%)",
+                        volume=size.volume, risk_pct=risk_pct)

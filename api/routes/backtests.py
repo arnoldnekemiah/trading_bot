@@ -1,0 +1,46 @@
+"""Backtest runs and the backtest-vs-live comparison with drift flags (FR-23)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+from api.auth import current_user
+from api.deps import repo
+from bot.analytics.metrics import compare, summarize
+from bot.config import RiskConfig, load_risk_config
+from db.repo import row_to_dict
+
+router = APIRouter(dependencies=[Depends(current_user)])
+
+HEADLINE = ("trades", "win_rate", "profit_factor", "expectancy", "avg_r", "net_profit", "max_drawdown_pct",
+            "units")
+
+
+def _headline(m: dict) -> dict:
+    return {k: m.get(k) for k in HEADLINE}
+
+
+@router.get("/backtests")
+def list_runs(request: Request) -> list[dict]:
+    return [row_to_dict(r, exclude=("config",)) for r in repo(request).backtest_runs()]
+
+
+@router.get("/backtests/{run_id}/compare")
+def compare_run(run_id: int, request: Request, kind: str = "live", config_version: int | None = None,
+                since: datetime | None = None) -> dict:
+    r = repo(request)
+    run = r.get_backtest(run_id)
+    if run is None:
+        raise HTTPException(404, "backtest run not found")
+    df = r.trades_frame(kind=kind, status="closed", start=since, limit=100_000)
+    if config_version is not None and len(df):
+        df = df[df["config_version"] == config_version]
+    starting = r.first_equity_since(since or datetime(1970, 1, 1, tzinfo=UTC)) if kind == "live" else None
+    live = summarize(df, starting)
+    active = r.active_config("risk")
+    risk = RiskConfig.model_validate(active[1]) if active else load_risk_config(request.app.state.settings.config_dir)
+    return {"run": row_to_dict(run, exclude=("config",)), "live": _headline(live),
+            "backtest": _headline(run.metrics), "drift": compare(live, run.metrics, risk.drift_tolerance),
+            "live_by_symbol": live.get("by_symbol", {}), "backtest_by_symbol": run.metrics.get("by_symbol", {})}
