@@ -1,0 +1,47 @@
+# TEST FIXTURE: the shipped risk config with every owner limit unset (tests must not depend on config/).
+# Risk configuration (FR-8, FR-9, FR-10). Seeded into the database as version 1;
+# later edits are saved from the dashboard as new versions.
+#
+# Limits chosen by the owner (2026-10-18): 0.5% risk per trade, 2% daily loss, 10% max drawdown,
+# 1 trade per symbol, 4 in total. Change them on the dashboard Settings page (saved as a new version).
+version: 1
+
+limits:
+  risk_per_trade_pct: null
+  max_daily_loss_pct: null
+  max_drawdown_pct: null
+  max_open_trades_total: null
+  max_open_trades_per_symbol: null
+
+symbols:                            # per-symbol max spread in POINTS (depends on account type)
+  EURUSD: {max_spread_points: null}
+  GBPUSD: {max_spread_points: null}
+  USDJPY: {max_spread_points: null}
+  BTCUSD: {max_spread_points: null}
+
+spread_breach_seconds: 120          # spread above max for this long while trading -> fall back to Off
+approval_timeout_seconds: 60        # Approve mode: Yes/No expiry
+max_entry_drift_points: 20          # Approve mode: refuse if price moved more than this since the signal
+rollover_utc: "21:00"               # broker rollover (swap) time, UTC
+crypto_block_over_rollover: true    # no crypto entries whose time exit crosses rollover
+
+news:
+  enabled: true
+  feed: true                        # free weekly calendar feed (unofficial); config/news.csv always applies
+  minutes_before: 30
+  minutes_after: 30
+  impact: [high]
+
+weekend:
+  friday_cutoff_utc: "20:00"
+  sunday_open_utc: "22:00"
+
+adaptive:                           # Phase 5: scale risk down after drawdown / high volatility
+  drawdown_steps: []                # e.g. [[5, 0.5], [10, 0.25]]
+  high_vol_atr_ratio: null
+  high_vol_multiplier: 1.0
+
+drift_tolerance:                    # FR-23: live vs backtest, absolute difference allowed
+  win_rate: 0.10
+  avg_r: 0.25
+  profit_factor: 0.4

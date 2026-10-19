@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- MT5 bridge (rpyc server under Windows Python in MT5's Wine). Restarted by launchd if it dies. -->
+<!-- MT5 bridge (rpyc server under Windows Python in MT5's Wine). Waits for MT5, restarted if it dies. -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>com.tradingbot.bridge</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>__PROJECT__/bridge/start_bridge.sh</string>
+    <string>__PROJECT__/ops/run_bridge.sh</string>
   </array>
   <key>WorkingDirectory</key><string>__PROJECT__</string>
   <key>RunAtLoad</key><true/>

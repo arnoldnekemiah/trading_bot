@@ -37,3 +37,28 @@ def test_status_and_summary():
     txt = format_daily_summary({"trades": 2, "win_rate": 0.5, "net_profit": 10.0, "avg_r": 0.2, "units": "money"},
                                {"trades": 0}, "2026-10-18")
     assert "Live: 2 trades" in txt and "Paper: no trades" in txt
+
+
+def test_find_chat_ids(monkeypatch):
+    import io
+    import json as _json
+    import urllib.request
+
+    from bot.alerts import find_chat_ids
+
+    payload = {"ok": True, "result": [
+        {"update_id": 1, "message": {"chat": {"id": 42, "type": "private", "first_name": "Arnold"}}},
+        {"update_id": 2, "message": {"chat": {"id": 42, "type": "private", "first_name": "Arnold"}}},
+        {"update_id": 3, "message": {"chat": {"id": -100, "type": "group", "title": "Team"}}}]}
+
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout: Resp(_json.dumps(payload).encode()))
+    chats = find_chat_ids("TOKEN")
+    assert {c["id"] for c in chats} == {42, -100}
+    assert next(c for c in chats if c["id"] == 42)["name"] == "Arnold"

@@ -64,3 +64,54 @@ def test_helper_call_reports_last_error(monkeypatch):
     monkeypatch.setattr(helper, "mt5", FakeMT5)
     out = json.loads(helper._tb_call("order_send", json.dumps([{"symbol": "EURUSD"}])))
     assert out == {"result": None, "last_error": [-2, "Invalid arguments"]}
+
+
+class _FakeBackend:
+    def __init__(self, logged_in_as, init_ok=True):
+        self.calls, self.logged_in_as, self.init_ok = [], logged_in_as, init_ok
+
+    def call(self, fn, *args, **kwargs):
+        self.calls.append((fn, args, kwargs))
+        if fn == "initialize":
+            return {"result": self.init_ok or bool(kwargs.get("password"))}
+        if fn == "account_info":
+            return {"result": {"login": self.logged_in_as}}
+        if fn == "login":
+            self.logged_in_as = args[0]
+            return {"result": True}
+        if fn == "symbols_get":
+            return {"result": []}
+        return {"result": None}
+
+    def consts(self, names):
+        return dict.fromkeys(names, 0)
+
+    def close(self):
+        pass
+
+
+def _adapter(backend):
+    from bot.adapters.mt5_api import MT5ApiAdapter
+
+    return MT5ApiAdapter(lambda: backend, name="fake", path="C:\\mt5\\terminal64.exe", login=111, password="pw",
+                         server="Srv", server_utc_offset_hours=0)
+
+
+def test_connect_attaches_without_sending_password_when_already_logged_in():
+    b = _FakeBackend(logged_in_as=111)
+    _adapter(b).connect()
+    assert all("password" not in kw for _, _, kw in b.calls)
+    assert not any(fn == "login" for fn, _, _ in b.calls)
+
+
+def test_connect_logs_in_when_terminal_is_on_another_account():
+    b = _FakeBackend(logged_in_as=999)
+    _adapter(b).connect()
+    (login,) = [c for c in b.calls if c[0] == "login"]
+    assert login[1] == (111,) and login[2] == {"password": "pw", "server": "Srv"}
+
+
+def test_connect_falls_back_to_full_initialize():
+    b = _FakeBackend(logged_in_as=None, init_ok=False)
+    _adapter(b).connect()
+    assert any(fn == "initialize" and kw.get("password") == "pw" for fn, _, kw in b.calls)

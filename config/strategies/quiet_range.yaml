@@ -1,38 +1,82 @@
-# Quiet-hours range engine (FR-4). Seeded into the database as version 1.
-#
-# PLACEHOLDER PARAMETERS: window times and filters below are NOT researched yet.
-# Replace them with the per-symbol results of Phase 3 (research/windows.py) and
-# Phase 5 (walk-forward) before trusting any signal.
+# Quiet-hours range engine (FR-4). Parameters from research/run_research.py on Exness demo data
+# 2023-01-01 -> 2026-10-16 (holdout from 2025-10-16); see docs/research-report.md.
+# VERDICT: does NOT meet the PRD success criteria (negative expectancy in-sample, out-of-sample and holdout
+# for every symbol). These are the best in-sample parameters, kept for WATCH-MODE paper comparison only.
 name: quiet_range
 version: 1
 magic: 260101
 timeframe: M5
-symbols: [EURUSD, GBPUSD, USDJPY, BTCUSD]
-
+symbols:
+- EURUSD
+- GBPUSD
+- USDJPY
+- BTCUSD
 defaults:
-  window_start_utc: "22:00"
+  window_start_utc: '22:00'
   window_minutes: 60
-  range_bars: 12                    # N bars before the window define the range
+  range_bars: 12
   vol_filter:
-    method: atr                     # atr | bbwidth
+    method: atr
     period: 14
     lookback_days: 20
-    max_percentile: 40              # trade only if current value is below this percentile
+    max_percentile: 40
   entry:
-    confirm: rsi                    # rsi | bollinger
+    confirm: rsi
     rsi_period: 14
     rsi_buy_below: 30
     rsi_sell_above: 70
     bb_period: 20
     bb_std: 2.0
-    edge_tolerance_atr: 0.15        # how close (in ATR) price must be to the range edge
+    edge_tolerance_atr: 0.15
   exit:
-    tp: mid                         # mid | opposite
-    sl_atr_mult: 1.0                # SL distance beyond the range edge, in ATR
+    tp: mid
+    sl_atr_mult: 1.0
   management:
     breakeven_at_r: null
     trail_atr_mult: null
-
 overrides:
+  EURUSD:
+    entry:
+      bb_std: 1.5
+      confirm: bollinger
+      edge_tolerance_atr: 0.15
+    exit:
+      sl_atr_mult: 1.0
+      tp: opposite
+    vol_filter:
+      max_percentile: 80
+    window_start_utc: 03:30
+  GBPUSD:
+    entry:
+      bb_std: 2.0
+      confirm: bollinger
+      edge_tolerance_atr: 0.15
+    exit:
+      sl_atr_mult: 1.0
+      tp: opposite
+    vol_filter:
+      max_percentile: 80
+    window_start_utc: '22:30'
+  USDJPY:
+    entry:
+      bb_std: 2.0
+      confirm: bollinger
+      edge_tolerance_atr: 0.5
+    exit:
+      sl_atr_mult: 1.0
+      tp: opposite
+    vol_filter:
+      max_percentile: 50
+    window_start_utc: '19:00'
   BTCUSD:
-    window_start_utc: "03:00"
+    entry:
+      confirm: rsi
+      edge_tolerance_atr: 0.5
+      rsi_buy_below: 30
+      rsi_sell_above: 70
+    exit:
+      sl_atr_mult: 2.0
+      tp: mid
+    vol_filter:
+      max_percentile: 80
+    window_start_utc: 04:00

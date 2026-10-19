@@ -13,9 +13,12 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+import numpy as np
+import pandas as pd
+
 from bot.config import QuietRangeParams, StrategyConfig, parse_hhmm
 from bot.domain import Side, Signal, Timeframe
-from bot.indicators import atr, bb_width, bollinger, percentile_rank, rsi
+from bot.indicators import atr, bb_width, bollinger, rsi
 from bot.strategies.base import Decision, MarketData
 
 
@@ -56,6 +59,30 @@ class QuietRange:
         win = window_bounds(bar_open, self.params(config, symbol))
         return win is not None and bar_open + timedelta(seconds=Timeframe(config.timeframe).seconds) <= win[1]
 
+    def wanted_mask(self, index: pd.DatetimeIndex, config: StrategyConfig, symbol: str) -> np.ndarray:
+        """Vectorised wants() over many bar open times (backtester)."""
+        p = self.params(config, symbol)
+        h, m = parse_hhmm(p.window_start_utc)
+        tf_min = Timeframe(config.timeframe).seconds // 60
+        offset = (index.hour * 60 + index.minute - (h * 60 + m)) % 1440
+        return np.asarray(offset + tf_min <= p.window_minutes)
+
+    def prepare(self, bars: pd.DataFrame, config: StrategyConfig, symbol: str) -> pd.DataFrame:
+        """Indicator columns for `bars`. Live: computed per candle; backtest: once for the whole history and
+        sliced (EWM/rolling values are identical once warmed up)."""
+        p = self.params(config, symbol)
+        f = pd.DataFrame(index=bars.index)
+        f["secs"] = bars.index.as_unit("s").asi8  # index resolution varies (ns/us): work in epoch seconds
+        f["atr"] = atr(bars, p.vol_filter.period)
+        f["vol"] = f["atr"] if p.vol_filter.method == "atr" else bb_width(bars["close"], p.entry.bb_period,
+                                                                           p.entry.bb_std)
+        if p.entry.confirm == "rsi":
+            f["rsi"] = rsi(bars["close"], p.entry.rsi_period)
+        else:
+            lower, _, upper = bollinger(bars["close"], p.entry.bb_period, p.entry.bb_std)
+            f["bb_lower"], f["bb_upper"] = lower, upper
+        return f
+
     def generate_signal(self, data: MarketData, config: StrategyConfig) -> Signal | None:
         return self.evaluate(data, config).signal
 
@@ -71,37 +98,38 @@ class QuietRange:
             return Decision(None, "outside window")
         w_start, w_end = win
 
-        pre = bars[bars.index < w_start].iloc[-p.range_bars:]
-        if len(pre) < p.range_bars:
+        # numpy throughout: this runs for every in-window bar of every backtest
+        idx = bars.index
+        j = int(idx.searchsorted(pd.Timestamp(w_start)))
+        if j < p.range_bars:
             return Decision(None, "not enough bars before window")
-        if pre.index[0] < w_start - 2 * p.range_bars * tf:
+        if idx[j - p.range_bars] < w_start - 2 * p.range_bars * tf:
             return Decision(None, "range spans a market gap")
-        range_high, range_low = float(pre["high"].max()), float(pre["low"].min())
+        range_high = float(bars["high"].to_numpy()[j - p.range_bars:j].max())
+        range_low = float(bars["low"].to_numpy()[j - p.range_bars:j].min())
 
-        a = atr(bars, p.vol_filter.period)
-        atr_now = float(a.iloc[-1])
+        f = data.features if data.features is not None else self.prepare(bars, config, data.symbol)
+        atr_now = float(f["atr"].iat[-1])
         if not atr_now > 0:
             return Decision(None, "ATR unavailable")
-        vol = a if p.vol_filter.method == "atr" else bb_width(bars["close"], p.entry.bb_period, p.entry.bb_std)
-        secs = vol.index.as_unit("s").asi8  # pandas index resolution varies (ns/us); compare in seconds
+        vol = f["vol"].to_numpy()
+        secs = f["secs"].to_numpy()
         tod = secs % 86_400
-        same_time = vol[(tod == tod[-1]) & (secs < secs[-1] - tod[-1])]
-        history = same_time.iloc[-p.vol_filter.lookback_days:]
-        if len(history.dropna()) < 5:
+        history = vol[(tod == tod[-1]) & (secs < secs[-1] - tod[-1])][-p.vol_filter.lookback_days:]
+        history = history[~np.isnan(history)]
+        if len(history) < 5:
             return Decision(None, "not enough volatility history")
-        rank = percentile_rank(history, float(vol.iloc[-1]))
+        rank = float((history < vol[-1]).mean() * 100)
         if rank > p.vol_filter.max_percentile:
             return Decision(None, f"volatility too high (p{rank:.0f} > p{p.vol_filter.max_percentile:.0f})")
 
-        close = float(bars["close"].iloc[-1])
-        tail = bars["close"].iloc[-max(10 * p.entry.rsi_period, 10 * p.entry.bb_period, 200):]
+        close = float(bars["close"].iat[-1])
         if p.entry.confirm == "rsi":
-            r = float(rsi(tail, p.entry.rsi_period).iloc[-1])
+            r = float(f["rsi"].iat[-1])
             sell_ok, buy_ok = r >= p.entry.rsi_sell_above, r <= p.entry.rsi_buy_below
             conf = f"RSI {r:.1f}"
         else:
-            lower, _, upper = bollinger(tail, p.entry.bb_period, p.entry.bb_std)
-            sell_ok, buy_ok = close >= float(upper.iloc[-1]), close <= float(lower.iloc[-1])
+            sell_ok, buy_ok = close >= float(f["bb_upper"].iat[-1]), close <= float(f["bb_lower"].iat[-1])
             conf = "Bollinger extreme"
 
         tol = p.entry.edge_tolerance_atr * atr_now

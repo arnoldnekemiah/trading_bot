@@ -2,16 +2,23 @@
 
 It calls the SAME strategy (bot/strategies), the SAME risk checks and sizing (bot/risk.py) and the SAME exit
 rules (bot/fills.py) as the live bot. Entries fill at the bar close on the real bid/ask spread recorded in the
-data; SL/TP are resolved inside M1 bars when given (else inside the M5 bar), SL first when both are touched.
-Account limits use realized equity.
+data; SL/TP are resolved inside M1 bars when given (else inside the M5 bar), SL first when both are touched;
+time exits happen at the close of the bar that ends the window.
+
+Speed: only bars the strategy wants (its window) are visited, indicators are precomputed once
+(strategy.prepare), and each trade's exit is simulated when it opens. That is equivalent to bar-by-bar
+replay because an exit never depends on other positions: account limits only block NEW entries (as live,
+where falling back to Off leaves positions with their SL/TP). Account limits use realized equity.
 """
 
 from __future__ import annotations
 
+import heapq
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+import numpy as np
 import pandas as pd
 
 from bot.analytics.metrics import summarize
@@ -31,11 +38,15 @@ class SymbolData:
 
 @dataclass
 class _Open:
+    symbol: str
     signal: Signal
     volume: float
     open_time: datetime
     open_price: float
     spread_pts: float
+    exit_time: datetime
+    exit_price: float
+    exit_reason: str
 
 
 @dataclass
@@ -53,124 +64,152 @@ TRADE_COLUMNS = ["symbol", "side", "open_time", "close_time", "open_price", "clo
 
 class Backtester:
     def __init__(self, strategy: Strategy, strat_cfg: StrategyConfig, risk_cfg: RiskConfig,
-                 specs: dict[str, SymbolSpec], costs: CostModel | None = None, starting_equity: float = 10_000.0,
+                 specs: dict[str, SymbolSpec], costs: CostModel | dict[str, CostModel] | None = None,
+                 starting_equity: float = 10_000.0,
                  news: NewsCalendar | None = None, halt_on_force_off: bool = False):
         self.strategy, self.cfg, self.risk = strategy, strat_cfg, risk_cfg
-        self.specs, self.costs = specs, costs or CostModel()
+        self.specs = specs
+        self._costs = costs or CostModel()
         self.starting_equity, self.news = starting_equity, news
         self.halt_on_force_off = halt_on_force_off  # live bot goes Off; research usually resumes next day
         self.tf = timedelta(seconds=Timeframe(strat_cfg.timeframe).seconds)
 
+    def costs(self, symbol: str) -> CostModel:
+        """Per-symbol cost model (slippage in points means very different money on EURUSD and BTCUSD)."""
+        return self._costs.get(symbol, CostModel()) if isinstance(self._costs, dict) else self._costs
+
     def _tick(self, symbol: str, close: float, spread_pts: float, at: datetime) -> Tick:
         spec = self.specs[symbol]
-        return Tick(symbol, at, close, spec.round_price(close + self.costs.spread_price(spread_pts, spec, at)))
+        return Tick(symbol, at, close, spec.round_price(close + self.costs(symbol).spread_price(spread_pts, spec, at)))
 
     def _pnl(self, spec: SymbolSpec, side: Side, volume: float, open_: float, close: float) -> float:
         return (close - open_) * side.sign / spec.tick_size * spec.tick_value * volume
+
+    def _wanted(self, sym: str, index: pd.DatetimeIndex) -> np.ndarray:
+        mask_fn = getattr(self.strategy, "wanted_mask", None)
+        if mask_fn is not None:
+            return mask_fn(index, self.cfg, sym)
+        return np.array([self.strategy.wants(t.to_pydatetime(), self.cfg, sym) for t in index])
+
+    def _simulate_exit(self, sym: str, sd: SymbolData, sig: Signal, open_time: datetime) -> tuple[datetime, float, str]:
+        """Walk forward from the fill until SL/TP (fine bars) or the time exit."""
+        spec, costs = self.specs[sym], self.costs(sym)
+        fine = sd.m1 if sd.m1 is not None else sd.bars
+        fine_step = timedelta(minutes=1) if sd.m1 is not None else self.tf
+        stop = sig.expires_at or fine.index[-1].to_pydatetime() + fine_step
+        i0 = fine.index.searchsorted(pd.Timestamp(open_time))
+        i1 = fine.index.searchsorted(pd.Timestamp(stop))
+        seg = fine.iloc[i0:i1]
+        opens, highs, lows, spreads = (seg[c].to_numpy(dtype=float) for c in ("open", "high", "low", "spread"))
+        for k, ts in enumerate(seg.index):
+            spr = costs.spread_price(spreads[k], spec, ts.to_pydatetime())
+            hit = resolve_bar_exit(sig.side, sig.sl, sig.tp, highs[k], lows[k], spr, open_bid=opens[k])
+            if hit:
+                slip = costs.slippage_points * spec.point * (hit.reason == "sl")
+                when = ts.to_pydatetime() + fine_step - timedelta(seconds=1)
+                return when, spec.round_price(hit.price - sig.side.sign * slip), hit.reason
+        if sig.expires_at is None:
+            last, last_t = sd.bars.iloc[-1], sd.bars.index[-1].to_pydatetime() + self.tf
+            t = self._tick(sym, float(last["close"]), float(last["spread"]), last_t)
+            return t.time, t.price_for(sig.side, closing=True), "end"
+        # time exit at the close of the strategy bar that ends at expires_at (or the last bar before it)
+        j = max(sd.bars.index.searchsorted(pd.Timestamp(sig.expires_at - self.tf), side="right") - 1, 0)
+        t = self._tick(sym, float(sd.bars["close"].iat[j]), float(sd.bars["spread"].iat[j]), sig.expires_at)
+        slip = costs.slippage_points * spec.point
+        return sig.expires_at, spec.round_price(t.price_for(sig.side, closing=True) - sig.side.sign * slip), "time"
 
     def run(self, data: dict[str, SymbolData], start: datetime | None = None,
             end: datetime | None = None) -> BacktestResult:
         symbols = [s for s in self.cfg.symbols if s in data]
         hist = {s: self.strategy.history_bars(self.cfg, s) for s in symbols}
-        timeline = sorted(set().union(*(data[s].bars.index for s in symbols))) if symbols else []
-        pos_idx = {s: data[s].bars.index for s in symbols}
+        prepare = getattr(self.strategy, "prepare", None)
+        feats = {s: prepare(data[s].bars, self.cfg, s) for s in symbols} if prepare else {}
 
-        realized = self.starting_equity
-        peak = realized
+        cands: list[tuple[pd.Timestamp, str, int]] = []
+        for s in symbols:
+            idx = data[s].bars.index
+            close_times = idx + self.tf
+            mask = self._wanted(s, idx)
+            if start is not None:
+                mask &= np.asarray(close_times > pd.Timestamp(start))
+            if end is not None:
+                mask &= np.asarray(close_times <= pd.Timestamp(end))
+            cands += [(idx[i], s, int(i)) for i in np.flatnonzero(mask)]
+        cands.sort()
+
+        result = BacktestResult(pd.DataFrame(columns=TRADE_COLUMNS), {})
+        realized = peak = self.starting_equity
         day, day_start = None, realized
         trades_today: Counter = Counter()
         open_: dict[str, _Open] = {}
+        exits: list[tuple[datetime, int, str]] = []  # heap of (exit_time, seq, symbol)
+        seq = 0
         rows: list[dict] = []
-        result = BacktestResult(pd.DataFrame(columns=TRADE_COLUMNS), {})
         halted = False
 
-        def close(sym: str, when: datetime, price: float, reason: str) -> None:
+        def realize_until(t: datetime) -> None:
             nonlocal realized, peak
-            o = open_.pop(sym)
-            spec, side = self.specs[sym], o.signal.side
-            profit = self._pnl(spec, side, o.volume, o.open_price, price)
-            commission = self.costs.commission(o.volume)
-            swap = self.costs.swap(spec, side, o.volume, o.open_time, when)
-            realized += profit + commission + swap
-            peak = max(peak, realized)
-            rows.append({"symbol": sym, "side": side.value, "open_time": o.open_time, "close_time": when,
-                         "open_price": o.open_price, "close_price": price, "sl": o.signal.sl, "tp": o.signal.tp,
-                         "volume": o.volume, "profit": round(profit, 2), "commission": round(commission, 2),
-                         "swap": round(swap, 2),
-                         "r_multiple": round(r_multiple(side, o.open_price, price, o.signal.sl), 3),
-                         "close_reason": reason, "spread_at_entry": o.spread_pts, "signal_reason": o.signal.reason})
+            while exits and exits[0][0] <= t:
+                _, _, sym = heapq.heappop(exits)
+                o = open_.pop(sym)
+                spec, side, costs = self.specs[sym], o.signal.side, self.costs(sym)
+                profit = self._pnl(spec, side, o.volume, o.open_price, o.exit_price)
+                commission = costs.commission(o.volume)
+                swap = costs.swap(spec, side, o.volume, o.open_time, o.exit_time)
+                realized += profit + commission + swap
+                peak = max(peak, realized)
+                rows.append({"symbol": sym, "side": side.value, "open_time": o.open_time, "close_time": o.exit_time,
+                             "open_price": o.open_price, "close_price": o.exit_price, "sl": o.signal.sl,
+                             "tp": o.signal.tp, "volume": o.volume, "profit": round(profit, 2),
+                             "commission": round(commission, 2), "swap": round(swap, 2),
+                             "r_multiple": round(r_multiple(side, o.open_price, o.exit_price, o.signal.sl), 3),
+                             "close_reason": o.exit_reason, "spread_at_entry": o.spread_pts,
+                             "signal_reason": o.signal.reason})
 
-        for t in timeline:
+        for t, sym, i in cands:
             close_t = (t + self.tf).to_pydatetime()
+            realize_until(close_t)
             if close_t.date() != day:
                 day, day_start = close_t.date(), realized
                 trades_today.clear()
-
-            # 1) exits for open positions inside [t, close_t)
-            for sym in list(open_):
-                o, spec = open_[sym], self.specs[sym]
-                sd = data[sym]
-                fine = sd.m1 if sd.m1 is not None else sd.bars
-                seg = fine.iloc[fine.index.searchsorted(t):fine.index.searchsorted(close_t)]
-                for ts, r in seg.iterrows():
-                    if ts + timedelta(seconds=1) <= o.open_time:
-                        continue
-                    spr = self.costs.spread_price(float(r["spread"]), spec, ts.to_pydatetime())
-                    hit = resolve_bar_exit(o.signal.side, o.signal.sl, o.signal.tp, float(r["high"]), float(r["low"]),
-                                           spr, open_bid=float(r["open"]))
-                    if hit:
-                        slip = self.costs.slippage_points * spec.point * (hit.reason == "sl")
-                        close(sym, ts.to_pydatetime() + timedelta(seconds=59),
-                              spec.round_price(hit.price - o.signal.side.sign * slip), hit.reason)
-                        break
-                if sym in open_ and o.signal.expires_at is not None and close_t >= o.signal.expires_at \
-                        and t in pos_idx[sym]:
-                    j = pos_idx[sym].get_loc(t)
-                    tick = self._tick(sym, float(sd.bars["close"].iat[j]), float(sd.bars["spread"].iat[j]), close_t)
-                    slip = self.costs.slippage_points * spec.point
-                    px = tick.price_for(o.signal.side, closing=True) - o.signal.side.sign * slip
-                    close(sym, close_t, spec.round_price(px), "time")
-
-            if halted or (end is not None and close_t > end) or (start is not None and close_t <= start):
+            if halted or sym in open_:
                 continue
+            if trades_today[sym] >= 1:  # the one-trade-per-day guard would block any signal: skip evaluating
+                result.blocks[f"already traded {sym} today"] += 1
+                continue
+            sd, spec = data[sym], self.specs[sym]
+            lo = max(0, i - hist[sym] + 1)
+            bars = sd.bars.iloc[lo:i + 1]
+            tick = self._tick(sym, float(sd.bars["close"].iat[i]), float(sd.bars["spread"].iat[i]), close_t)
+            f = feats[sym].iloc[lo:i + 1] if sym in feats else None
+            decision = self.strategy.evaluate(MarketData(sym, bars, tick, spec, f), self.cfg)
+            if decision.signal is None:
+                if decision.reason != "outside window":
+                    result.skips[decision.reason.split(" (")[0].split(":")[0]] += 1
+                continue
+            state = AccountState(equity=realized, day_start_equity=day_start, peak_equity=peak,
+                                 open_total=len(open_), open_by_symbol={s: 1 for s in open_},
+                                 trades_today=dict(trades_today))
+            risk = check_entry(decision.signal, spec, tick, self.risk, state, close_t, self.news)
+            if risk.verdict is Verdict.FORCE_OFF:
+                result.forced_off.append((close_t, risk.reason))
+                halted = self.halt_on_force_off
+                continue
+            if not risk.allowed:
+                key = risk.reason.split(" ")[0] if "spread" in risk.reason else risk.reason
+                result.blocks[key] += 1
+                continue
+            sig = decision.signal
+            slip = self.costs(sym).slippage_points * spec.point
+            price = spec.round_price(tick.price_for(sig.side) + sig.side.sign * slip)
+            ex_time, ex_price, ex_reason = self._simulate_exit(sym, sd, sig, close_t)
+            open_[sym] = _Open(sym, sig, risk.volume, close_t, price, spread_points(tick, spec), ex_time, ex_price,
+                               ex_reason)
+            heapq.heappush(exits, (ex_time, seq, sym))
+            seq += 1
+            trades_today[sym] += 1
 
-            # 2) entries on symbols with a bar closing now
-            t_py = t.to_pydatetime()
-            for sym in symbols:
-                if sym in open_ or t not in pos_idx[sym] or not self.strategy.wants(t_py, self.cfg, sym):
-                    continue
-                i = pos_idx[sym].get_loc(t)
-                bars = data[sym].bars.iloc[max(0, i - hist[sym] + 1): i + 1]
-                spec = self.specs[sym]
-                tick = self._tick(sym, float(bars["close"].iat[-1]), float(bars["spread"].iat[-1]), close_t)
-                decision = self.strategy.evaluate(MarketData(sym, bars, tick, spec), self.cfg)
-                if decision.signal is None:
-                    if decision.reason != "outside window":
-                        result.skips[decision.reason.split(" (")[0].split(":")[0]] += 1
-                    continue
-                state = AccountState(equity=realized, day_start_equity=day_start, peak_equity=peak,
-                                     open_total=len(open_), open_by_symbol={s: 1 for s in open_},
-                                     trades_today=dict(trades_today))
-                risk = check_entry(decision.signal, spec, tick, self.risk, state, close_t, self.news)
-                if risk.verdict is Verdict.FORCE_OFF:
-                    result.forced_off.append((close_t, risk.reason))
-                    halted = self.halt_on_force_off
-                    continue
-                if not risk.allowed:
-                    result.blocks[risk.reason.split(" ")[0] if "spread" in risk.reason else risk.reason] += 1
-                    continue
-                slip = self.costs.slippage_points * spec.point
-                price = spec.round_price(tick.price_for(decision.signal.side) + decision.signal.side.sign * slip)
-                open_[sym] = _Open(decision.signal, risk.volume, close_t, price, spread_points(tick, spec))
-                trades_today[sym] += 1
-
-        # close anything left at the last bar
-        for sym in list(open_):
-            b = data[sym].bars
-            tick = self._tick(sym, float(b["close"].iat[-1]), float(b["spread"].iat[-1]),
-                              (b.index[-1] + self.tf).to_pydatetime())
-            close(sym, tick.time, tick.price_for(open_[sym].signal.side, closing=True), "end")
-
+        realize_until(datetime.max.replace(tzinfo=close_t.tzinfo) if cands else datetime.max)
         trades = pd.DataFrame(rows, columns=TRADE_COLUMNS)
         result.trades = trades
         result.metrics = summarize(trades, self.starting_equity)

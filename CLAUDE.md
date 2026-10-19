@@ -1,13 +1,13 @@
 # Rules for Claude Code in this repo
 
-Product spec: `docs/PRD.md` (FR-x / NFR-x ids). Build plan: milestones M0–M7 in the README.
+Product spec and workplan: `docs/PRD.md` (FR-x / NFR-x ids). Setup state and runbook: `README.md`. Research: `docs/research-report.md`.
 
 ## Safety (non-negotiable)
 - Never place orders on a live account. `bot/mt5_client.py` refuses unless `account_info().trade_mode` is DEMO, or the owner set `ALLOW_LIVE=true`.
 - Claude sessions never run anything that places, modifies or closes orders on Exness (`scripts/smoke_trade.py`, the bot in Approve/Auto). The owner runs those. Read-only checks (`scripts/check_connection.py`, `research/export_history.py`) are fine.
 - Every order must carry SL and TP. Position sizing goes through `bot/risk.py` only.
 - The bot boots in Off. Never add code that starts trading without an owner mode change.
-- Never read, print or commit `.env` values. Risk limits in `config/risk.yaml` are set by the owner, not by Claude.
+- Never print or commit `.env` secret values (report keys as set/empty only). Risk limits in `config/risk.yaml` are set by the owner, not by Claude.
 
 ## Architecture rules
 - Only files under `bot/adapters/` import `MetaTrader5` or `rpyc`. Everything else uses `bot/mt5_client.py` and the types in `bot/domain.py`, so tests run on the mock adapter.
@@ -15,6 +15,18 @@ Product spec: `docs/PRD.md` (FR-x / NFR-x ids). Build plan: milestones M0–M7 i
 - The bot is the only writer of the mode key. Every mode change writes `mode_changes` + `audit_log`.
 - Strategy, sizing, exit resolution and metrics are shared by live and backtest: `bot/strategies/`, `bot/risk.py`, `bot/fills.py`, `bot/analytics/metrics.py`. Do not fork them in `research/`.
 - Timestamps are UTC (tz-aware) everywhere. Config changes create a new version; never overwrite.
+
+## This Mac (facts that are easy to get wrong)
+- MT5 for Mac ships a 64-bit-only Wine: Windows Python is the embeddable 3.11.9 build in `C:\Python311` (the .exe
+  installer is 32-bit and cannot run). `bridge/install_windows_python.sh` reproduces it.
+- The rpyc client connects as `ClassicClient` (the Wine side gets no access to the Mac). Quitting the MT5 app kills
+  every Wine process incl. the bridge; `ops/run_bridge.sh` waits for MT5 and health-checks the port.
+- The adapter attaches to the logged-in terminal first and only logs in with `.env` credentials when the terminal is
+  on another account. Claude's own read-only runs should blank `MT5_LOGIN/MT5_PASSWORD/MT5_SERVER` (attach only).
+- MT5 "Max bars in chart" (100,000) caps exportable history; raise it temporarily for multi-year exports.
+- Docker ports 5433/6380 (Homebrew Postgres/Redis own 5432/6379). Do not change `POSTGRES_PASSWORD` once the
+  `trading_bot_pgdata` volume exists.
+- Tests use `tests/fixtures/config/`, never `config/` (which holds the owner's limits and research output).
 
 ## Workflow
 - Each feature ships with pytest tests. Run `.venv/bin/pytest` and `.venv/bin/ruff check .` before declaring a task done.

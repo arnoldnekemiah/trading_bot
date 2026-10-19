@@ -18,6 +18,7 @@ class MarketData:
     bars: pd.DataFrame  # CLOSED bars only, ascending UTC open-time index, bid OHLC
     tick: Tick  # current bid/ask (entry prices)
     spec: SymbolSpec
+    features: pd.DataFrame | None = None  # precomputed indicators aligned with `bars` (backtester); else computed
 
 
 @dataclass(frozen=True)

@@ -1,22 +1,22 @@
 # Risk configuration (FR-8, FR-9, FR-10). Seeded into the database as version 1;
 # later edits are saved from the dashboard as new versions.
 #
-# OWNER: every `null` below must be set by you before the bot will enter Approve or Auto.
-# Watch mode (paper signals only) works without them.
+# Limits chosen by the owner (2026-10-18): 0.5% risk per trade, 2% daily loss, 10% max drawdown,
+# 1 trade per symbol, 4 in total. Change them on the dashboard Settings page (saved as a new version).
 version: 1
 
 limits:
-  risk_per_trade_pct: null          # % of equity risked per trade (sizing, FR-8)
-  max_daily_loss_pct: null          # hit -> close nothing, block entries, fall back to Off
-  max_drawdown_pct: null            # from equity peak; hit -> fall back to Off
-  max_open_trades_total: null
-  max_open_trades_per_symbol: null
+  risk_per_trade_pct: 0.5           # % of equity risked per trade (sizing, FR-8)
+  max_daily_loss_pct: 2.0           # hit -> block entries, fall back to Off (open trades keep SL/TP)
+  max_drawdown_pct: 10.0            # from equity peak; hit -> fall back to Off
+  max_open_trades_total: 4
+  max_open_trades_per_symbol: 1
 
 symbols:                            # per-symbol max spread in POINTS (depends on account type)
-  EURUSD: {max_spread_points: null}
-  GBPUSD: {max_spread_points: null}
-  USDJPY: {max_spread_points: null}
-  BTCUSD: {max_spread_points: null}
+  EURUSD: {max_spread_points: 15}
+  GBPUSD: {max_spread_points: 179}
+  USDJPY: {max_spread_points: 17}
+  BTCUSD: {max_spread_points: 7704}
 
 spread_breach_seconds: 120          # spread above max for this long while trading -> fall back to Off
 approval_timeout_seconds: 60        # Approve mode: Yes/No expiry

@@ -72,12 +72,13 @@ class RpycBackend:
 
     def __init__(self, host: str, port: int, timeout: float = 30.0) -> None:
         try:
-            import rpyc
+            from rpyc.core.service import ClassicClient
             from rpyc.utils import factory
         except ImportError as e:  # pragma: no cover
             raise AdapterError("rpyc is not installed: pip install -e '.[bridge]'") from e
         try:
-            self._conn = factory.connect(host, port, rpyc.SlaveService, keepalive=True,
+            # ClassicClient: we drive the Windows side; it gets no access to this Mac process.
+            self._conn = factory.connect(host, port, ClassicClient, keepalive=True,
                                          config={"sync_request_timeout": timeout})
             self._conn.execute(HELPER_PATH.read_text())
             self._call = self._conn.namespace["_tb_call"]
@@ -142,12 +143,24 @@ class MT5ApiAdapter:
         return res
 
     def connect(self) -> None:
+        """Attach to the running terminal first; log in with .env credentials only when it is not already on
+        the configured account (avoids re-login churn and never sends the password needlessly)."""
         self.shutdown()
         self._b = self._backend_factory()
-        if not self._call("initialize", **self._init_kwargs):
+        path = {"path": self._init_kwargs["path"]} if self._init_kwargs.get("path") else {}
+        attached = self._call("initialize", **path)
+        want = self._init_kwargs.get("login")
+        if attached and want:
+            acc = self._call("account_info")
+            if not acc or acc.get("login") != want:
+                creds = {k: v for k, v in self._init_kwargs.items() if k in ("password", "server")}
+                attached = self._call("login", want, **creds)
+        elif not attached and want:
+            attached = self._call("initialize", **self._init_kwargs)
+        if not attached:
             err = self._last_error
             self.shutdown()
-            raise AdapterError(f"initialize failed: {err}")
+            raise AdapterError(f"initialize/login failed: {err}")
         self.c = self._b.consts(CONST_NAMES)
         self.offset_s = self._fixed_offset if self._fixed_offset is not None else self._detect_offset()
 
@@ -332,8 +345,8 @@ class MT5ApiAdapter:
 
 
 def rpyc_adapter(settings) -> MT5ApiAdapter:
-    host, port = settings.mt5_bridge_host, settings.mt5_bridge_port
-    return MT5ApiAdapter(lambda: RpycBackend(host, port), name="mt5linux", **_init_args(settings))
+    host, port, timeout = settings.mt5_bridge_host, settings.mt5_bridge_port, settings.mt5_bridge_timeout_s
+    return MT5ApiAdapter(lambda: RpycBackend(host, port, timeout), name="mt5linux", **_init_args(settings))
 
 
 def native_adapter(settings) -> MT5ApiAdapter:

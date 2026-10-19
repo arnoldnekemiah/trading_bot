@@ -11,7 +11,7 @@ import redis.asyncio as aioredis
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel
 
-from api.auth import create_token, decode_token, verify_password
+from api.auth import check_owner_password, create_token, decode_token, owner_login_configured
 from api.deps import audit
 from api.routes import backtests, configs, control, read
 from bot.bus import EVENT_CHANNEL, STATE_KEY, Bus
@@ -40,10 +40,10 @@ def create_app(settings: Settings | None = None, repo: Repo | None = None, bus: 
     @app.post("/auth/login")
     def login(body: LoginIn, request: Request) -> dict:
         secret = settings.jwt_secret.get_secret_value()
-        if len(secret) < 32 or not settings.owner_password_hash:
+        if len(secret) < 32 or not owner_login_configured(settings):
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "owner login not configured: set "
-                                "JWT_SECRET (32+ characters) and OWNER_PASSWORD_HASH in .env")
-        if body.username != settings.owner_username or not verify_password(body.password, settings.owner_password_hash):
+                                "OWNER_PASSWORD (and JWT_SECRET, 32+ characters) in .env, then restart the API")
+        if body.username != settings.owner_username or not check_owner_password(body.password, settings):
             app.state.repo.audit(body.username[:40], request.headers.get("X-Source", "api")[:20], "login_failed", None)
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "wrong username or password")
         audit(request, body.username, "login", None)

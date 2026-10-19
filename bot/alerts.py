@@ -254,12 +254,54 @@ class TelegramService:
         app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
+def find_chat_ids(token: str) -> list[dict]:
+    """Chats that have messaged the bot (Telegram getUpdates). Send your bot any message first."""
+    import urllib.request
+
+    with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getUpdates", timeout=15) as r:  # noqa: S310
+        data = json.loads(r.read().decode())
+    chats = {}
+    for upd in data.get("result", []):
+        msg = upd.get("message") or upd.get("edited_message") or upd.get("channel_post") or {}
+        chat = msg.get("chat")
+        if chat:
+            chats[chat["id"]] = {"id": chat["id"], "type": chat.get("type"),
+                                 "name": chat.get("title") or chat.get("username") or chat.get("first_name")}
+    return list(chats.values())
+
+
 def main() -> None:
-    from bot.config import get_settings
+    import argparse
+    import re
+    from pathlib import Path
+
+    from bot.config import PROJECT_ROOT, get_settings
     from bot.logging_setup import setup_logging
     from db.repo import Repo
 
+    ap = argparse.ArgumentParser(description="Telegram alerts service")
+    ap.add_argument("--find-chat-id", action="store_true",
+                    help="list chats that messaged the bot and write a single private chat id into .env")
+    args = ap.parse_args()
     settings = get_settings()
+    if args.find_chat_id:
+        if not settings.telegram_token:
+            raise SystemExit("set TELEGRAM_TOKEN in .env first (from @BotFather)")
+        chats = find_chat_ids(settings.telegram_token.get_secret_value())
+        if not chats:
+            raise SystemExit("no messages yet: open your bot in Telegram, send it 'hi', then run this again")
+        for c in chats:
+            print(f"chat id {c['id']}  ({c['type']}: {c['name']})")
+        private = [c for c in chats if c["type"] == "private"]
+        if len(private) == 1:
+            env = Path(PROJECT_ROOT / ".env")
+            text = env.read_text()
+            line = f"TELEGRAM_CHAT_ID={private[0]['id']}"
+            text = re.sub(r"(?m)^TELEGRAM_CHAT_ID=[^#\n]*", line + "   ", text) if "TELEGRAM_CHAT_ID=" in text \
+                else text + line + "\n"
+            env.write_text(text)
+            print(f"wrote {line} to .env")
+        return
     setup_logging("telegram", settings.log_dir)
     TelegramService(settings, Bus.from_url(settings.redis_url), Repo(settings.database_url)).run()
 

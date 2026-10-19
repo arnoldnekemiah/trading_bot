@@ -149,3 +149,18 @@ def test_websocket(stack):
     with client.websocket_connect(f"/ws?token={tok}") as ws:
         msg = ws.receive_json()
         assert msg["type"] in ("state_full", "state", "mode_changed")
+
+
+def test_plain_owner_password_from_env(stack):
+    client, _, _, _, settings = stack
+    app = client.app
+    app.state.settings = settings.model_copy(update={"owner_password_hash": "", "owner_password": "plain-pw"})
+    # the login route reads the settings captured at create_app time; rebuild to exercise the plain path
+    from api.main import create_app as _create
+
+    c2 = TestClient(_create(app.state.settings, app.state.repo, app.state.bus))
+    assert c2.post("/auth/login", json={"username": "owner", "password": "plain-pw"}).status_code == 200
+    assert c2.post("/auth/login", json={"username": "owner", "password": "nope"}).status_code == 401
+    c3 = TestClient(_create(settings.model_copy(update={"owner_password_hash": "", "owner_password": None}),
+                            app.state.repo, app.state.bus))
+    assert c3.post("/auth/login", json={"username": "owner", "password": "x"}).status_code == 503

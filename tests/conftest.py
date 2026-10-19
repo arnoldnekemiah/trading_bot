@@ -10,12 +10,14 @@ from bot.mt5_client import MT5Client
 
 # A Wednesday, mid-London session: forex market open.
 T0 = datetime(2026, 10, 14, 10, 0, tzinfo=UTC)
+# Fixed copies of the configs: tests must not depend on the owner's limits or research output in config/.
+FIXTURE_CONFIG = PROJECT_ROOT / "tests" / "fixtures" / "config"
 
 
 @pytest.fixture
 def settings(tmp_path) -> Settings:
     return Settings(_env_file=None, mt5_bridge="mock", database_url="sqlite://", redis_url="redis://fake",
-                    log_dir=tmp_path / "logs", config_dir=PROJECT_ROOT / "config",
+                    log_dir=tmp_path / "logs", config_dir=FIXTURE_CONFIG,
                     jwt_secret="test-secret-test-secret-test-secret-0123")
 
 
@@ -38,7 +40,7 @@ def client(broker) -> MT5Client:
 
 @pytest.fixture
 def risk_cfg():
-    return load_risk_config(PROJECT_ROOT / "config")
+    return load_risk_config(FIXTURE_CONFIG)
 
 
 @pytest.fixture
@@ -54,4 +56,4 @@ def risk_cfg_complete(risk_cfg):
 
 @pytest.fixture
 def strat_cfg():
-    return load_strategy_config("quiet_range", PROJECT_ROOT / "config")
+    return load_strategy_config("quiet_range", FIXTURE_CONFIG)

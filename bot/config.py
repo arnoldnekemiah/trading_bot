@@ -13,7 +13,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-_OPTIONAL_ENV = ("mt5_path", "mt5_login", "mt5_password", "mt5_server", "mt5_server_utc_offset_hours",
+_OPTIONAL_ENV = ("mt5_path", "mt5_login", "mt5_password", "mt5_server", "mt5_server_utc_offset_hours", "owner_password",
                  "telegram_token", "telegram_chat_id", "ea_files_dir", "mock_start")
 
 
@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     mt5_bridge: Literal["mock", "mt5linux", "native", "ea_files"] = "mock"
     mt5_bridge_host: str = "127.0.0.1"
     mt5_bridge_port: int = 18812
+    mt5_bridge_timeout_s: float = 30.0  # per call; history downloads can take longer (export uses 180)
     mt5_path: str | None = None
     mt5_login: int | None = None
     mt5_password: SecretStr | None = None
@@ -35,7 +36,8 @@ class Settings(BaseSettings):
 
     jwt_secret: SecretStr = SecretStr("")
     owner_username: str = "owner"
-    owner_password_hash: str = ""
+    owner_password: SecretStr | None = None  # plain dashboard password in .env (simplest), or:
+    owner_password_hash: str = ""  # argon2 hash from `python -m api.auth hash` (takes precedence)
 
     telegram_token: SecretStr | None = None
     telegram_chat_id: int | None = None

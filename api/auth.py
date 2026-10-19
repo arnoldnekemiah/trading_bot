@@ -6,6 +6,7 @@ Create the password hash for .env with:  .venv/bin/python -m api.auth hash
 from __future__ import annotations
 
 import getpass
+import hmac
 import sys
 import time
 
@@ -32,6 +33,25 @@ def verify_password(password: str, password_hash: str) -> bool:
         return _hasher.verify(password_hash, password)
     except (VerificationError, InvalidHashError):
         return False
+
+
+def _plain(value) -> str:
+    """SecretStr or str -> str ('' if unset)."""
+    if value is None:
+        return ""
+    return value.get_secret_value() if hasattr(value, "get_secret_value") else str(value)
+
+
+def check_owner_password(password: str, settings) -> bool:
+    """OWNER_PASSWORD_HASH (argon2) if set, else the plain OWNER_PASSWORD from .env (constant-time compare)."""
+    if settings.owner_password_hash:
+        return verify_password(password, settings.owner_password_hash)
+    plain = _plain(settings.owner_password)
+    return bool(plain) and hmac.compare_digest(password.encode(), plain.encode())
+
+
+def owner_login_configured(settings) -> bool:
+    return bool(settings.owner_password_hash or _plain(settings.owner_password))
 
 
 def create_token(username: str, secret: str, ttl_s: int = TOKEN_TTL_S) -> str:

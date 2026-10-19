@@ -1,190 +1,155 @@
 # MT5 trading bot (Exness demo, macOS)
 
-A Python bot that runs one quiet-range strategy on forex majors and BTCUSD against an Exness MT5 **demo** account.
-The owner controls it from a Streamlit dashboard and Telegram. Spec: [docs/PRD.md](docs/PRD.md). Rules for Claude
-Code: [CLAUDE.md](CLAUDE.md).
+A Python bot that runs one quiet-range strategy on forex majors and BTCUSD against an Exness MT5 **demo** account,
+controlled from a Streamlit dashboard and Telegram. Spec: [docs/PRD.md](docs/PRD.md) · research results:
+[docs/research-report.md](docs/research-report.md) · rules for Claude Code: [CLAUDE.md](CLAUDE.md).
 
 ```
-MT5 for Mac (Wine) ── Windows Python + MetaTrader5 ── rpyc :18812 ──┐
-                                                                    │
-                     bot (macOS, .venv)  ── Redis bus ── API (FastAPI, Docker :8000) ── Dashboard (Streamlit :8501)
-                          │                    └──────── Telegram process (Docker, optional)
-                          └── Postgres (Docker :5433)
+MT5 for Mac (Wine) ── Windows Python 3.11 + MetaTrader5 ── rpyc 127.0.0.1:18812 ──┐
+                                                                                  │
+            bot (macOS .venv, launchd) ── Redis bus ── API (Docker :8000) ── Dashboard (Docker :8501)
+                     │                         └─────── Telegram (Docker, when a token is set)
+                     └── Postgres (Docker :5433)
 ```
 
-- Only the bot talks to MT5. The API, dashboard and Telegram read Postgres/Redis and send commands over Redis.
-- The bot **always boots in Off**. Approve/Auto stay locked until you set the risk limits in `config/risk.yaml` (or on
-  the dashboard Settings page).
-- Every order carries SL and TP. Non-demo accounts are refused unless you set `ALLOW_LIVE=true`.
+- The bot **always boots in Off**; only you switch it to Watch / Approve / Auto.
+- Every order carries SL and TP at the broker. Non-demo accounts are refused unless `ALLOW_LIVE=true`.
+- Only the bot talks to MT5; the API, dashboard and Telegram send commands over Redis, and every change is audited.
 
-## Status
+## What is already set up on this Mac
 
-| Milestone | State |
+| Piece | State |
 |---|---|
-| M0 repo, Docker, tests | done |
-| M1 MT5 client, adapters, bridge scripts | code done and tested on the mock. **You:** install Windows Python in Wine, run the connection and smoke tests |
-| M2 data export + window research | tools done. **Waits on:** Exness history |
-| M3 backtester + baseline | engine done and tested on synthetic data. **Waits on:** Exness data |
-| M4 walk-forward / Monte Carlo / stress | tools done. **Waits on:** M3 baseline |
-| M5 execution bot + Telegram | done and tested on the mock. **You:** a week in Watch, then Approve |
-| M6 API + dashboard | done. **You:** run it in Docker and drive the bot from it |
-| M7 demo forward test | **You** |
+| Windows Python 3.11.9 + MetaTrader5 + rpyc 6.0.2 in MT5's Wine (`C:\Python311`) | installed, bridge verified against the demo account |
+| `.env` | created: bridge `mt5linux`, demo login + server, generated DB password, JWT secret and dashboard password (`OWNER_PASSWORD`) |
+| Docker: Postgres 5433, Redis 6380, API 8000, dashboard 8501 | running (`restart: unless-stopped`) |
+| Exness history 2023-01 → 2026-10 (M1 + M5, 4 symbols) | exported to `research/data/` |
+| Research (windows, walk-forward, holdout, Monte Carlo, stress) | done: **does NOT meet the PRD success criteria** (see below); best parameters in `config/strategies/quiet_range.yaml` for Watch-mode comparison |
+| Risk limits (your choice) | 0.5% per trade, 2% daily loss, 10% max drawdown, 1 trade per symbol, 4 total; per-symbol max spreads from the research |
+| Bridge + bot | running under `ops/supervise.sh` (restarts either if it exits); bot in **Off**, connected to the demo account |
 
-Strategy parameters in `config/strategies/quiet_range.yaml` are **placeholders** until M2/M4 research replaces them.
+## What is left for you
 
-## 1. Mac setup (M0)
+1. **Credentials in `.env`** (lines marked `<-- FILL IN`):
+   - `MT5_PASSWORD`: your demo trading password (optional while MT5 stays logged in: the bot attaches to the
+     terminal's session and only uses the password if the terminal is on another account).
+   - `OWNER_PASSWORD`: already generated; change it if you like (it is your dashboard login, user `owner`).
+   - Telegram (optional): create a bot with @BotFather, put its token in `TELEGRAM_TOKEN`, send the bot any
+     message, then run `.venv/bin/python -m bot.alerts --find-chat-id` (writes `TELEGRAM_CHAT_ID`).
+2. **In MT5**, click the **Algo Trading** button (green). Without it the bot refuses Approve/Auto.
+3. Start or restart everything:
 
 ```bash
-brew install python@3.11
+scripts/start.sh
+```
+
+Then open http://127.0.0.1:8501, log in as `owner`, and switch to **Watch** (paper signals).
+
+**Research verdict (read before leaving Watch):** on Exness Standard-account data 2023-01 → 2026-10, the baseline
+quiet-range engine loses money in-sample, walk-forward out-of-sample and in the untouched 12-month holdout for all four
+symbols (holdout portfolio profit factor 0.38; best in-sample R profit factor per symbol 0.56-0.82 across 256
+parameter sets). The PRD gate for Phase 5 is therefore not met: keep the bot in Watch to compare paper signals with the
+backtest, and treat Approve/Auto as unproven. Ideas worth testing next are in the report (different windows, a
+Raw/Zero account with tighter spreads, trend/breakout engine). Full details:
+[docs/research-report.md](docs/research-report.md).
+
+## Everyday commands
+
+```bash
+scripts/status.sh
 ```
 
 ```bash
-python3.11 -m venv .venv && .venv/bin/pip install -e '.[bridge,api,dashboard,telegram,research,dev]'
+scripts/stop.sh
 ```
 
 ```bash
-cp .env.example .env
+scripts/start.sh
 ```
 
-Fill in `.env`:
+- `start.sh`: Docker services, opens MT5, starts the bridge + bot under `ops/supervise.sh` (auto-restart).
+- `status.sh`: Docker, MT5, bridge, bot heartbeat/mode/equity, supervisor and launchd agents.
+- `stop.sh`: switches the bot to Off and stops it and the bridge (`--all` also stops Docker). Open positions keep their
+  broker-side SL/TP.
+- Logs: `logs/bot.jsonl` (structured, daily rotation), `logs/bot.err.log`, `logs/bridge.out.log`.
+- Telegram commands: `/status /off /watch /approve /auto /closeall`; approvals arrive with Yes/No buttons; it also
+  alerts when the bot heartbeat goes stale.
 
-- `POSTGRES_PASSWORD`, plus the same password inside `DATABASE_URL`.
-- `JWT_SECRET`, generated with `.venv/bin/python -c "import secrets; print(secrets.token_urlsafe(48))"`.
-- `OWNER_PASSWORD_HASH`, generated with `.venv/bin/python -m api.auth hash`. Paste the whole line it prints.
-- `TELEGRAM_*` later.
+Keep in mind (macOS):
 
-Docker uses ports **5433/6380** because Homebrew Postgres/Redis already use 5432/6379 on this Mac.
+- MT5 must be open and logged in, and the Mac on and on power, during the trading windows (see the report; several are
+  around 22:00-23:59 and 03:30-05:30 UTC). The bot holds a `caffeinate -is` assertion while it runs.
+- Quitting MT5 kills every Wine process, including the bridge; the supervisor restarts the bridge once MT5 is back.
+- Docker Desktop should start at login (Docker Desktop → Settings → General) so the database is there for the bot.
 
-Start Docker Desktop (Settings → Resources: about 4 GB of memory), then:
+### Auto-start at login (optional)
 
-```bash
-docker compose up -d postgres redis
-```
+`scripts/start.sh` runs everything until you log out or restart the Mac. To have macOS start it at login with
+launchd (`ops/launchd/`), macOS must let background jobs read this folder: the project is in `~/Documents`, which
+privacy protection hides from launchd jobs ("Operation not permitted" in `logs/bot.err.log`). Either:
 
-```bash
-.venv/bin/alembic upgrade head
-```
+- System Settings → Privacy & Security → Full Disk Access → `+` → add `/bin/bash` (press Cmd+Shift+G and type the
+  path), then run `ops/launchd/install.sh install all`; or
+- move the project out of `~/Documents` (e.g. `~/trading-bot`), recreate `.venv` there, and install the agents.
 
-```bash
-.venv/bin/pytest
-```
+Only one of the supervisor and the launchd agents should run; `scripts/stop.sh` stops both.
 
-In MT5 for Mac:
+## Optional checks
 
-1. Log in to the Exness **demo** account.
-2. Enable Tools → Options → Expert Advisors → **Allow algorithmic trading**. The Algo Trading button turns green.
-3. Market Watch → Show All.
-
-## 2. Bridge (M1)
-
-mt5linux 1.x has turned into a container runtime, so the bridge is now a plain **rpyc** server under Windows Python in
-MT5's Wine: `bridge/rpyc_server.py`, bound to 127.0.0.1 only. The Mac side, `bot/adapters/mt5_api.py`, ships a small
-helper there and exchanges JSON with it.
-
-One-time install. This downloads `python-3.11.9-amd64.exe` from python.org, then installs `MetaTrader5` and
-`rpyc==6.0.2` into the Wine prefix:
-
-```bash
-bridge/install_windows_python.sh
-```
-
-Start the bridge in its own terminal, with MT5 open:
-
-```bash
-bridge/start_bridge.sh
-```
-
-Set `MT5_BRIDGE=mt5linux` in `.env`, then run the read-only check. It prints the balance, the broker symbol names and
-the specs:
+Read-only connection check (balance, symbol names, specs):
 
 ```bash
 .venv/bin/python scripts/check_connection.py
 ```
 
-Phase 2 gate. **You run this.** It places and closes one minimum-size DEMO trade, then watches reconnects while you
-quit and reopen MT5:
+PRD Phase 2 gate, run by you: opens and closes one minimum-size **demo** trade, then watches reconnects while you quit
+and reopen MT5:
 
 ```bash
 .venv/bin/python scripts/smoke_trade.py --symbol EURUSD
 ```
 
-If the rpyc bridge proves unstable, the fallback is the EA file bridge (`bridge/ea/README.md`), then a Parallels VM.
-
-## 3. Research (M2–M4)
+## Research again (new data or new ideas)
 
 ```bash
 .venv/bin/python -m research.export_history --start 2023-01-01 --timeframes M1,M5
 ```
 
 ```bash
-.venv/bin/python -m research.windows
+.venv/bin/python -m research.run_research --write-config --save-db
 ```
 
-```bash
-.venv/bin/python -m research.run_backtest --risk-pct 1.0 --commission 3.5 --montecarlo --save "baseline v1"
-```
+- The export is read-only. MT5's "Max bars in chart" (100,000 by default) caps how far back the terminal serves
+  history; raise it in Tools → Options → Charts for multi-year exports.
+- `run_research` ranks windows on in-sample data, runs the parameter grid, walk-forward (12 m train / 3 m test), keeps
+  the last 12 months as an untouched holdout, then Monte Carlo and spread/rollover stress, and rewrites the report.
+  `--write-config` updates the strategy YAML; saving it on the dashboard Settings page (or a fresh database) makes it
+  the active version.
+- `research.run_backtest --synthetic --risk-pct 1.0` is a plumbing check on synthetic data (numbers mean nothing).
 
-```bash
-.venv/bin/python -m research.run_backtest --synthetic --risk-pct 1.0
-```
-
-- `research.windows` ranks the quiet windows per symbol and writes them to `research/reports/`.
-- `run_backtest` with `--save` keeps the run for the dashboard's Backtest vs live page. `--risk-pct` and `--commission`
-  are research assumptions you choose.
-- The `--synthetic` run is a plumbing check only; the numbers mean nothing.
-- Walk-forward (`research/walkforward.py`) keeps the last 12 months untouched. Call `holdout_eval` once, at the end.
-- Monte Carlo is in `research/montecarlo.py`. Spread, rollover and news-day stress tests are in `research/stress.py`.
-
-## 4. Run the bot, API and dashboard (M5–M6)
-
-```bash
-docker compose up -d --build
-```
-
-```bash
-.venv/bin/python -m bot.main
-```
-
-Then:
-
-- Dashboard: http://127.0.0.1:8501. Log in with `OWNER_USERNAME` and your password.
-- API docs: http://127.0.0.1:8000/docs.
-- Telegram (after setting `TELEGRAM_TOKEN` and `TELEGRAM_CHAT_ID`):
-
-  ```bash
-  docker compose --profile telegram up -d telegram
-  ```
-
-  Commands: `/status /off /watch /approve /auto /closeall`. Approvals arrive with Yes/No buttons. It also alerts if
-  the bot heartbeat goes stale.
-
-Keep the bridge and the bot alive with launchd: they restart if they die, and the bot still boots in Off.
-
-```bash
-ops/launchd/install.sh install all
-```
-
-Keep the Mac awake during trading windows (on power, sleep disabled):
-
-```bash
-caffeinate -dis
-```
-
-### Try everything without MT5
-
-`MT5_BRIDGE=mock` replays a synthetic market. `MOCK_SPEED=60` means one simulated minute per second.
-`MOCK_START=21:45` starts just before the placeholder 22:00 window.
+## Try everything without MT5
 
 ```bash
 MT5_BRIDGE=mock MOCK_SPEED=60 MOCK_START=21:45 .venv/bin/python -m bot.main
 ```
 
-## Layout
+`MT5_BRIDGE=mock` replays a synthetic market at 60x speed; use a separate database if you do this next to the real
+setup.
+
+## Development
+
+```bash
+.venv/bin/pytest
+```
+
+```bash
+.venv/bin/ruff check .
+```
 
 | Path | What |
 |---|---|
-| `bot/adapters/` | `mock` (replay broker), `mt5_api` (rpyc bridge + native), `ea_files` stub. The only place MT5 is imported |
-| `bot/mt5_client.py` | Connection and backoff, demo guard, symbol suffix resolver, serialized and logged calls (FR-1 to FR-3) |
+| `bot/adapters/` | `mock` (replay broker), `mt5_api` (rpyc bridge + native), `ea_files` stub. Only place MT5 is imported |
+| `bot/mt5_client.py` | Connection + backoff, demo guard, symbol suffix resolver, serialized and logged calls (FR-1 to FR-3) |
 | `bot/strategies/` | Plug-in interface + `quiet_range` (FR-4) |
 | `bot/risk.py` | Sizing (rounds down) and limits (FR-8 to FR-10); shared with the backtester |
 | `bot/orders.py` | SL/TP mandatory, filling fallback, bounded retries, break-even/trailing (FR-11 to FR-13) |
@@ -196,16 +161,8 @@ MT5_BRIDGE=mock MOCK_SPEED=60 MOCK_START=21:45 .venv/bin/python -m bot.main
 | `db/` | SQLAlchemy models, Alembic migrations, repository (FR-14) |
 | `api/` | FastAPI: JWT login, REST, WebSocket, audit (FR-16 to FR-18) |
 | `dashboard/` | Streamlit: Live, Analytics, Journal, Settings, Backtest vs live (FR-19 to FR-23) |
-| `research/` | Export, window ranking, backtester, walk-forward, Monte Carlo, stress |
-| `scripts/` | `check_connection.py` (read-only), `smoke_trade.py` (owner-run) |
-| `bridge/`, `ops/launchd/` | Wine bridge scripts; launchd agents |
+| `research/` | Export, window ranking, event-driven backtester, walk-forward, Monte Carlo, stress, `run_research` |
+| `scripts/` | `start/stop/status.sh`, `init_env.py`, `check_connection.py`, `smoke_trade.py` |
+| `bridge/`, `ops/` | Wine bridge install/start; `supervise.sh`; launchd agents and their wrappers |
 
-## Open decisions (from the PRD)
-
-| Decision | Interim default |
-|---|---|
-| Symbols | EURUSD, GBPUSD, USDJPY + BTCUSD |
-| Account type | Whichever you open; costs come from the symbol specs and `--commission` |
-| Risk limits | `null`, so Approve/Auto stay locked |
-| News source | `config/news.csv` + free weekly calendar feed (`news.feed` in risk.yaml) |
-| Telegram / Mac off | Your chat id only. Mac off means no trading; broker SL/TP protect open positions; the bot boots Off afterwards |
+The EA file bridge (`bridge/ea/README.md`) is a documented fallback only; the rpyc bridge works on this Mac.
