@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from api.auth import current_user
 from api.deps import bus, repo
@@ -87,3 +87,16 @@ def get_audit(request: Request, limit: int = 200, action: str | None = None) -> 
 @router.get("/errors")
 def get_errors(request: Request, limit: int = 100) -> list[dict]:
     return [row_to_dict(r) for r in repo(request).errors(limit)]
+
+
+@router.get("/reports/performance.pdf")
+def performance_pdf(request: Request, days: int = Query(7, ge=1, le=365), start: datetime | None = None,
+                    end: datetime | None = None) -> Response:
+    """Performance PDF (live + paper trades, equity, breakdowns, signals) for a period (default last 7 days)."""
+    from bot.reporting.live import period_report
+
+    end = end or datetime.now(UTC)
+    start = start or end - timedelta(days=days)
+    pdf = period_report(repo(request), start, end, "Performance report")
+    return Response(pdf, media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="performance_{end:%Y%m%d_%H%M}.pdf"'})

@@ -148,3 +148,17 @@ def test_time_helpers():
                             "21:00")
     assert not crosses_rollover(datetime(2026, 10, 14, 21, 5, tzinfo=UTC),
                                 datetime(2026, 10, 14, 23, 0, tzinfo=UTC), "21:00")
+
+
+def test_forex_factory_feed_parse_and_archive(tmp_path):
+    from bot.news import StaticCalendar, archive_events, load_csv, parse_weekly_feed
+
+    raw = ('[{"title":"CPI y/y","country":"GBP","date":"2026-10-21T02:00:00-04:00","impact":"High"},'
+           '{"title":"Retail Sales","country":"USD","date":"2026-10-22T08:30:00-04:00","impact":"Medium"}]')
+    ev = parse_weekly_feed(raw)
+    assert ev[0].time == datetime(2026, 10, 21, 6, 0, tzinfo=UTC) and ev[0].impact == "high"
+    path = tmp_path / "ff.csv"
+    assert archive_events(path, ev) == 2 and archive_events(path, ev) == 0  # deduplicated
+    cal = StaticCalendar(load_csv(path))
+    assert "CPI" in cal.blackout("GBPUSD", datetime(2026, 10, 21, 6, 20, tzinfo=UTC), 30, 30, ["high"])
+    assert cal.blackout("XAUUSD", datetime(2026, 10, 21, 6, 20, tzinfo=UTC), 30, 30, ["high"]) is None

@@ -1,0 +1,20 @@
+# Asian-range breakout at the London open (M15). Off until research enables symbols.
+name: session_breakout
+version: 1
+magic: 260104
+timeframe: M15
+symbols: []
+defaults:
+  atr_period: 14
+  range_start_utc: "00:00"
+  range_end_utc: "07:00"
+  entry_end_utc: "11:00"
+  exit_utc: "16:00"
+  buffer_atr: 0.1
+  max_range_atr: null
+  sl: range_mid                  # range_mid | range_opposite | atr
+  sl_atr_mult: 1.5
+  rr: 1.5
+  trend_filter: none
+  ema_period: 200
+overrides: {}

@@ -66,3 +66,21 @@ def test_wait_for_services(tmp_path):
         c.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32))")
         c.exec_driver_sql("INSERT INTO alembic_version VALUES ('0001')")
     assert wait_for_services(repo, bus, max_wait_s=5, sleep=sleeps.append) is True
+
+
+def test_enable_strategy_saves_a_new_version():
+    from bot.config import load_strategy_config
+    from tests.conftest import FIXTURE_CONFIG
+
+    spec = importlib.util.spec_from_file_location("enable_strategy", ROOT / "scripts" / "enable_strategy.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    repo = Repo("sqlite://")
+    repo.create_all()
+    repo.seed_config("order_block", load_strategy_config("order_block", FIXTURE_CONFIG).model_dump())
+    v = mod.set_symbols(repo, "order_block", ["xauusd"])
+    assert v == 2 and repo.active_config("order_block")[1]["symbols"] == ["XAUUSD"]
+    assert mod.set_symbols(repo, "order_block", []) == 3 and repo.active_config("order_block")[1]["symbols"] == []
+    assert [r.version for r in repo.config_versions("order_block")] == [3, 2, 1]  # old versions are kept
+    with pytest.raises(SystemExit):
+        mod.set_symbols(repo, "risk", ["XAUUSD"])

@@ -40,6 +40,7 @@ class CommandType(StrEnum):
     REJECT = "reject"  # args: signal_id
     SET_SWITCH = "set_switch"  # args: strategy, symbol (optional), enabled
     RELOAD_CONFIG = "reload_config"
+    PLAN = "plan"  # publish the trade plan (zones being watched) as a PLAN event
     PING = "ping"
 
 
@@ -55,6 +56,8 @@ class EventType(StrEnum):
     ERROR = "error"
     ALERT = "alert"
     STATE = "state"
+    SESSION_ENDED = "session_ended"  # data: start, end (ISO), report (local PDF path)
+    PLAN = "plan"  # data: reason (requested|mode|new zone), items [{symbol, strategy, zones, chart, ...}]
 
 
 @dataclass

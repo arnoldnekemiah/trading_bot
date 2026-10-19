@@ -72,8 +72,25 @@ scripts/start.sh
 - `stop.sh`: switches the bot to Off and stops it and the bridge (`--all` also stops Docker). Open positions keep their
   broker-side SL/TP.
 - Logs: `logs/bot.jsonl` (structured, daily rotation), `logs/bot.err.log`, `logs/bridge.out.log`.
-- Telegram commands: `/status /off /watch /approve /auto /closeall`; approvals arrive with Yes/No buttons; it also
-  alerts when the bot heartbeat goes stale.
+- Telegram (@neketrader_bot, only your chat is obeyed):
+  - `/stop` - stop trading now (mode Off; open trades keep their broker-side SL/TP); `/stop close` - stop and close
+    every bot position;
+  - `/status`, `/off /watch /approve /auto`, `/closeall`, `/report [days]` (performance PDF, default 7 days);
+  - `/plan` - the trade plan: fresh order-block / supply-demand zones with planned entry, SL, TP and lots (chart
+    attached). It is also sent on every switch to Watch/Approve/Auto, and a "new zone" message when one forms;
+  - approvals arrive with Yes/No buttons; alerts when the bot heartbeat goes stale.
+
+## Performance reports (PDF)
+
+- **After every bot run**: when the bot stops, it writes `reports/sessions/session_<start>_<end>.pdf` and Telegram
+  sends the same report.
+- **Daily**: Telegram sends the daily summary with a PDF of the day.
+- **On demand**: `/report 30` in Telegram, or Analytics → "Build PDF report for this period" on the dashboard.
+- **After every research run**: `reports/research/research_<timestamp>.pdf`, the latest also at
+  `docs/research-report.pdf`.
+
+Each report has the summary metrics, equity and drawdown, the R distribution, breakdowns by strategy, symbol,
+session and weekday, the trade list, and (for live reports) the paper trades from Watch mode and the signal log.
 
 Keep in mind (macOS):
 
@@ -112,19 +129,31 @@ and reopen MT5:
 ## Research again (new data or new ideas)
 
 ```bash
-.venv/bin/python -m research.export_history --start 2023-01-01 --timeframes M1,M5
+.venv/bin/python -m research.export_history --symbols XAUUSD,GBPUSD --start 2023-01-01 --timeframes M1,M5
 ```
 
 ```bash
-.venv/bin/python -m research.run_research --write-config --save-db
+.venv/bin/python -u -m research.run_research --symbols XAUUSD,GBPUSD --write-config --save-db
 ```
+
+Engines compared by the lab (all share the live bot's sizing, risk guards and exit code):
+
+| Engine | Idea | Timeframe |
+|---|---|---|
+| `order_block` | last opposite candle before an impulse that breaks structure; first return to it | M15 |
+| `supply_demand` | base of small candles + explosive leg-out; first return to the fresh zone | M15 |
+| `session_breakout` | close beyond the Asian range (00:00-07:00 UTC) in the London morning | M15 |
+| `quiet_range` | fade the edges of the quietest hour's range (the PRD baseline) | M5 |
 
 - The export is read-only. MT5's "Max bars in chart" (100,000 by default) caps how far back the terminal serves
   history; raise it in Tools → Options → Charts for multi-year exports.
-- `run_research` ranks windows on in-sample data, runs the parameter grid, walk-forward (12 m train / 3 m test), keeps
-  the last 12 months as an untouched holdout, then Monte Carlo and spread/rollover stress, and rewrites the report.
-  `--write-config` updates the strategy YAML; saving it on the dashboard Settings page (or a fresh database) makes it
-  the active version.
+- `run_research` backtests every grid combination (`research/grids.py`), walk-forward tests each engine (12 m train /
+  3 m test), chooses the engine per symbol on out-of-sample results only, checks the untouched last 12 months once,
+  runs Monte Carlo and spread stress, and writes the PDF. `--write-config` enables the chosen engine per symbol in
+  `config/strategies/*.yaml` and sets max spreads in `config/risk.yaml`; `--save-db` also saves them as new config
+  versions and tells the running bot to reload.
+- News: the live bot uses Forex Factory's weekly calendar and archives every week it fetches to
+  `research/data/news/forexfactory.csv`, which future backtests can use.
 - `research.run_backtest --synthetic --risk-pct 1.0` is a plumbing check on synthetic data (numbers mean nothing).
 
 ## Try everything without MT5

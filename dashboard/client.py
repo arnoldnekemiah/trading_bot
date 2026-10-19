@@ -31,6 +31,9 @@ class Api:
         except httpx.HTTPError as e:
             raise ApiError(f"API unreachable at {self.base}: {e}") from e
         if r.status_code == 401:
+            if not self.token:  # the login call itself
+                raise ApiError("wrong username or password (the API checks OWNER_PASSWORD / OWNER_PASSWORD_HASH "
+                               "in .env as they were when it started)")
             st.session_state.pop("token", None)
             raise ApiError("session expired - log in again")
         if r.status_code >= 400:
@@ -40,6 +43,17 @@ class Api:
                 detail = r.text
             raise ApiError(f"{r.status_code}: {detail}")
         return r.json()
+
+    def get_bytes(self, path: str, **params: Any) -> bytes:
+        headers = {"X-Source": "dashboard", **({"Authorization": f"Bearer {self.token}"} if self.token else {})}
+        try:
+            r = httpx.get(self.base + path, headers=headers, timeout=120,
+                          params={k: v for k, v in params.items() if v is not None})
+        except httpx.HTTPError as e:
+            raise ApiError(f"API unreachable at {self.base}: {e}") from e
+        if r.status_code >= 400:
+            raise ApiError(f"{r.status_code}: {r.text[:200]}")
+        return r.content
 
     def get(self, path: str, **params: Any) -> Any:
         return self._req("GET", path, params={k: v for k, v in params.items() if v is not None})

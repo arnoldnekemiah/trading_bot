@@ -139,22 +139,26 @@ def live() -> None:
             _report(_call(api.post, "/close-all"))
 
     st.subheader("Strategy and symbol switches")
-    cfg = _call(api.get, "/configs/quiet_range")
+    st.caption("Only strategies with symbols in their config are listed (Settings enables symbols).")
     state = ((_call(api.get, "/status") or {}).get("state")) or {}
     switches = state.get("switches", {})
-    if cfg:
-        strat = cfg["data"]["name"]
-        cols = st.columns(len(cfg["data"]["symbols"]) + 1)
 
-        def toggle(key: str, symbol: str | None) -> None:
-            _report(_call(api.post, "/switches",
-                          {"strategy": strat, "symbol": symbol, "enabled": st.session_state[key]}))
+    def toggle(key: str, strat: str, symbol: str | None) -> None:
+        _report(_call(api.post, "/switches", {"strategy": strat, "symbol": symbol, "enabled": st.session_state[key]}))
 
-        cols[0].toggle(f"{strat} (all)", value=switches.get(strat, True), key="sw_all", on_change=toggle,
-                       args=("sw_all", None))
-        for col, sym in zip(cols[1:], cfg["data"]["symbols"], strict=True):
-            k = f"sw_{sym}"
-            col.toggle(sym, value=switches.get(f"{strat}:{sym}", True), key=k, on_change=toggle, args=(k, sym))
+    for strat in [n for n in (_call(api.get, "/configs") or []) if n != "risk"]:
+        cfg = _call(api.get, f"/configs/{strat}")
+        symbols = (cfg or {}).get("data", {}).get("symbols") or []
+        if not symbols:
+            continue
+        cols = st.columns(len(symbols) + 1)
+        k_all = f"sw_{strat}"
+        cols[0].toggle(f"{strat} (all)", value=switches.get(strat, True), key=k_all, on_change=toggle,
+                       args=(k_all, strat, None))
+        for col, sym in zip(cols[1:], symbols, strict=True):
+            k = f"sw_{strat}_{sym}"
+            col.toggle(sym, value=switches.get(f"{strat}:{sym}", True), key=k, on_change=toggle,
+                       args=(k, strat, sym))
 
 
 # --------------------------------------------------------------------------- Analytics (FR-20)
@@ -176,6 +180,11 @@ def analytics() -> None:
     api = _api()
     st.title("Analytics")
     kind, start, end, sym = _range_filters("an")
+    if st.button("Build PDF report for this period", icon=":material/picture_as_pdf:"):
+        pdf = _call(api.get_bytes, "/reports/performance.pdf", start=start, end=end)
+        if pdf:
+            st.download_button("Download PDF", pdf, file_name=f"performance_{(end or '')[:10]}.pdf",
+                               mime="application/pdf", type="primary")
     m = _call(api.get, "/stats", kind=kind, start=start, end=end, symbol=sym)
     if not m:
         return
@@ -273,8 +282,10 @@ def journal() -> None:
 def settings() -> None:
     api = _api()
     st.title("Settings")
-    name = st.selectbox("Config", ["risk", "quiet_range"],
-                        format_func={"risk": "Risk limits", "quiet_range": "Quiet-range strategy"}.get)
+    names = _call(api.get, "/configs") or ["risk"]
+    names = ["risk", *[n for n in names if n != "risk"]]
+    name = st.selectbox("Config", names, format_func=lambda n: "Risk limits" if n == "risk"
+                        else f"Strategy: {n.replace('_', ' ')}")
     cur = _call(api.get, f"/configs/{name}")
     if not cur:
         return

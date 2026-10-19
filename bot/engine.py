@@ -12,7 +12,9 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
+import pandas as pd
 from loguru import logger
 
 from bot import retcodes as rc
@@ -26,7 +28,17 @@ from bot.mt5_client import MT5Client
 from bot.orders import OrderManager, managed_sl, signal_id_from_comment
 from bot.paper import PaperTracker
 from bot.reconciler import Reconciler
-from bot.risk import AccountState, NewsCalendar, Verdict, account_breach, check_entry, entry_guards, spread_points
+from bot.reporting.charts import chart_from_bars
+from bot.risk import (
+    AccountState,
+    NewsCalendar,
+    Verdict,
+    account_breach,
+    check_entry,
+    entry_guards,
+    size_position,
+    spread_points,
+)
 from bot.strategies import STRATEGIES, MarketData, Strategy
 
 
@@ -38,6 +50,10 @@ class Timers:
     equity: float = 0.0
     state: float = 0.0
     account: float = 0.0
+
+
+def _zone_key(z: dict) -> tuple:
+    return z["side"], z["low"], z["high"]
 
 
 class Engine:
@@ -63,6 +79,9 @@ class Engine:
         self._peak_equity = 0.0
         self._login: int | None = None
         self._stop = False
+        self.session_start = datetime.now(UTC)
+        self._charts: dict[str, dict] = {}  # signal id -> setup chart for Telegram
+        self._zones_seen: dict[tuple[str, str], set] = {}  # (strategy, symbol) -> fresh zones already announced
         self.last_report = None
 
     # ------------------------------------------------------------------ config
@@ -146,7 +165,33 @@ class Engine:
             time.sleep(max(0.0, self.settings.loop_interval_s - (time.monotonic() - started)))
         self.modes.force_off("bot shutting down", source="bot")
         self.client.shutdown()
+        self.end_session()
         logger.info("bot stopped")
+
+    def end_session(self) -> Path | None:
+        """After every bot run: write the session's performance PDF and announce it (Telegram sends it too)."""
+        start, end = self.session_start, datetime.now(UTC)
+        path = None
+        try:
+            from bot.reporting.live import period_report
+
+            active = ", ".join(f"{n} {c.symbols}" for n, c in self.strat_cfgs.items() if c.symbols) or "none enabled"
+            pdf = period_report(self.repo, start, end, "Bot session report",
+                                notes=[f"Session {start:%Y-%m-%d %H:%M} -> {end:%Y-%m-%d %H:%M} UTC",
+                                       f"Strategies: {active}"])
+            folder = self.settings.reports_dir / "sessions"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"session_{start:%Y%m%d_%H%M}_{end:%H%M}.pdf"
+            path.write_bytes(pdf)
+            logger.info("session report written to {}", path)
+        except Exception as e:
+            logger.error("session report failed: {}", e)
+        try:
+            self.bus.publish_event(EventType.SESSION_ENDED, {"start": start.isoformat(), "end": end.isoformat(),
+                                                             "report": str(path) if path else None})
+        except Exception as e:
+            logger.error("could not announce session end: {}", e)
+        return path
 
     def now(self) -> datetime:
         """Market time (UTC). The mock replays faster than wall time, so never use the wall clock for bars."""
@@ -269,22 +314,34 @@ class Engine:
                 bar_open = self.candles.new_closed(self.client, sym, cfg.timeframe, now)
                 if bar_open is None or not self.modes.trading or not self.bus.is_enabled(name, sym):
                     continue
-                if not strat.wants(bar_open, cfg, sym):
+                zones = hasattr(strat, "active_zones")
+                wants = strat.wants(bar_open, cfg, sym)
+                if not wants and not zones:
                     continue
                 bars = closed_bars(self.client, sym, cfg.timeframe, strat.history_bars(cfg, sym), now)
+                if zones:  # zones form at any hour; they are traded inside the session
+                    self.announce_new_zones(name, cfg, sym, bars, now)
+                if not wants:
+                    continue
                 tick = self.client.tick(sym)
                 decision = strat.evaluate(MarketData(sym, bars, tick, self.client.spec(sym)), cfg)
                 logger.debug("{} {} {}: {}", name, sym, bar_open, decision.reason)
                 if decision.signal is not None:
-                    self.handle_signal(decision.signal, cfg)
+                    self.handle_signal(decision.signal, cfg, bars)
 
-    def handle_signal(self, signal: Signal, cfg: StrategyConfig) -> None:
+    def handle_signal(self, signal: Signal, cfg: StrategyConfig, bars: pd.DataFrame | None = None) -> None:
         mode = self.modes.mode
         now = self.now()
         spec, tick = self.client.spec(signal.symbol), self.client.tick(signal.symbol)
         self.repo.add_signal(signal, mode.value, "new")
+        chart = chart_from_bars(bars, cfg.timeframe) if bars is not None and len(bars) else None
+        if chart is not None:  # shown with the approval request and the "trade opened" message
+            self._charts[signal.id] = chart
+            while len(self._charts) > 50:
+                self._charts.pop(next(iter(self._charts)))
         event = {"signal_id": signal.id, "symbol": signal.symbol, "side": signal.side.value, "entry": signal.entry,
-                 "sl": signal.sl, "tp": signal.tp, "reason": signal.reason, "mode": mode.value}
+                 "sl": signal.sl, "tp": signal.tp, "reason": signal.reason, "mode": mode.value,
+                 "strategy": signal.strategy}
         self.bus.publish_event(EventType.SIGNAL, event)
 
         if mode is Mode.WATCH:
@@ -317,9 +374,75 @@ class Engine:
                                               "strategy": signal.strategy, "expires_in": ttl}, ttl)
             self.repo.set_signal_status(signal.id, "pending", decision.reason)
             self.bus.publish_event(EventType.APPROVAL_REQUEST, {**event, "volume": decision.volume,
-                                                                "risk": decision.reason, "expires_in": ttl})
+                                                                "risk": decision.reason, "expires_in": ttl,
+                                                                "chart": chart})
             return
         self.execute(signal, decision.volume, cfg.magic, actor="bot")
+
+    # ------------------------------------------------------------------ trade plan (zones being watched)
+
+    def plan_item(self, name: str, cfg: StrategyConfig, sym: str, bars: pd.DataFrame) -> dict | None:
+        """Fresh zones of a zone engine on one symbol with planned entry/SL/TP and size (all, nearest first)."""
+        strat = self.strategies[name]
+        if not hasattr(strat, "active_zones") or len(bars) < 50:
+            return None
+        spec, tick = self.client.spec(sym), self.client.tick(sym)
+        x = strat.context(bars, strat.prepare(bars, cfg, sym))
+        i = len(bars) - 1
+        p = strat.params(cfg, sym)
+        a = float(x["atr"][i])
+        mid = (tick.bid + tick.ask) / 2
+        acc = self.client.account
+        risk_pct = self.risk_cfg.limits.risk_per_trade_pct or 0.0
+        zones = []
+        for z in strat.active_zones(x, i, sym, cfg):
+            size = size_position(acc.equity if acc else 0.0, risk_pct, z["entry"], z["sl"], spec)
+            zones.append({**{k: spec.round_price(z[k]) for k in ("low", "high", "entry", "sl", "tp")},
+                          "side": z["side"], "trend_ok": z["trend_ok"], "formed": z["formed"].isoformat(),
+                          "valid_until": z["valid_until"].isoformat(), "lots": size.volume,
+                          "risk": round(size.risk_amount, 2),
+                          "distance_atr": round(abs(z["entry"] - mid) / a, 1) if a > 0 else None})
+        zones.sort(key=lambda z: z["distance_atr"] if z["distance_atr"] is not None else 1e9)
+        return {"symbol": sym, "strategy": name, "timeframe": cfg.timeframe, "bid": tick.bid, "ask": tick.ask,
+                "atr": round(a, spec.digits), "session": f"{p.session.start_utc}-{p.session.end_utc} UTC",
+                "confirm": p.confirm, "rr": p.exit.rr, "trend_filter": p.trend_filter, "zones": zones,
+                "chart": chart_from_bars(bars, cfg.timeframe)}
+
+    def publish_plan(self, reason: str) -> list[dict]:
+        """The trade plan of every enabled zone engine/symbol as one PLAN event (Telegram /plan, mode changes)."""
+        now = self.now()
+        items = []
+        for name, cfg in self.strat_cfgs.items():
+            strat = self.strategies[name]
+            if not hasattr(strat, "active_zones"):
+                continue
+            for sym in cfg.symbols:
+                if not self.bus.is_enabled(name, sym):
+                    continue
+                bars = closed_bars(self.client, sym, cfg.timeframe, strat.history_bars(cfg, sym), now)
+                item = self.plan_item(name, cfg, sym, bars)
+                if item is not None:
+                    items.append(item)
+                    self._zones_seen[(name, sym)] = {_zone_key(z) for z in item["zones"]}
+        self.bus.publish_event(EventType.PLAN, {"reason": reason, "time": now.isoformat(), "items": items})
+        return items
+
+    def announce_new_zones(self, name: str, cfg: StrategyConfig, sym: str, bars: pd.DataFrame, now: datetime) -> None:
+        """After a closed bar while trading: publish zones that were not there before ("new zone")."""
+        try:
+            item = self.plan_item(name, cfg, sym, bars)
+        except Exception as e:
+            logger.error("plan {} {} failed: {}", name, sym, e)
+            return
+        if item is None:
+            return
+        keys = {_zone_key(z) for z in item["zones"]}
+        seen = self._zones_seen.get((name, sym))
+        self._zones_seen[(name, sym)] = keys
+        new = keys - seen if seen is not None else set()  # first look after start-up: remember, don't announce
+        if new:
+            item["zones"] = [z for z in item["zones"] if _zone_key(z) in new]
+            self.bus.publish_event(EventType.PLAN, {"reason": "new zone", "time": now.isoformat(), "items": [item]})
 
     def _loss_per_lot(self, signal: Signal) -> float | None:
         try:
@@ -350,7 +473,9 @@ class Engine:
         self.repo.set_signal_status(signal.id, "filled", f"ticket {out.ticket}", decided_by=actor)
         self.bus.publish_event(EventType.TRADE_OPENED, {
             "trade_id": trade_id, "signal_id": signal.id, "symbol": signal.symbol, "side": signal.side.value,
-            "volume": out.volume, "price": out.price, "sl": signal.sl, "tp": signal.tp, "ticket": out.ticket})
+            "volume": out.volume, "price": out.price, "sl": signal.sl, "tp": signal.tp, "ticket": out.ticket,
+            "strategy": signal.strategy, "reason": signal.reason, "by": actor,
+            "chart": self._charts.pop(signal.id, None)})
         return True
 
     # ------------------------------------------------------------------ positions
@@ -432,10 +557,14 @@ class Engine:
         # re-validate against the market NOW (price, spread, limits) before sending
         now = self.now()
         spec, tick = self.client.spec(signal.symbol), self.client.tick(signal.symbol)
-        drift = abs(tick.price_for(signal.side) - signal.entry) / spec.point
-        if drift > self.risk_cfg.max_entry_drift_points:
-            self.repo.set_signal_status(signal_id, "rejected", f"price moved {drift:.0f} pts since the signal")
-            return False, f"price moved {drift:.0f} points since the signal; not sent"
+        moved = abs(tick.price_for(signal.side) - signal.entry)
+        drift_r = moved / signal.risk_distance if signal.risk_distance else 0.0
+        pts = moved / spec.point
+        cap = self.risk_cfg.max_entry_drift_points
+        if drift_r > self.risk_cfg.max_entry_drift_r or (cap is not None and pts > cap):
+            why = f"price moved {pts:.0f} pts ({drift_r:.2f} of the stop distance) since the signal"
+            self.repo.set_signal_status(signal_id, "rejected", why)
+            return False, why + "; not sent"
         decision = check_entry(signal, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
                                self._loss_per_lot(signal))
         if not decision.allowed:
@@ -489,7 +618,13 @@ class Engine:
     def _dispatch(self, cmd: Command) -> tuple[bool, str]:
         a = cmd.args
         if cmd.type is CommandType.SET_MODE:
-            return self.modes.request(Mode(a["mode"]), cmd.actor, cmd.source, a.get("reason"))
+            ok, msg = self.modes.request(Mode(a["mode"]), cmd.actor, cmd.source, a.get("reason"))
+            if ok and self.modes.trading and self.client.connected:
+                try:  # show the owner what the bot is now watching for
+                    self.publish_plan("mode")
+                except Exception as e:
+                    logger.error("plan after mode change failed: {}", e)
+            return ok, msg
         if cmd.type is CommandType.STOP:
             self.modes.request(Mode.OFF, cmd.actor, cmd.source, a.get("reason") or "stop")
             if a.get("close_positions"):
@@ -513,6 +648,14 @@ class Engine:
             self.load_configs()
             return True, "configs reloaded: " + ", ".join(f"{n} v{c.version}" for n, c in self.strat_cfgs.items()) + \
                 f", risk v{self.risk_cfg.version}"
+        if cmd.type is CommandType.PLAN:
+            if not self.client.connected:
+                return False, "MT5 not connected"
+            items = self.publish_plan("requested")
+            if not items:
+                return True, "no zone engine (order block / supply-demand) is enabled"
+            n = sum(len(i["zones"]) for i in items)
+            return True, f"{n} fresh zone(s) on {len(items)} symbol(s); plan follows"
         if cmd.type is CommandType.PING:
             return True, "pong"
         return False, f"unknown command {cmd.type}"

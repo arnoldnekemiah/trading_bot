@@ -122,3 +122,10 @@ def test_walk_forward_keeps_holdout_untouched(strat_cfg):
     assert res.holdout_start == datetime(2025, 1, 1, tzinfo=UTC)
     assert all(end <= res.holdout_start for _, end in seen)
     assert all(p == {"exit.sl_atr_mult": 2.0} for p in res.folds["params"])
+
+
+def test_research_risk_never_binds_account_limits(risk_cfg_complete):
+    r = research_risk_config(risk_cfg_complete, 0.5, ["XAUUSD"])
+    assert r.limits.risk_per_trade_pct == 0.5
+    assert r.limits.max_drawdown_pct == 100 and r.limits.max_daily_loss_pct == 100  # owner's 10%/3% ignored here
+    assert r.symbol("XAUUSD").max_spread_points == 1e9

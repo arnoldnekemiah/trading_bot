@@ -54,7 +54,9 @@ def main() -> None:
         raise SystemExit("Postgres/Redis not available: start them with `docker compose up -d`")
     client = MT5Client(make_adapter(settings), allow_live=settings.allow_live)
     news_cfg = load_risk_config(settings.config_dir).news
-    news = LiveCalendar(settings.config_dir / "news.csv", use_feed=news_cfg.feed) if news_cfg.enabled else None
+    archive = settings.config_dir.parent / "research" / "data" / "news" / "forexfactory.csv"
+    news = LiveCalendar(settings.config_dir / "news.csv", use_feed=news_cfg.feed,
+                        archive_path=archive) if news_cfg.enabled else None
     Engine(settings, client, repo, bus, news=news).run_forever()
 
 

@@ -1,6 +1,7 @@
 """Single owner login with JWT (FR-18, NFR-5).
 
-Create the password hash for .env with:  .venv/bin/python -m api.auth hash
+Set or change the dashboard password (stores the hash in .env, restarts the API):
+    .venv/bin/python -m api.auth set-password
 """
 
 from __future__ import annotations
@@ -43,11 +44,11 @@ def _plain(value) -> str:
 
 
 def check_owner_password(password: str, settings) -> bool:
-    """OWNER_PASSWORD_HASH (argon2) if set, else the plain OWNER_PASSWORD from .env (constant-time compare)."""
-    if settings.owner_password_hash:
-        return verify_password(password, settings.owner_password_hash)
+    """The plain OWNER_PASSWORD from .env if set (what the owner typed there wins), else OWNER_PASSWORD_HASH."""
     plain = _plain(settings.owner_password)
-    return bool(plain) and hmac.compare_digest(password.encode(), plain.encode())
+    if plain:
+        return hmac.compare_digest(password.encode(), plain.encode())
+    return verify_password(password, settings.owner_password_hash or "")
 
 
 def owner_login_configured(settings) -> bool:
@@ -76,9 +77,33 @@ def current_user(request: Request, creds: HTTPAuthorizationCredentials | None = 
     return user
 
 
+def set_password(env_path: str = ".env") -> None:
+    """Ask for the dashboard password, store only its hash in .env (OWNER_PASSWORD blanked) and restart the API."""
+    import re
+    import subprocess
+    from pathlib import Path
+
+    pw = getpass.getpass("New dashboard password: ")
+    if not pw or pw != getpass.getpass("Repeat: "):
+        raise SystemExit("passwords empty or different: nothing changed")
+    path = Path(env_path)
+    text = path.read_text() if path.exists() else ""
+    for key, value in (("OWNER_PASSWORD_HASH", f"'{hash_password(pw)}'"), ("OWNER_PASSWORD", "")):
+        line = f"{key}={value}"
+        text, n = re.subn(rf"(?m)^{key}=.*$", lambda m, line=line: line, text)
+        if not n:
+            text = text.rstrip("\n") + f"\n{line}\n"
+    path.write_text(text)
+    print("Saved (hash only). Restarting the API so it uses the new password...")
+    subprocess.run(["docker", "compose", "up", "-d", "api"], check=False)
+    print("Done: log in at http://localhost:8501 with your new password.")
+
+
 if __name__ == "__main__" and sys.argv[1:] == ["hash"]:
     pw = getpass.getpass("Owner password: ")
     if pw != getpass.getpass("Repeat: "):
         raise SystemExit("passwords differ")
     # single quotes keep the $ signs literal for both docker compose and python-dotenv
     print(f"OWNER_PASSWORD_HASH='{hash_password(pw)}'")
+elif __name__ == "__main__" and sys.argv[1:] == ["set-password"]:
+    set_password()

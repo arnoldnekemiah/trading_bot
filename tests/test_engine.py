@@ -146,7 +146,7 @@ def test_approval_expires(env, monkeypatch):
     env.tick()
     (pending,) = env.bus.pending_approvals()
     real = bus_mod.time.time
-    monkeypatch.setattr(bus_mod.time, "time", lambda: real() + 120)
+    monkeypatch.setattr(bus_mod.time, "time", lambda: real() + 400)
     env.engine.expire_approvals()
     assert env.repo.get_signal(pending["signal_id"]).status == "expired"
     assert env.broker.sent == []
@@ -332,3 +332,51 @@ def test_one_pending_approval_per_symbol(env):
     env.tick()
     assert len(env.bus.pending_approvals()) == 1
     assert env.repo.signals()[0].status_reason == "an approval for this symbol is already pending"
+
+
+@pytest.fixture
+def zone_env(settings, clock, broker, risk_cfg_complete, monkeypatch):
+    from bot.strategies import OrderBlock
+
+    repo = Repo("sqlite://")
+    repo.create_all()
+    bus = Bus(fakeredis.FakeRedis(decode_responses=True))
+    eng = Engine(settings, MT5Client(broker, sleep=lambda s: None), repo, bus,
+                 strategies={"order_block": OrderBlock()}, wall=Wall(), order_sleep=lambda s: None)
+    eng.boot(connect_attempts=1)
+    repo.save_config("risk", risk_cfg_complete.model_dump(), "owner")
+    data = eng.strat_cfgs["order_block"].model_dump()
+    repo.save_config("order_block", {**data, "symbols": ["EURUSD"]}, "research")
+    eng.load_configs()
+    events = []
+    monkeypatch.setattr(bus, "publish_event", lambda t, d: events.append((t, d)))
+    return eng, events
+
+
+def test_plan_command_publishes_zones_with_levels(zone_env):
+    from bot.bus import EventType
+
+    eng, events = zone_env
+    ack = eng.handle_command(cmd("plan"))
+    assert ack.ok and "plan follows" in ack.message
+    (plan,) = [d for t, d in events if t == EventType.PLAN]
+    (item,) = plan["items"]
+    assert plan["reason"] == "requested" and item["symbol"] == "EURUSD" and item["chart"]["t"]
+    for z in item["zones"]:
+        assert z["lots"] >= 0 and (z["sl"] < z["low"] if z["side"] == "buy" else z["sl"] > z["high"])
+
+
+def test_new_zones_are_announced_once(zone_env, monkeypatch):
+    from bot.bus import EventType
+
+    eng, events = zone_env
+    zones = [{"side": "buy", "low": 1.08, "high": 1.081}]
+    monkeypatch.setattr(eng, "plan_item", lambda *a: {"symbol": "EURUSD", "zones": [dict(z) for z in zones]})
+    cfg = eng.strat_cfgs["order_block"]
+    eng.announce_new_zones("order_block", cfg, "EURUSD", None, eng.now())  # first look: remembered, not sent
+    assert not events
+    zones.append({"side": "sell", "low": 1.09, "high": 1.091})
+    eng.announce_new_zones("order_block", cfg, "EURUSD", None, eng.now())
+    eng.announce_new_zones("order_block", cfg, "EURUSD", None, eng.now())  # same zones again: quiet
+    (plan,) = [d for t, d in events if t == EventType.PLAN]
+    assert plan["reason"] == "new zone" and plan["items"][0]["zones"] == [zones[1]]

@@ -1,0 +1,19 @@
+# Order-block engine (smart-money style, M15). Off until research enables symbols (research/run_research.py).
+name: order_block
+version: 1
+magic: 260102
+timeframe: M15
+symbols: []
+defaults:
+  atr_period: 14
+  lookback_bars: 300
+  max_zone_age_bars: 96          # 24 h on M15
+  displacement_atr: 1.5          # impulse body >= 1.5 ATR
+  swing_len: 3
+  require_bos: true              # impulse must break the last confirmed swing
+  confirm: touch                 # touch | rejection
+  trend_filter: ema
+  ema_period: 200
+  session: {start_utc: "07:00", end_utc: "17:00"}
+  exit: {rr: 2.0, sl_buffer_atr: 0.2, max_hold_minutes: 480, exit_before_rollover: true}
+overrides: {}

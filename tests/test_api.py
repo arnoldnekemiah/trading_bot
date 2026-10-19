@@ -164,3 +164,39 @@ def test_plain_owner_password_from_env(stack):
     c3 = TestClient(_create(settings.model_copy(update={"owner_password_hash": "", "owner_password": None}),
                             app.state.repo, app.state.bus))
     assert c3.post("/auth/login", json={"username": "owner", "password": "x"}).status_code == 503
+
+
+def test_performance_pdf_download(stack):
+    client, *_ = stack
+    r = client.get("/reports/performance.pdf?days=3", headers=headers(client))
+    assert r.status_code == 200 and r.headers["content-type"] == "application/pdf"
+    assert r.content[:4] == b"%PDF" and "attachment" in r.headers["content-disposition"]
+
+
+def test_plain_password_wins_over_a_stale_hash():
+    from types import SimpleNamespace
+
+    from api.auth import check_owner_password, hash_password
+
+    s = SimpleNamespace(owner_password="typed-in-env", owner_password_hash=hash_password("old-password"))
+    assert check_owner_password("typed-in-env", s) and not check_owner_password("old-password", s)
+    s = SimpleNamespace(owner_password=None, owner_password_hash=hash_password("only-hash"))
+    assert check_owner_password("only-hash", s) and not check_owner_password("x", s)
+
+
+def test_set_password_writes_only_the_hash(tmp_path, monkeypatch):
+    import subprocess
+
+    from dotenv import dotenv_values
+
+    from api import auth
+
+    env = tmp_path / ".env"
+    env.write_text("OWNER_USERNAME=owner\nOWNER_PASSWORD_HASH='$argon2id$old'\nOWNER_PASSWORD=old-plain\n")
+    answers = iter(["new-pw", "new-pw"])
+    monkeypatch.setattr(auth.getpass, "getpass", lambda prompt: next(answers))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: None)
+    auth.set_password(str(env))
+    v = dotenv_values(env)
+    assert v["OWNER_PASSWORD"] == "" and v["OWNER_USERNAME"] == "owner"
+    assert auth.verify_password("new-pw", v["OWNER_PASSWORD_HASH"])

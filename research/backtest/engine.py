@@ -124,6 +124,10 @@ class Backtester:
         hist = {s: self.strategy.history_bars(self.cfg, s) for s in symbols}
         prepare = getattr(self.strategy, "prepare", None)
         feats = {s: prepare(data[s].bars, self.cfg, s) for s in symbols} if prepare else {}
+        # fast path: engines exposing context()/evaluate_at() decide on whole-history arrays at index i
+        # (the same function their live evaluate() calls on the last bar)
+        fast = hasattr(self.strategy, "evaluate_at") and hasattr(self.strategy, "context") and feats
+        ctx = {s: self.strategy.context(data[s].bars, feats[s]) for s in symbols} if fast else {}
 
         cands: list[tuple[pd.Timestamp, str, int]] = []
         for s in symbols:
@@ -178,11 +182,13 @@ class Backtester:
                 result.blocks[f"already traded {sym} today"] += 1
                 continue
             sd, spec = data[sym], self.specs[sym]
-            lo = max(0, i - hist[sym] + 1)
-            bars = sd.bars.iloc[lo:i + 1]
             tick = self._tick(sym, float(sd.bars["close"].iat[i]), float(sd.bars["spread"].iat[i]), close_t)
-            f = feats[sym].iloc[lo:i + 1] if sym in feats else None
-            decision = self.strategy.evaluate(MarketData(sym, bars, tick, spec, f), self.cfg)
+            if sym in ctx:
+                decision = self.strategy.evaluate_at(ctx[sym], i, sym, spec, tick, self.cfg)
+            else:
+                lo = max(0, i - hist[sym] + 1)
+                f = feats[sym].iloc[lo:i + 1] if sym in feats else None
+                decision = self.strategy.evaluate(MarketData(sym, sd.bars.iloc[lo:i + 1], tick, spec, f), self.cfg)
             if decision.signal is None:
                 if decision.reason != "outside window":
                     result.skips[decision.reason.split(" (")[0].split(":")[0]] += 1
@@ -217,18 +223,14 @@ class Backtester:
 
 
 def research_risk_config(cfg: RiskConfig, risk_pct: float, symbols: list[str]) -> RiskConfig:
-    """Backtest variant of the owner's risk config: sizing at `risk_pct`, unset limits treated as 'no limit'.
-    Never used live."""
+    """Research variant of the owner's risk config for parameter searches: sizing at `risk_pct`, account limits
+    that never bind (daily loss, drawdown, open-trade caps) and no spread cap, so every combination is judged on
+    its full trade history. Owner limits are applied only in the final portfolio check. Never used live."""
     data = cfg.model_dump()
     for sym in symbols:
         data["symbols"].setdefault(sym, {"max_spread_points": None})
-    lim = data["limits"]
-    lim["risk_per_trade_pct"] = risk_pct
-    for k, v in {"max_daily_loss_pct": 100, "max_drawdown_pct": 100, "max_open_trades_total": 100,
-                 "max_open_trades_per_symbol": 1}.items():
-        if lim[k] is None:
-            lim[k] = v
+    data["limits"] = {"risk_per_trade_pct": risk_pct, "max_daily_loss_pct": 100, "max_drawdown_pct": 100,
+                      "max_open_trades_total": 100, "max_open_trades_per_symbol": 1}
     for s in data["symbols"].values():
-        if s["max_spread_points"] is None:
-            s["max_spread_points"] = 1e9
+        s["max_spread_points"] = 1e9
     return RiskConfig.model_validate(data)

@@ -54,7 +54,7 @@ class StaticCalendar:
 def load_csv(path: Path) -> list[NewsEvent]:
     if not path.exists():
         return []
-    with open(path) as f:
+    with open(path, newline="") as f:
         return [NewsEvent(datetime.fromisoformat(r["time_utc"]).replace(tzinfo=UTC), r["currency"].upper(),
                           r["impact"].lower(), r["title"]) for r in csv.DictReader(f)]
 
@@ -71,12 +71,30 @@ def parse_weekly_feed(raw: str) -> list[NewsEvent]:
     return out
 
 
-class LiveCalendar(StaticCalendar):
-    """Manual CSV + (optional) weekly feed, refreshed every `refresh_s`."""
+def archive_events(path: Path, events: list[NewsEvent]) -> int:
+    """Append feed events to a CSV archive (deduplicated) so Forex Factory history builds up for backtests."""
+    have = {(e.time, e.currency, e.title) for e in load_csv(path)}
+    new = [e for e in events if (e.time.replace(tzinfo=UTC), e.currency, e.title) not in have]
+    if not new:
+        return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    first = not path.exists()
+    with open(path, "a", newline="") as f:
+        w = csv.writer(f)
+        if first:
+            w.writerow(["time_utc", "currency", "impact", "title"])
+        for e in sorted(new, key=lambda e: e.time):
+            w.writerow([e.time.astimezone(UTC).strftime("%Y-%m-%d %H:%M"), e.currency, e.impact, e.title])
+    return len(new)
 
-    def __init__(self, csv_path: Path, use_feed: bool = True, refresh_s: float = 6 * 3600, timeout_s: float = 10):
+
+class LiveCalendar(StaticCalendar):
+    """Manual CSV + (optional) Forex Factory weekly feed, refreshed every `refresh_s`; feed weeks are archived."""
+
+    def __init__(self, csv_path: Path, use_feed: bool = True, refresh_s: float = 6 * 3600, timeout_s: float = 10,
+                 archive_path: Path | None = None):
         super().__init__()
-        self.csv_path, self.use_feed = csv_path, use_feed
+        self.csv_path, self.use_feed, self.archive_path = csv_path, use_feed, archive_path
         self.refresh_s, self.timeout_s = refresh_s, timeout_s
         self._feed: list[NewsEvent] = []
         self._loaded_at = 0.0
@@ -90,6 +108,10 @@ class LiveCalendar(StaticCalendar):
                 with urllib.request.urlopen(WEEKLY_FEED_URL, timeout=self.timeout_s) as r:  # noqa: S310
                     self._feed = parse_weekly_feed(r.read().decode())
                 logger.info("news feed: {} events this week", len(self._feed))
+                if self.archive_path is not None:
+                    added = archive_events(self.archive_path, self._feed)
+                    if added:
+                        logger.info("archived {} Forex Factory events to {}", added, self.archive_path)
             except Exception as e:
                 logger.warning("news feed unavailable, keeping {} cached events: {}", len(self._feed), e)
         self.events = sorted(load_csv(self.csv_path) + self._feed, key=lambda e: e.time)

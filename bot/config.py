@@ -44,6 +44,7 @@ class Settings(BaseSettings):
 
     config_dir: Path = PROJECT_ROOT / "config"
     log_dir: Path = PROJECT_ROOT / "logs"
+    reports_dir: Path = PROJECT_ROOT / "reports"  # session PDFs (bot) and research PDFs
     ea_files_dir: Path | None = None
 
     mock_speed: float = 60.0
@@ -124,8 +125,11 @@ class RiskConfig(BaseModel):
     limits: RiskLimits = RiskLimits()
     symbols: dict[str, SymbolRisk] = {}
     spread_breach_seconds: int = Field(120, ge=1)
-    approval_timeout_seconds: int = Field(60, ge=5)
-    max_entry_drift_points: float = Field(20, ge=0)  # approve flow: refuse if price moved more than this
+    approval_timeout_seconds: int = Field(300, ge=5)
+    # Approve flow: refuse the order if price moved more than this fraction of the stop distance since the signal
+    # (scales with the trade: 20 points is nothing on gold), and optionally more than an absolute number of points.
+    max_entry_drift_r: float = Field(0.3, gt=0)
+    max_entry_drift_points: float | None = Field(None, ge=0)
     rollover_utc: str = "21:00"
     crypto_block_over_rollover: bool = True
     news: NewsGuard = NewsGuard()
@@ -199,6 +203,93 @@ class QuietRangeParams(BaseModel):
         return v
 
 
+class SessionWindow(BaseModel):
+    """Entries only when the closed bar ends inside [start_utc, end_utc) (may cross midnight)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start_utc: str = "07:00"
+    end_utc: str = "17:00"
+
+    @field_validator("start_utc", "end_utc")
+    @classmethod
+    def _hhmm(cls, v: str) -> str:
+        parse_hhmm(v)
+        return v
+
+
+class TradeExit(BaseModel):
+    """Exits shared by the price-action engines: TP as an R multiple, time stop, no swap by default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    rr: float = Field(2.0, gt=0)  # take profit at rr x the initial risk
+    sl_buffer_atr: float = Field(0.2, ge=0)  # SL beyond the zone/level by this many ATR
+    max_hold_minutes: int = Field(480, ge=15)
+    exit_before_rollover: bool = True  # close before the daily rollover (no swap)
+
+
+class ZoneParams(BaseModel):
+    """Order-block and supply/demand engines (smart-money style zones on one timeframe)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    atr_period: int = Field(14, ge=2)
+    lookback_bars: int = Field(300, ge=50)  # zones are searched in this many recent bars
+    max_zone_age_bars: int = Field(96, ge=4)
+    displacement_atr: float = Field(1.5, gt=0)  # impulse candle body >= this many ATR
+    swing_len: int = Field(3, ge=1)  # fractal half-width for swing highs/lows (order blocks: break of structure)
+    require_bos: bool = True  # order block: the impulse must close beyond the last swing (break of structure)
+    base_max_candles: int = Field(3, ge=1)  # supply/demand: candles in the base before the leg-out
+    base_max_range_atr: float = Field(0.8, gt=0)  # supply/demand: each base candle range <= this many ATR
+    confirm: Literal["touch", "rejection"] = "touch"  # enter on the touch, or only when price closes back out
+    trend_filter: Literal["none", "ema"] = "ema"
+    ema_period: int = Field(200, ge=5)
+    session: SessionWindow = SessionWindow()
+    exit: TradeExit = TradeExit()
+
+
+class SessionBreakoutParams(BaseModel):
+    """Asian-range breakout at the London open."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    atr_period: int = Field(14, ge=2)
+    range_start_utc: str = "00:00"
+    range_end_utc: str = "07:00"
+    entry_end_utc: str = "11:00"  # breakouts after this are ignored
+    exit_utc: str = "16:00"  # time exit
+    buffer_atr: float = Field(0.1, ge=0)  # close must clear the range by this many ATR
+    max_range_atr: float | None = Field(None, gt=0)  # skip days whose range is wider than this many ATR
+    sl: Literal["range_mid", "range_opposite", "atr"] = "range_mid"
+    sl_atr_mult: float = Field(1.5, gt=0)
+    rr: float = Field(1.5, gt=0)
+    trend_filter: Literal["none", "ema"] = "none"
+    ema_period: int = Field(200, ge=5)
+
+    @field_validator("range_start_utc", "range_end_utc", "entry_end_utc", "exit_utc")
+    @classmethod
+    def _hhmm(cls, v: str) -> str:
+        parse_hhmm(v)
+        return v
+
+    @model_validator(mode="after")
+    def _order(self) -> SessionBreakoutParams:
+        t = [parse_hhmm(x) for x in (self.range_start_utc, self.range_end_utc, self.entry_end_utc, self.exit_utc)]
+        if not t[0] < t[1] < t[2] <= t[3]:
+            raise ValueError("need range_start < range_end < entry_end <= exit (same UTC day)")
+        return self
+
+
+# Strategy name -> its parameter model. Order blocks and supply/demand share ZoneParams.
+PARAMS_BY_STRATEGY: dict[str, type[BaseModel]] = {
+    "quiet_range": QuietRangeParams,
+    "order_block": ZoneParams,
+    "supply_demand": ZoneParams,
+    "session_breakout": SessionBreakoutParams,
+}
+
+
 class StrategyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -212,6 +303,8 @@ class StrategyConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_params(self) -> StrategyConfig:
+        if self.name not in PARAMS_BY_STRATEGY:
+            raise ValueError(f"unknown strategy {self.name!r}; known: {sorted(PARAMS_BY_STRATEGY)}")
         for s in self.symbols:
             self.params_for(s)  # raises if any symbol's merged params are invalid
         unknown = set(self.overrides) - set(self.symbols)
@@ -219,9 +312,10 @@ class StrategyConfig(BaseModel):
             raise ValueError(f"overrides for symbols not in `symbols`: {sorted(unknown)}")
         return self
 
-    def params_for(self, symbol: str) -> QuietRangeParams:
+    def params_for(self, symbol: str) -> Any:
+        """Merged defaults + per-symbol overrides, validated by the strategy's own parameter model."""
         merged = deep_merge(self.defaults, self.overrides.get(symbol, {}))
-        return QuietRangeParams.model_validate(merged)
+        return PARAMS_BY_STRATEGY[self.name].model_validate(merged)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -262,11 +356,14 @@ def load_strategy_config(name: str, config_dir: Path | None = None) -> StrategyC
     return StrategyConfig.model_validate(load_yaml(config_dir / "strategies" / f"{name}.yaml"))
 
 
-CONFIG_MODELS: dict[str, type[BaseModel]] = {"risk": RiskConfig, "quiet_range": StrategyConfig}
+CONFIG_MODELS: dict[str, type[BaseModel]] = {"risk": RiskConfig, **dict.fromkeys(PARAMS_BY_STRATEGY, StrategyConfig)}
 
 
 def validate_config(name: str, data: dict) -> BaseModel:
     """Validate a config payload by name (used by the API/dashboard Settings page)."""
     if name not in CONFIG_MODELS:
         raise KeyError(f"unknown config {name!r}")
-    return CONFIG_MODELS[name].model_validate(data)
+    model = CONFIG_MODELS[name].model_validate(data)
+    if isinstance(model, StrategyConfig) and model.name != name:
+        raise ValueError(f"config {name!r} has name {model.name!r}")
+    return model

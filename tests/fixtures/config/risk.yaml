@@ -20,8 +20,9 @@ symbols:                            # per-symbol max spread in POINTS (depends o
   BTCUSD: {max_spread_points: null}
 
 spread_breach_seconds: 120          # spread above max for this long while trading -> fall back to Off
-approval_timeout_seconds: 60        # Approve mode: Yes/No expiry
-max_entry_drift_points: 20          # Approve mode: refuse if price moved more than this since the signal
+approval_timeout_seconds: 300       # Approve mode: Yes/No expiry (5 minutes, enough to judge on a phone)
+max_entry_drift_r: 0.3              # Approve mode: refuse if price moved > 30% of the stop distance since the signal
+max_entry_drift_points: null        # optional absolute cap in points
 rollover_utc: "21:00"               # broker rollover (swap) time, UTC
 crypto_block_over_rollover: true    # no crypto entries whose time exit crosses rollover
 

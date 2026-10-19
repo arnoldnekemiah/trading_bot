@@ -14,8 +14,8 @@ def test_approval_request_has_buttons():
     text, buttons = format_event({"type": "approval_request", "data": {
         "signal_id": "abc123", "symbol": "EURUSD", "side": "buy", "volume": 0.5, "entry": 1.085, "sl": 1.083,
         "tp": 1.087, "reason": "fade", "risk": "0.5 lots", "expires_in": 60}})
-    assert "APPROVE?" in text and "EURUSD" in text
-    assert buttons == [("✅ Yes", "ap:abc123"), ("❌ No", "rj:abc123")]
+    assert "approve?" in text and "EURUSD" in text and "1 min" in text
+    assert buttons == [("✅ Yes, trade", "ap:abc123"), ("❌ No", "rj:abc123")]
 
 
 def test_trade_closed_and_breach_messages():
@@ -62,3 +62,31 @@ def test_find_chat_ids(monkeypatch):
     chats = find_chat_ids("TOKEN")
     assert {c["id"] for c in chats} == {42, -100}
     assert next(c for c in chats if c["id"] == 42)["name"] == "Arnold"
+
+
+def test_stop_and_report_commands():
+    from bot.alerts import report_days
+
+    c = parse_command("/stop")
+    assert c.type is CommandType.STOP and c.args["close_positions"] is False
+    assert parse_command("/stop close").args["close_positions"] is True
+    assert parse_command("/stop all").args["close_positions"] is True
+    assert report_days("/report") == 7 and report_days("/report 30") == 30 and report_days("/report x") == 7
+    assert report_days("/report 9999") == 365
+
+
+def test_plan_command_and_caption():
+    from bot.alerts import format_plan_item
+
+    assert parse_command("/plan").type is CommandType.PLAN
+    item = {"symbol": "XAUUSD", "strategy": "order_block", "timeframe": "M15", "bid": 4100.5, "ask": 4100.7,
+            "atr": 4.0, "session": "07:00-17:00 UTC", "confirm": "touch", "rr": 2.0, "trend_filter": "ema",
+            "zones": [{"side": "buy", "low": 4010.0, "high": 4014.0, "entry": 4014.0, "sl": 4009.2, "tp": 4023.6,
+                       "lots": 0.1, "risk": 50.0, "distance_atr": 21.6, "trend_ok": False,
+                       "formed": "2026-10-19T10:15:00+00:00", "valid_until": "2026-10-20T10:15:00+00:00"}]}
+    text = format_plan_item(item, "requested")
+    assert text.startswith("📋 TRADE PLAN - XAUUSD (order block, M15)")
+    assert "BUY zone 4010 - 4014 (21.6 ATR below price)" in text and "SL 4009.2 | TP 4023.6 (2R)" in text
+    assert "valid to Tue 10:15 UTC" in text and "trend filter blocks it now" in text
+    assert format_plan_item({**item, "zones": []}, "new zone").startswith("🆕 NEW ZONE")
+    assert "No fresh zone" in format_plan_item({**item, "zones": []}, "mode")

@@ -1,0 +1,145 @@
+"""Asian-range breakout at the London open.
+
+Range = high/low of the bars opening in [range_start_utc, range_end_utc) of the day. Between range_end_utc and
+entry_end_utc, the first close beyond the range +/- buffer_atr x ATR enters in the breakout direction (optional EMA
+trend filter, optional cap on the range width in ATR). SL at the range midpoint, the opposite side, or an ATR
+multiple; TP at rr x risk; time exit at exit_utc. One trade per symbol per day comes from the risk guards.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+
+import numpy as np
+import pandas as pd
+
+from bot.config import SessionBreakoutParams, StrategyConfig
+from bot.domain import Side, Signal, Timeframe
+from bot.indicators import atr
+from bot.strategies.base import Decision, MarketData
+from bot.strategies.structure import ema, minutes
+
+
+class SessionBreakout:
+    name = "session_breakout"
+
+    def __init__(self) -> None:
+        self._params: dict[tuple[int, str], tuple[StrategyConfig, SessionBreakoutParams]] = {}
+
+    def params(self, config: StrategyConfig, symbol: str) -> SessionBreakoutParams:
+        key = (id(config), symbol)
+        hit = self._params.get(key)
+        if hit is None or hit[0] is not config:
+            hit = (config, config.params_for(symbol))
+            self._params[key] = hit
+        return hit[1]
+
+    def _tf(self, config: StrategyConfig) -> timedelta:
+        return timedelta(seconds=Timeframe(config.timeframe).seconds)
+
+    def history_bars(self, config: StrategyConfig, symbol: str) -> int:
+        p = self.params(config, symbol)
+        per_day = 86400 // Timeframe(config.timeframe).seconds
+        warm = 3 * p.ema_period if p.trend_filter == "ema" else 5 * p.atr_period
+        return 2 * per_day + warm
+
+    def _entry_mask(self, close_mod: np.ndarray | int, p: SessionBreakoutParams):
+        """Closed bars ending in (range_end, entry_end]: the bar ending exactly at range_end is part of the range."""
+        s, e = minutes(p.range_end_utc), minutes(p.entry_end_utc)
+        return (np.asarray(close_mod) > s) & (np.asarray(close_mod) <= e)
+
+    def wants(self, bar_open: datetime, config: StrategyConfig, symbol: str) -> bool:
+        close_t = bar_open + self._tf(config)
+        return bool(self._entry_mask(close_t.hour * 60 + close_t.minute, self.params(config, symbol)))
+
+    def wanted_mask(self, index: pd.DatetimeIndex, config: StrategyConfig, symbol: str) -> np.ndarray:
+        close = index + self._tf(config)
+        return np.asarray(self._entry_mask(close.hour * 60 + close.minute, self.params(config, symbol)))
+
+    def prepare(self, bars: pd.DataFrame, config: StrategyConfig, symbol: str) -> pd.DataFrame:
+        p = self.params(config, symbol)
+        f = pd.DataFrame(index=bars.index)
+        f["atr"] = atr(bars, p.atr_period)
+        f["ema"] = ema(bars["close"], p.ema_period)
+        return f
+
+    def generate_signal(self, data: MarketData, config: StrategyConfig) -> Signal | None:
+        return self.evaluate(data, config).signal
+
+    def context(self, bars: pd.DataFrame, features: pd.DataFrame) -> dict:
+        return {"index": bars.index, "h": bars["high"].to_numpy(float), "l": bars["low"].to_numpy(float),
+                "c": bars["close"].to_numpy(float), "atr": features["atr"].to_numpy(float),
+                "ema": features["ema"].to_numpy(float)}
+
+    def evaluate(self, data: MarketData, config: StrategyConfig) -> Decision:
+        """Live path: decide on the last closed bar of `data.bars`."""
+        p = self.params(config, data.symbol)
+        if len(data.bars) < max(3 * p.atr_period, 30):
+            return Decision(None, "not enough history")
+        f = data.features if data.features is not None else self.prepare(data.bars, config, data.symbol)
+        return self.evaluate_at(self.context(data.bars, f), len(data.bars) - 1, data.symbol, data.spec, data.tick,
+                                config)
+
+    def evaluate_at(self, x: dict, i: int, symbol: str, spec, tick, config: StrategyConfig) -> Decision:
+        """The decision for closed bar i, reading only bars <= i (shared by live and backtest)."""
+        p = self.params(config, symbol)
+        tf = self._tf(config)
+        idx = x["index"]
+        bar_open = idx[i].to_pydatetime()
+        close_t = bar_open + tf
+        if not self.wants(bar_open, config, symbol):
+            return Decision(None, "outside entry window")
+        day = close_t.replace(hour=0, minute=0, second=0, microsecond=0)
+        r0 = day + timedelta(minutes=minutes(p.range_start_utc))
+        r1 = day + timedelta(minutes=minutes(p.range_end_utc))
+        a0, a1 = int(idx.searchsorted(pd.Timestamp(r0))), int(idx.searchsorted(pd.Timestamp(r1)))
+        if a1 - a0 < 0.8 * ((r1 - r0) / tf) or a1 > i:
+            return Decision(None, "range incomplete (market gap)")
+        h, lo_, c = x["h"], x["l"], x["c"]
+        rh, rl = float(h[a0:a1].max()), float(lo_[a0:a1].min())
+        mid = (rh + rl) / 2
+        av = float(x["atr"][i])
+        if not av > 0:
+            return Decision(None, "ATR unavailable")
+        if p.max_range_atr is not None and (rh - rl) > p.max_range_atr * av:
+            return Decision(None, f"range too wide ({(rh - rl) / av:.1f} ATR)")
+        buf = p.buffer_atr * av
+        prev = c[i - 1] if i - 1 >= a1 else mid  # the first bar after the range compares with the range
+        if c[i] > rh + buf and prev <= rh + buf:
+            side = Side.BUY
+        elif c[i] < rl - buf and prev >= rl - buf:
+            side = Side.SELL
+        else:
+            return Decision(None, "no breakout")
+        if p.trend_filter == "ema":
+            e = x["ema"][i]
+            if np.isnan(e):
+                return Decision(None, "EMA warming up")
+            if (side is Side.BUY and c[i] <= e) or (side is Side.SELL and c[i] >= e):
+                return Decision(None, "against the EMA trend")
+        if side is Side.BUY:
+            entry = tick.ask
+            sl = {"range_mid": mid, "range_opposite": rl, "atr": entry - p.sl_atr_mult * av}[p.sl]
+            tp = entry + p.rr * (entry - sl)
+        else:
+            entry = tick.bid
+            sl = {"range_mid": mid, "range_opposite": rh, "atr": entry + p.sl_atr_mult * av}[p.sl]
+            tp = entry - p.rr * (sl - entry)
+        expires = day + timedelta(minutes=minutes(p.exit_utc))
+        if expires <= close_t:
+            return Decision(None, "after the time exit")
+        sig = Signal(
+            strategy=self.name, symbol=symbol, side=side, entry=spec.round_price(entry),
+            sl=spec.round_price(sl), tp=spec.round_price(tp),
+            reason=(f"breakout {side.value} of Asian range {spec.round_price(rl)}-{spec.round_price(rh)} "
+                    f"({(rh - rl) / av:.1f} ATR), SL {p.sl}, {p.rr}R"),
+            bar_time=bar_open, expires_at=expires, config_version=config.version, timeframe=config.timeframe,
+            created_at=tick.time,
+        )
+        try:
+            sig.validate()
+        except ValueError as e:
+            return Decision(None, f"price beyond levels: {e}")
+        if (side is Side.SELL and sig.sl <= tick.ask) or (side is Side.BUY and sig.sl >= tick.bid):
+            return Decision(None, "SL inside the spread")
+        return Decision(sig, sig.reason)
