@@ -492,8 +492,8 @@ class Engine:
             cfg = self.strat_cfgs.get(self.magics.get(p.magic, ""))
             if cfg is None:
                 continue
-            mgmt = cfg.params_for(p.symbol).management
-            if mgmt.breakeven_at_r is None and mgmt.trail_atr_mult is None:
+            mgmt = getattr(cfg.params_for(p.symbol), "management", None)  # zone/breakout engines have none
+            if mgmt is None or (mgmt.breakeven_at_r is None and mgmt.trail_atr_mult is None):
                 continue
             trail = None
             if mgmt.trail_atr_mult is not None:

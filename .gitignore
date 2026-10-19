@@ -22,3 +22,6 @@ reports/
 bridge/ea/files/
 *.sqlite
 .DS_Store
+
+# study book: cached backtests used by its figures
+book/.cache/

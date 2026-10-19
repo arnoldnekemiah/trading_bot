@@ -380,3 +380,16 @@ def test_new_zones_are_announced_once(zone_env, monkeypatch):
     eng.announce_new_zones("order_block", cfg, "EURUSD", None, eng.now())  # same zones again: quiet
     (plan,) = [d for t, d in events if t == EventType.PLAN]
     assert plan["reason"] == "new zone" and plan["items"][0]["zones"] == [zones[1]]
+
+
+def test_open_order_block_trade_survives_position_management(zone_env):
+    """Zone engines have no break-even/trailing settings; managing their open trades must not fail."""
+    eng, _ = zone_env
+    assert eng.handle_command(cmd("set_mode", mode="auto")).ok
+    tick = eng.client.tick("EURUSD")
+    cfg = eng.strat_cfgs["order_block"]
+    sig = Signal("order_block", "EURUSD", Side.BUY, round(tick.ask, 5), round(tick.ask - 0.0020, 5),
+                 round(tick.ask + 0.0040, 5), "test zone", tick.time, tick.time + timedelta(hours=2), cfg.version)
+    assert eng.execute(sig, 0.1, cfg.magic, actor="test")
+    eng.manage_positions(eng.now())  # raised AttributeError ('ZoneParams' has no 'management') before the fix
+    assert len(eng.client.positions({cfg.magic})) == 1
