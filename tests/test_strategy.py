@@ -96,3 +96,21 @@ def test_history_bars(strat_cfg):
 def test_sl_inside_spread_rejected(spec):
     d = QuietRange().evaluate(rising(spec), cfg(exit={"sl_atr_mult": 1.0}))
     assert d.signal is None and d.reason == "SL inside the spread"
+
+
+def test_edge_overshoot_cap(spec):
+    data = rising(spec)  # the close ran ~0.8 ATR beyond the range high
+    d = QuietRange().evaluate(data, cfg(entry={"max_edge_overshoot_atr": 0.5}))
+    assert d.signal is None and d.reason.startswith("overshot the range high")
+    assert QuietRange().evaluate(data, cfg(entry={"max_edge_overshoot_atr": 2.0})).signal is not None
+    assert QuietRange().evaluate(data, cfg()).signal is not None  # default: no cap
+
+
+def test_closer_edge_wins_in_narrow_range(spec):
+    # a huge tolerance makes both edges qualify and both confirmations pass: the nearer edge must decide
+    wide = cfg(entry={"edge_tolerance_atr": 10, "rsi_sell_above": 0, "rsi_buy_below": 100})
+    d = QuietRange().evaluate(falling(spec), wide)
+    assert d.signal is not None, d.reason
+    assert d.signal.side is Side.BUY and "range low" in d.signal.reason
+    d = QuietRange().evaluate(rising(spec), wide)
+    assert d.signal is not None and d.signal.side is Side.SELL

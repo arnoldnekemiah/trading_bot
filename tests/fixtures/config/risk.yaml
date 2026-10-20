@@ -20,6 +20,7 @@ symbols:                            # per-symbol max spread in POINTS (depends o
   BTCUSD: {max_spread_points: null}
 
 spread_breach_seconds: 120          # spread above max for this long while trading -> fall back to Off
+connection_grace_seconds: 0         # TEST FIXTURE: fall back at once (grace tests set 60 explicitly)
 approval_timeout_seconds: 300       # Approve mode: Yes/No expiry (5 minutes, enough to judge on a phone)
 max_entry_drift_r: 0.3              # Approve mode: refuse if price moved > 30% of the stop distance since the signal
 max_entry_drift_points: null        # optional absolute cap in points
@@ -38,9 +39,9 @@ weekend:
   sunday_open_utc: "22:00"
 
 adaptive:                           # Phase 5: scale risk down after drawdown / high volatility
-  drawdown_steps: []                # e.g. [[5, 0.5], [10, 0.25]]
-  high_vol_atr_ratio: null
-  high_vol_multiplier: 1.0
+  drawdown_steps: []                # e.g. [[5, 0.5], [10, 0.25]] (applied live and in backtests)
+  high_vol_atr_ratio: null          # RESERVED, not applied yet: no ATR ratio is computed on either side
+  high_vol_multiplier: 1.0          # (would need the same ratio live, on the Approve re-check and in backtests)
 
 drift_tolerance:                    # FR-23: live vs backtest, absolute difference allowed
   win_rate: 0.10

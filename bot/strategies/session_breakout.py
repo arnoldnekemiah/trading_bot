@@ -8,7 +8,8 @@ multiple; TP at rr x risk; time exit at exit_utc. One trade per symbol per day c
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -17,7 +18,7 @@ from bot.config import SessionBreakoutParams, StrategyConfig
 from bot.domain import Side, Signal, Timeframe
 from bot.indicators import atr
 from bot.strategies.base import Decision, MarketData
-from bot.strategies.structure import ema, minutes
+from bot.strategies.structure import clock_minutes, ema, minutes
 
 
 class SessionBreakout:
@@ -49,12 +50,14 @@ class SessionBreakout:
         return (np.asarray(close_mod) > s) & (np.asarray(close_mod) <= e)
 
     def wants(self, bar_open: datetime, config: StrategyConfig, symbol: str) -> bool:
+        p = self.params(config, symbol)
         close_t = bar_open + self._tf(config)
-        return bool(self._entry_mask(close_t.hour * 60 + close_t.minute, self.params(config, symbol)))
+        return bool(self._entry_mask(clock_minutes(close_t, p.tz), p))
 
     def wanted_mask(self, index: pd.DatetimeIndex, config: StrategyConfig, symbol: str) -> np.ndarray:
+        p = self.params(config, symbol)
         close = index + self._tf(config)
-        return np.asarray(self._entry_mask(close.hour * 60 + close.minute, self.params(config, symbol)))
+        return np.asarray(self._entry_mask(clock_minutes(close, p.tz), p))
 
     def prepare(self, bars: pd.DataFrame, config: StrategyConfig, symbol: str) -> pd.DataFrame:
         p = self.params(config, symbol)
@@ -83,15 +86,19 @@ class SessionBreakout:
     def evaluate_at(self, x: dict, i: int, symbol: str, spec, tick, config: StrategyConfig) -> Decision:
         """The decision for closed bar i, reading only bars <= i (shared by live and backtest)."""
         p = self.params(config, symbol)
+        if i + 1 < max(3 * p.atr_period, 30):  # the same rule as evaluate(): live and backtest decide alike
+            return Decision(None, "not enough history")
         tf = self._tf(config)
         idx = x["index"]
         bar_open = idx[i].to_pydatetime()
         close_t = bar_open + tf
         if not self.wants(bar_open, config, symbol):
             return Decision(None, "outside entry window")
-        day = close_t.replace(hour=0, minute=0, second=0, microsecond=0)
-        r0 = day + timedelta(minutes=minutes(p.range_start_utc))
-        r1 = day + timedelta(minutes=minutes(p.range_end_utc))
+        # the day, range and exit are anchored on the clock of p.tz (wall-clock arithmetic, then back to UTC)
+        zone = ZoneInfo(p.tz) if p.tz else UTC
+        day = close_t.astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        r0 = (day + timedelta(minutes=minutes(p.range_start_utc))).astimezone(UTC)
+        r1 = (day + timedelta(minutes=minutes(p.range_end_utc))).astimezone(UTC)
         a0, a1 = int(idx.searchsorted(pd.Timestamp(r0))), int(idx.searchsorted(pd.Timestamp(r1)))
         if a1 - a0 < 0.8 * ((r1 - r0) / tf) or a1 > i:
             return Decision(None, "range incomplete (market gap)")
@@ -104,10 +111,13 @@ class SessionBreakout:
         if p.max_range_atr is not None and (rh - rl) > p.max_range_atr * av:
             return Decision(None, f"range too wide ({(rh - rl) / av:.1f} ATR)")
         buf = p.buffer_atr * av
-        prev = c[i - 1] if i - 1 >= a1 else mid  # the first bar after the range compares with the range
-        if c[i] > rh + buf and prev <= rh + buf:
+        if i - 1 >= a1:  # "first close beyond": the previous bar did not qualify by ITS OWN buffer
+            prev, prev_buf = c[i - 1], p.buffer_atr * float(x["atr"][i - 1])
+        else:  # the first bar after the range compares with the range itself
+            prev, prev_buf = mid, 0.0
+        if c[i] > rh + buf and prev <= rh + prev_buf:
             side = Side.BUY
-        elif c[i] < rl - buf and prev >= rl - buf:
+        elif c[i] < rl - buf and prev >= rl - prev_buf:
             side = Side.SELL
         else:
             return Decision(None, "no breakout")
@@ -125,7 +135,7 @@ class SessionBreakout:
             entry = tick.bid
             sl = {"range_mid": mid, "range_opposite": rh, "atr": entry + p.sl_atr_mult * av}[p.sl]
             tp = entry - p.rr * (sl - entry)
-        expires = day + timedelta(minutes=minutes(p.exit_utc))
+        expires = (day + timedelta(minutes=minutes(p.exit_utc))).astimezone(UTC)
         if expires <= close_t:
             return Decision(None, "after the time exit")
         sig = Signal(

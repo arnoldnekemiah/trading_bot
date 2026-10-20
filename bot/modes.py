@@ -47,6 +47,7 @@ class ModeController:
             return True, f"already {to.value}"
         problem = self.precondition(to) if to is not Mode.OFF else None
         if problem:
+            logger.warning("mode change to {} by {} via {} refused: {}", to.value, actor, source, problem)
             self._audit(actor, source, "mode_change_refused", {"to": to.value, "why": problem})
             return False, problem
         self._set(to, actor, source, reason)

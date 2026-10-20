@@ -1,10 +1,19 @@
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 
 from bot import retcodes as rc
 from bot.domain import Filling, OrderAction, Side, Signal
-from bot.orders import OrderManager, comment_for, filling_order, managed_sl, signal_id_from_comment, stops_problem
+from bot.orders import (
+    OrderManager,
+    comment_for,
+    filling_order,
+    managed_sl,
+    probe_levels,
+    signal_id_from_comment,
+    stops_problem,
+)
 
 
 def make_signal(client, side=Side.BUY, dist=0.0020):
@@ -110,3 +119,25 @@ def test_managed_sl():
 def test_comment_roundtrip(client):
     sig = make_signal(client)
     assert signal_id_from_comment(comment_for(sig)) == sig.id
+
+
+def test_order_check_without_result_sends_nothing(om, broker, client):
+    """The package answering None to order_check (e.g. a refused request) must never reach order_send."""
+    mgr, rows = om
+    broker.fail_check_next(rc.LOCAL_NO_RESULT)
+    out = mgr.open(make_signal(client), 0.1, 1)
+    assert not out.ok and out.attempts == 1 and out.retcode == rc.LOCAL_NO_RESULT
+    assert broker.sent == []
+    assert rows[-1]["retcode"] == rc.LOCAL_NO_RESULT and rows[-1]["retcode_name"] == "LOCAL_NO_RESULT"
+
+
+def test_probe_levels_respect_stops_level(client):
+    spec, t = client.spec("EURUSD"), client.tick("EURUSD")
+    entry, sl, tp = probe_levels(spec, t, Side.BUY)
+    assert entry == t.ask
+    assert sl == pytest.approx(t.ask - 300 * spec.point) and tp == pytest.approx(t.ask + 300 * spec.point)
+    wide = replace(spec, stops_level=400)  # 2 x 400 + 50 = 850 points beats the 300-point floor
+    entry, sl, tp = probe_levels(wide, t, Side.SELL)
+    assert entry == t.bid
+    assert sl == pytest.approx(t.bid + 850 * spec.point) and tp == pytest.approx(t.bid - 850 * spec.point)
+    assert stops_problem(wide, Side.SELL, t, sl, tp) is None

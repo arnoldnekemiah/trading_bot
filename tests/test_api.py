@@ -200,3 +200,34 @@ def test_set_password_writes_only_the_hash(tmp_path, monkeypatch):
     v = dotenv_values(env)
     assert v["OWNER_PASSWORD"] == "" and v["OWNER_USERNAME"] == "owner"
     assert auth.verify_password("new-pw", v["OWNER_PASSWORD_HASH"])
+
+
+def test_backtest_compare_filters_by_strategy_and_symbol(stack):
+    from datetime import UTC, datetime, timedelta
+
+    import pandas as pd
+
+    from research.backtest.engine import TRADE_COLUMNS
+
+    client, _, repo, _, _ = stack
+    now = datetime.now(UTC)
+
+    def closed_trade(strategy, symbol, profit):
+        tid = repo.open_trade(kind="live", signal_id=None, strategy=strategy, config_version=1, symbol=symbol,
+                              side="buy", magic=1, position_ticket=None, volume=0.1, open_time=now - timedelta(hours=2),
+                              open_price=1.1, requested_price=1.1, sl=1.09, tp=1.12, initial_sl=1.09, expires_at=None,
+                              spread_at_entry=1.0, slippage_points=0.0)
+        repo.update_trade(tid, status="closed", close_time=now - timedelta(hours=1), close_price=1.11,
+                          close_reason="tp", profit=profit, commission=0.0, swap=0.0, r_multiple=1.0)
+
+    closed_trade("order_block", "XAUUSD", 10.0)
+    closed_trade("order_block", "GBPUSD", 3.0)
+    closed_trade("quiet_range", "EURUSD", -5.0)
+    rid = repo.save_backtest(name="lab holdout: order_block XAUUSD", strategy="order_block", config_version=1,
+                             config={}, symbols=["XAUUSD"], start=now - timedelta(days=30), end=now,
+                             metrics={"trades": 13, "win_rate": 0.5, "profit_factor": 1.6},
+                             trades=pd.DataFrame(columns=TRADE_COLUMNS))
+    r = client.get(f"/backtests/{rid}/compare", headers=headers(client))
+    assert r.status_code == 200, r.text
+    assert r.json()["live"]["trades"] == 1  # only the engine's own symbol counts
+    assert r.json()["backtest"]["trades"] == 13

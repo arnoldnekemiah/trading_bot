@@ -39,6 +39,8 @@ nav = st.navigation([
     st.Page(views.live, title="Live", icon=":material/monitoring:", default=True),
     st.Page(views.analytics, title="Analytics", icon=":material/insights:"),
     st.Page(views.journal, title="Journal", icon=":material/menu_book:"),
+    st.Page(views.signals, title="Signals", icon=":material/notifications_active:"),
+    st.Page(views.errors, title="Errors & modes", icon=":material/report:"),
     st.Page(views.settings, title="Settings", icon=":material/tune:"),
     st.Page(views.backtest_vs_live, title="Backtest vs live", icon=":material/compare_arrows:"),
 ])

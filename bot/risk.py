@@ -16,6 +16,9 @@ from typing import Protocol
 from bot.config import AdaptiveRisk, RiskConfig, WeekendGuard, parse_hhmm
 from bot.domain import Signal, SymbolSpec, Tick
 
+# One trade per symbol per UTC day (PRD guard). Shared with the backtester so both count the same thing.
+MAX_TRADES_PER_SYMBOL_PER_DAY = 1
+
 
 class Verdict(StrEnum):
     ALLOW = "allow"
@@ -136,7 +139,7 @@ def entry_guards(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, 
                  news: NewsCalendar | None, trades_today: int, *, strict: bool) -> str | None:
     if signal.expires_at is not None and now >= signal.expires_at:
         return "window already closed"
-    if trades_today >= 1:
+    if trades_today >= MAX_TRADES_PER_SYMBOL_PER_DAY:
         return f"already traded {signal.symbol} today"
     max_spread = cfg.symbol(signal.symbol).max_spread_points
     spr = spread_points(tick, spec)

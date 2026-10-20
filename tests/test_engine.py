@@ -1,14 +1,18 @@
+from dataclasses import replace
 from datetime import timedelta
 
 import fakeredis
 import pytest
+from loguru import logger
 
 from bot import bus as bus_mod
+from bot import retcodes as rc
+from bot.adapters.base import AdapterError
 from bot.adapters.mock import MockAdapter
-from bot.bus import Bus, Command, CommandType
+from bot.bus import Bus, Command, CommandType, EventType
 from bot.domain import Mode, OrderAction, Side, Signal
 from bot.engine import Engine
-from bot.mt5_client import MT5Client
+from bot.mt5_client import ConnectionState, MT5Client
 from bot.strategies.base import Decision
 from db.repo import Repo
 
@@ -60,8 +64,8 @@ def env(settings, clock, broker, risk_cfg_complete):
     strat = OneShot()
     eng = Engine(settings, client, repo, bus, strategies={"quiet_range": strat}, wall=wall, order_sleep=lambda s: None)
 
-    def complete_risk():
-        repo.save_config("risk", risk_cfg_complete.model_dump(), "owner")
+    def complete_risk(**overrides):
+        repo.save_config("risk", {**risk_cfg_complete.model_dump(), **overrides}, "owner")
         eng.load_configs()
 
     def tick(minutes=5, wall_s=6.0):
@@ -114,6 +118,7 @@ def test_watch_mode_paper_trade_lifecycle(env):
     assert sig.status == "paper" and sig.mode == "watch"
     (t,) = env.repo.open_trades("paper")
     assert t.kind == "paper" and env.broker.sent == []  # Watch never places orders
+    assert t.risk_config_version == 1
     for _ in range(40):
         env.tick()
         if not env.repo.open_trades("paper"):
@@ -135,6 +140,7 @@ def test_approve_flow_sends_order_after_yes(env):
     assert req.sl and req.tp
     (trade,) = env.repo.open_trades("live")
     assert trade.position_ticket and trade.config_version == 1
+    assert trade.risk_config_version == 2  # complete_risk() saved risk v2 (NFR-10)
     assert env.repo.get_signal(pending["signal_id"]).status == "filled"
     # second approval of the same signal is refused (dashboard + Telegram race)
     assert not env.engine.handle_command(cmd("approve", signal_id=pending["signal_id"])).ok
@@ -152,15 +158,43 @@ def test_approval_expires(env, monkeypatch):
     assert env.broker.sent == []
 
 
-def test_approve_revalidates_price(env):
+def _shift_market(env, monkeypatch, shift: float):
+    """Move the mock's quotes by `shift` (both the bot's ticks and the broker's fills see it)."""
+    real = env.broker.tick
+
+    def moved(name):
+        t = real(name)
+        return replace(t, bid=round(t.bid + shift, 5), ask=round(t.ask + shift, 5))
+
+    monkeypatch.setattr(env.broker, "tick", moved)
+
+
+def test_approve_revalidates_price(env, monkeypatch):
     env.complete_risk()
     env.engine.handle_command(cmd("set_mode", mode="approve"))
     env.tick()
     (pending,) = env.bus.pending_approvals()
-    env.clock.advance(3 * 3600)  # market moved on
+    _shift_market(env, monkeypatch, -0.0010)  # half the stop distance (20 pips) towards the stop: too far
     ack = env.engine.handle_command(cmd("approve", signal_id=pending["signal_id"]))
-    if not ack.ok:
-        assert "moved" in ack.message or "window" in ack.message or "spread" in ack.message
+    assert not ack.ok and "moved" in ack.message
+    assert env.repo.get_signal(pending["signal_id"]).status == "rejected" and env.broker.sent == []
+
+
+def test_approve_sizes_on_current_price(env, monkeypatch):
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="approve"))
+    env.tick()
+    (pending,) = env.bus.pending_approvals()
+    assert pending["volume"] == 0.5  # 1% of 10,000 over a 20-pip stop
+    _shift_market(env, monkeypatch, -0.0004)  # 0.2R towards the stop: allowed, but the stop is now 16 pips
+    ack = env.engine.handle_command(cmd("approve", signal_id=pending["signal_id"]))
+    assert ack.ok, ack.message
+    (req,) = [r for r in env.broker.sent if r.action is OrderAction.OPEN]
+    assert req.sl == pending["sl"] and req.tp == pending["tp"]  # the approved levels
+    assert req.price == pytest.approx(pending["entry"] - 0.0004)  # requested at the price of now
+    assert req.volume == pytest.approx(0.62)  # 100 / (16 pips) rounded down to the step: the approved 1% risk
+    (trade,) = env.repo.open_trades("live")
+    assert trade.requested_price == pytest.approx(req.price)
 
 
 def test_auto_executes_and_time_exit_closes(env):
@@ -393,3 +427,187 @@ def test_open_order_block_trade_survives_position_management(zone_env):
     assert eng.execute(sig, 0.1, cfg.magic, actor="test")
     eng.manage_positions(eng.now())  # raised AttributeError ('ZoneParams' has no 'management') before the fix
     assert len(eng.client.positions({cfg.magic})) == 1
+
+
+def test_failed_order_marks_signal_failed_and_keeps_mode(env):
+    env.complete_risk()
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    env.broker.fail_next(rc.NO_MONEY)
+    env.tick()
+    (sig,) = env.repo.signals()
+    assert sig.status == "failed" and "NO_MONEY" in sig.status_reason
+    assert env.engine.modes.mode is Mode.AUTO  # NO_MONEY is not a "needs owner" code: the mode stays
+    assert env.repo.errors()[0].component == "orders"
+    assert env.repo.open_trades("live") == []
+
+
+def test_order_check_refused_by_the_package_marks_signal_failed(env):
+    env.complete_risk()
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    env.broker.fail_check_next(rc.LOCAL_NO_RESULT)
+    env.tick()
+    (sig,) = env.repo.signals()
+    assert sig.status == "failed" and "LOCAL_NO_RESULT" in sig.status_reason
+    assert env.broker.sent == []
+
+
+def test_reload_config_with_incomplete_risk_falls_back_to_off(env, risk_cfg_complete):
+    env.complete_risk()
+    assert env.engine.handle_command(cmd("set_mode", mode="approve")).ok
+    data = risk_cfg_complete.model_dump()
+    data["symbols"]["EURUSD"]["max_spread_points"] = None
+    env.repo.save_config("risk", data, "owner")
+    ack = env.engine.handle_command(cmd("reload_config"))
+    assert ack.ok and "fell back to Off" in ack.message and "max_spread" in ack.message
+    assert env.engine.modes.mode is Mode.OFF
+    assert "after config reload" in env.repo.mode_changes()[0].reason
+
+
+def test_switch_enabling_symbol_without_spread_falls_back_to_off(env, risk_cfg_complete):
+    data = risk_cfg_complete.model_dump()
+    data["symbols"].pop("GBPUSD")
+    env.repo.save_config("risk", data, "owner")
+    env.engine.load_configs()
+    env.engine.handle_command(cmd("set_switch", strategy="quiet_range", symbol="GBPUSD", enabled=False))
+    assert env.engine.handle_command(cmd("set_mode", mode="approve")).ok  # GBPUSD is off: no cap needed
+    ack = env.engine.handle_command(cmd("set_switch", strategy="quiet_range", symbol="GBPUSD", enabled=True))
+    assert ack.ok and "fell back to Off" in ack.message and "GBPUSD" in ack.message
+    assert env.engine.modes.mode is Mode.OFF
+
+
+def test_blocked_signal_in_auto_is_logged_and_published(env, monkeypatch):
+    env.complete_risk()
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    monkeypatch.setattr(env.repo, "count_trades_since", lambda *a, **k: 1)  # "already traded today"
+    events = []
+    monkeypatch.setattr(env.bus, "publish_event", lambda t, d=None: events.append((t, d)))
+    messages = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="WARNING", format="{message}")
+    try:
+        env.tick()
+    finally:
+        logger.remove(sink)
+    (sig,) = env.repo.signals()
+    assert sig.status == "blocked" and "already traded" in sig.status_reason
+    assert any(t is EventType.SIGNAL_BLOCKED and d["signal_id"] == sig.id and "already traded" in d["reason"]
+               for t, d in events)
+    assert any("blocked in auto" in m and sig.id in m for m in messages)
+    assert env.broker.sent == [] and env.engine.modes.mode is Mode.AUTO
+
+
+def test_expired_approval_is_marked_even_when_polled_first(env, monkeypatch):
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="approve"))
+    env.tick()
+    (pending,) = env.bus.pending_approvals()
+    real = bus_mod.time.time
+    monkeypatch.setattr(bus_mod.time, "time", lambda: real() + 400)
+    assert env.bus.pending_approvals() == []  # the dashboard/API poll after the window
+    env.engine.expire_approvals()
+    assert env.repo.get_signal(pending["signal_id"]).status == "expired"
+    assert not env.engine.handle_command(cmd("approve", signal_id=pending["signal_id"])).ok
+
+
+def test_connection_grace_keeps_mode_through_short_outage(env, monkeypatch):
+    env.complete_risk(connection_grace_seconds=60)
+    assert env.engine.handle_command(cmd("set_mode", mode="watch")).ok
+    events = []
+    publish = env.bus.publish_event
+    monkeypatch.setattr(env.bus, "publish_event", lambda t, d=None: (events.append((t, d)), publish(t, d)))
+    env.broker.set_connected(False)
+    env.tick(wall_s=10)
+    assert env.engine.modes.mode is Mode.WATCH and not env.client.connected
+    assert env.bus.read_state()["connection_lost_for_s"] is not None
+    env.broker.set_connected(True)
+    env.tick(wall_s=10)
+    assert env.client.connected and env.engine.modes.mode is Mode.WATCH
+    assert any(t is EventType.ALERT and d["title"] == "MT5 reconnected (mode watch)" for t, d in events)
+    assert env.bus.read_state()["connection_lost_for_s"] is None
+
+
+def test_connection_grace_expires(env):
+    env.complete_risk(connection_grace_seconds=60)
+    assert env.engine.handle_command(cmd("set_mode", mode="watch")).ok
+    env.broker.set_connected(False)
+    env.tick(wall_s=10)
+    assert env.engine.modes.mode is Mode.WATCH
+    env.tick(wall_s=61)
+    assert env.engine.modes.mode is Mode.OFF
+    assert "more than 60 s" in env.repo.mode_changes()[0].reason
+
+
+def test_adapter_error_mid_step_respects_grace(env, monkeypatch):
+    env.complete_risk(connection_grace_seconds=60)
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    real = env.client.account_info
+    state = {"failed": False}
+
+    def flaky():
+        if not state["failed"]:
+            state["failed"] = True
+            env.client._set_state(ConnectionState.DISCONNECTED)  # what MT5Client._call does on an adapter error
+            raise AdapterError("bridge call account_info failed: socket closed")
+        return real()
+
+    monkeypatch.setattr(env.client, "account_info", flaky)
+    env.wall.t += 6
+    env.engine._safe_step()
+    assert env.engine.modes.mode is Mode.AUTO and env.repo.errors()[0].component == "mt5"
+    env.wall.t += 10
+    env.engine._safe_step()
+    assert env.client.connected and env.engine.modes.mode is Mode.AUTO
+
+
+def test_approve_while_disconnected_keeps_the_approval_pending(env):
+    env.complete_risk(connection_grace_seconds=60)
+    env.engine.handle_command(cmd("set_mode", mode="approve"))
+    env.tick()
+    (pending,) = env.bus.pending_approvals()
+    env.broker.set_connected(False)
+    env.tick(wall_s=6)
+    assert env.engine.modes.mode is Mode.APPROVE and not env.client.connected
+    ack = env.engine.handle_command(cmd("approve", signal_id=pending["signal_id"]))
+    assert not ack.ok and "not connected" in ack.message
+    assert [a["signal_id"] for a in env.bus.pending_approvals()] == [pending["signal_id"]]
+
+
+def test_zone_rollover_mismatch_is_reported(zone_env):
+    eng, events = zone_env
+    data = eng.strat_cfgs["order_block"].model_dump()
+    data["defaults"]["exit"]["rollover_utc"] = "22:00"  # the risk config says 21:00
+    eng.repo.save_config("order_block", data, "research")
+    eng.load_configs()
+    (err,) = [e for e in eng.repo.errors() if e.component == "config"]
+    assert "rollover_utc 22:00" in err.message and "21:00" in err.message
+
+
+def test_drawdown_peak_since_ignores_older_snapshots(env):
+    now = env.clock.now()
+    env.repo.add_equity(balance=12000.0, equity=12000.0, margin=0.0, free_margin=12000.0, open_positions=0,
+                        mode="off", time=now - timedelta(days=2))
+    env.complete_risk()
+    env.engine.refresh_account(now)
+    assert env.engine.account_state(now).peak_equity == 12000.0  # all-time peak: 16.7% "drawdown"
+    env.complete_risk(drawdown_peak_since=(now - timedelta(days=1)).isoformat())  # after the demo reset
+    env.engine.refresh_account(now)
+    assert env.engine.account_state(now).peak_equity == env.client.account.equity
+
+
+def test_news_calendar_follows_the_active_risk_config(env, risk_cfg_complete):
+    class FakeNews:
+        refreshed = 0
+
+        def refresh(self):
+            self.refreshed += 1
+
+        def blackout(self, *a, **k):
+            return None
+
+    fake = FakeNews()
+    env.engine._news_source = fake
+    env.complete_risk()  # fixture news.enabled: true
+    assert env.engine.news is fake
+    env.tick()
+    assert fake.refreshed >= 1  # fetched between candles, not at signal time
+    env.complete_risk(news={**risk_cfg_complete.news.model_dump(), "enabled": False})
+    assert env.engine.news is None

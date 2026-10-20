@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+CHECK_OK = 0  # order_check: the request is valid (order_send never returns 0)
 REQUOTE = 10004
 REJECT = 10006
 CANCEL = 10007

@@ -13,6 +13,7 @@ export PATH="$WINE_BIN:$PATH"
 export WINEDEBUG=-all
 PY_VERSION="3.11.9"
 RPYC_VERSION="6.0.2"   # must match pyproject.toml [bridge]
+MT5_VERSION="5.0.6231"  # must match pyproject.toml [native]; the helper's calling convention is tested against it
 TARGET="$WINEPREFIX/drive_c/Python311"
 
 [ -d "$WINEPREFIX/drive_c" ] || { echo "Wine prefix not found: $WINEPREFIX" >&2; exit 1; }
@@ -37,5 +38,5 @@ if ! wine "$WIN_PY" -m pip --version >/dev/null 2>&1; then
   wine "$WIN_PY" 'C:\Python311\get-pip.py' --no-warn-script-location
   rm -f "$TARGET/get-pip.py"
 fi
-wine "$WIN_PY" -m pip install --no-warn-script-location MetaTrader5 "rpyc==$RPYC_VERSION"
+wine "$WIN_PY" -m pip install --no-warn-script-location "MetaTrader5==$MT5_VERSION" "rpyc==$RPYC_VERSION"
 wine "$WIN_PY" -c "import MetaTrader5, rpyc, numpy; print('Windows Python OK: MetaTrader5', MetaTrader5.__version__, '| rpyc', rpyc.__version__, '| numpy', numpy.__version__)"

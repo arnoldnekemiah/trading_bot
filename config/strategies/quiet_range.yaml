@@ -1,16 +1,10 @@
-# Quiet-hours range engine (FR-4). Parameters from research/run_research.py on Exness demo data
-# 2023-01-01 -> 2026-10-16 (holdout from 2025-10-16); see docs/research-report.md.
-# VERDICT: does NOT meet the PRD success criteria (negative expectancy in-sample, out-of-sample and holdout
-# for every symbol). These are the best in-sample parameters, kept for WATCH-MODE paper comparison only.
+# quiet_range: written by research/run_research.py (2026-10-20), data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16.
+# Not chosen for any symbol (off). Verdict: meets the PRD criteria - see docs/research-report.pdf
 name: quiet_range
 version: 1
 magic: 260101
 timeframe: M5
-symbols:
-- EURUSD
-- GBPUSD
-- USDJPY
-- BTCUSD
+symbols: []
 defaults:
   window_start_utc: '22:00'
   window_minutes: 60
@@ -34,49 +28,4 @@ defaults:
   management:
     breakeven_at_r: null
     trail_atr_mult: null
-overrides:
-  EURUSD:
-    entry:
-      bb_std: 1.5
-      confirm: bollinger
-      edge_tolerance_atr: 0.15
-    exit:
-      sl_atr_mult: 1.0
-      tp: opposite
-    vol_filter:
-      max_percentile: 80
-    window_start_utc: 03:30
-  GBPUSD:
-    entry:
-      bb_std: 2.0
-      confirm: bollinger
-      edge_tolerance_atr: 0.15
-    exit:
-      sl_atr_mult: 1.0
-      tp: opposite
-    vol_filter:
-      max_percentile: 80
-    window_start_utc: '22:30'
-  USDJPY:
-    entry:
-      bb_std: 2.0
-      confirm: bollinger
-      edge_tolerance_atr: 0.5
-    exit:
-      sl_atr_mult: 1.0
-      tp: opposite
-    vol_filter:
-      max_percentile: 50
-    window_start_utc: '19:00'
-  BTCUSD:
-    entry:
-      confirm: rsi
-      edge_tolerance_atr: 0.5
-      rsi_buy_below: 30
-      rsi_sell_above: 70
-    exit:
-      sl_atr_mult: 2.0
-      tp: mid
-    vol_filter:
-      max_percentile: 80
-    window_start_utc: 04:00
+overrides: {}

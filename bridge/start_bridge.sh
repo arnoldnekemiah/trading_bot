@@ -24,5 +24,7 @@ fi
 mkdir -p "$WINEPREFIX/drive_c/tradingbot"
 cp "$HERE/rpyc_server.py" "$WINEPREFIX/drive_c/tradingbot/rpyc_server.py"
 
+# Wine's DXVK/WebView write settings.dat and *.dxvk-cache into the current directory: keep them out of the repo.
+cd "$WINEPREFIX/drive_c/tradingbot"
 echo "starting bridge with $WIN_PY on port $PORT"
 exec wine "$WIN_PY" 'C:\tradingbot\rpyc_server.py' --host 127.0.0.1 --port "$PORT"

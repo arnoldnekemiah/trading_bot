@@ -21,6 +21,10 @@ from loguru import logger
 from bot.bus import EVENT_CHANNEL, HEARTBEAT_KEY, STATE_KEY, Bus, Command, CommandType, EventType
 
 MODE_COMMANDS = {"off": "off", "watch": "watch", "approve": "approve", "auto": "auto"}
+# Every command HELP advertises must be registered here (tests check it): a missing entry is silently ignored.
+TELEGRAM_COMMANDS = ["status", "plan", "stop", "off", "watch", "approve", "auto", "closeall", "report", "help",
+                     "start"]
+BLOCKED_ALERT_WINDOW_S = 900  # the same symbol/reason is reported at most once per 15 minutes
 HELP = ("/status - mode, equity, positions\n"
         "/plan - zones the bot is watching, with entry, SL, TP and size\n"
         "/stop - stop trading now (mode Off; open trades keep their SL/TP)\n"
@@ -90,6 +94,11 @@ def format_event(ev: dict) -> tuple[str, list[tuple[str, str]] | None] | None:
         return f"🛑 Fell back to OFF: {d['reason']}", None
     if t == EventType.ERROR:
         return f"⚠️ {d.get('component', 'bot')}: {d.get('message')}", None
+    if t == EventType.SIGNAL_BLOCKED:
+        if d.get("mode") not in ("approve", "auto"):
+            return None  # Watch-mode guards are journal material, not alerts
+        return (f"⛔ Signal not traded ({str(d.get('mode')).upper()}): {str(d.get('side', '')).upper()} "
+                f"{d.get('symbol')} @ {_px(d.get('entry'))} ({d.get('strategy', '?')})\n{d.get('reason', '')}"), None
     if t == EventType.SESSION_ENDED:
         span = f"{d.get('start', '?')[:16]} -> {d.get('end', '?')[:16]} UTC"
         return f"⏹ Bot session ended ({span}). Report follows.", None
@@ -134,6 +143,9 @@ def format_status(state: dict | None, heartbeat_age: float | None) -> str:
     for p in state.get("positions", []):
         if p.get("ours"):
             lines.append(f"• {p['side']} {p['volume']} {p['symbol']} @ {p['price_open']} P&L {p['profit']:+.2f}")
+    if state.get("connection_lost_for_s") is not None:
+        lines.append(f"MT5 link lost {state['connection_lost_for_s']:.0f}s ago "
+                     f"(mode kept for up to {state.get('connection_grace_s', 0)}s)")
     if state.get("pending_approvals"):
         lines.append(f"Pending approvals: {state['pending_approvals']}")
     if state.get("risk_missing"):
@@ -163,19 +175,21 @@ class TelegramService:
         self.dedupe_s = dedupe_s
         self._recent: dict[str, float] = {}
 
-    def _dupe(self, text: str) -> bool:
+    def _dupe(self, text: str, key: str | None = None, window_s: float | None = None) -> bool:
+        """True when the same message (or the same `key`) was sent inside its window: no repeats."""
         now = time.time()
-        self._recent = {k: v for k, v in self._recent.items() if now - v < self.dedupe_s}
-        if text in self._recent:
+        k = key or text
+        self._recent = {kk: v for kk, v in self._recent.items() if now - v[0] < v[1]}
+        if k in self._recent:
             return True
-        self._recent[text] = now
+        self._recent[k] = (now, window_s or self.dedupe_s)
         return False
 
     async def send(self, app, text: str, buttons: list[tuple[str, str]] | None = None,
-                   photo: bytes | None = None) -> None:
+                   photo: bytes | None = None, key: str | None = None, window_s: float | None = None) -> None:
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
-        if self._dupe(text):
+        if self._dupe(text, key, window_s):
             return
         markup = InlineKeyboardMarkup([[InlineKeyboardButton(lbl, callback_data=cb) for lbl, cb in buttons]]) \
             if buttons else None
@@ -290,6 +304,10 @@ class TelegramService:
             await self.send_plan(app, d)
             return
         out = format_event(ev)
+        if out and ev.get("type") == EventType.SIGNAL_BLOCKED:
+            await self.send(app, *out, key=f"blocked:{d.get('symbol')}:{d.get('reason')}",
+                            window_s=BLOCKED_ALERT_WINDOW_S)
+            return
         if out:
             photo = None
             if d.get("chart") and ev.get("type") in (EventType.APPROVAL_REQUEST, EventType.TRADE_OPENED):
@@ -390,9 +408,7 @@ class TelegramService:
         app = (Application.builder().token(self.settings.telegram_token.get_secret_value())
                .post_init(post_init).build())
         only_owner = filters.Chat(chat_id=self.chat_id)
-        app.add_handler(CommandHandler(["status", "stop", "off", "watch", "approve", "auto", "closeall", "report",
-                                        "help", "start"],
-                                       self.on_command, filters=only_owner))
+        app.add_handler(CommandHandler(TELEGRAM_COMMANDS, self.on_command, filters=only_owner))
         app.add_handler(CallbackQueryHandler(self.on_button))
         logger.info("telegram service starting for chat {}", self.chat_id)
         app.run_polling(allowed_updates=Update.ALL_TYPES)
@@ -454,5 +470,5 @@ if __name__ == "__main__":
     main()
 
 
-__all__ = ["HEARTBEAT_KEY", "STATE_KEY", "TelegramService", "format_daily_summary", "format_event", "format_status",
-           "parse_command"]
+__all__ = ["HEARTBEAT_KEY", "STATE_KEY", "TELEGRAM_COMMANDS", "TelegramService", "format_daily_summary",
+           "format_event", "format_status", "parse_command"]

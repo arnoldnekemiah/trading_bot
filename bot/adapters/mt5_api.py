@@ -48,6 +48,9 @@ CONST_NAMES = [
 
 CRYPTO_CODES = {"BTC", "ETH", "LTC", "XRP", "BCH", "SOL", "ADA", "DOGE", "DOT", "BNB"}
 
+# RES_E_INTERNAL_FAIL*: the IPC session to the terminal is dead, and it is dead for every client of the bridge.
+IPC_ERRORS = frozenset(range(-10005, -9999))
+
 
 class NativeBackend:
     """In-process MetaTrader5 (Windows only)."""
@@ -55,7 +58,8 @@ class NativeBackend:
     def __init__(self) -> None:
         self._h = importlib.import_module("bot.adapters._mt5_helper")
         if self._h.mt5 is None:
-            raise AdapterError("MetaTrader5 package is not installed (native bridge needs Windows Python)")
+            raise AdapterError("MetaTrader5 package is not installed (native bridge needs Windows Python with "
+                               "`pip install -e '.[native]'`; on a Mac use MT5_BRIDGE=mt5linux)")
 
     def call(self, fn: str, *args: Any, **kwargs: Any) -> dict:
         return json.loads(self._h._tb_call(fn, json.dumps(args), json.dumps(kwargs)))
@@ -64,7 +68,8 @@ class NativeBackend:
         return json.loads(self._h._tb_consts(json.dumps(names)))
 
     def close(self) -> None:
-        pass
+        with contextlib.suppress(Exception):  # single process: closing the backend ends the terminal session
+            self.call("shutdown")
 
 
 class RpycBackend:
@@ -125,6 +130,8 @@ class MT5ApiAdapter:
         self.offset_s = 0
         self.c: dict[str, int] = {}
         self._last_error: tuple[int, str] = (0, "")
+        self.session_suspect = False  # an IPC error was seen: the shared terminal session must be reset
+        self.fallbacks = 0  # trade calls the helper had to retry with named fields
 
     # ------------------------------------------------------------------ plumbing
 
@@ -134,6 +141,10 @@ class MT5ApiAdapter:
         out = self._b.call(fn, *args, **kwargs)
         if "last_error" in out:
             self._last_error = tuple(out["last_error"])  # type: ignore[assignment]
+            if self._last_error[0] in IPC_ERRORS:
+                self.session_suspect = True
+        if out.get("fallback"):
+            self.fallbacks += 1
         return out["result"]
 
     def _must(self, fn: str, *args: Any, **kwargs: Any) -> Any:
@@ -144,11 +155,20 @@ class MT5ApiAdapter:
 
     def connect(self) -> None:
         """Attach to the running terminal first; log in with .env credentials only when it is not already on
-        the configured account (avoids re-login churn and never sends the password needlessly)."""
-        self.shutdown()
+        the configured account (avoids re-login churn and never sends the password needlessly).
+
+        Over the rpyc bridge the terminal session is shared by every client (the bot and any script), so it is
+        reset (mt5.shutdown + initialize) only when this client saw it die or a plain initialize fails."""
+        self._close_backend()
         self._b = self._backend_factory()
         path = {"path": self._init_kwargs["path"]} if self._init_kwargs.get("path") else {}
+        reset = self.session_suspect
+        if reset:
+            self._reset_session()
         attached = self._call("initialize", **path)
+        if not attached and not reset:
+            self._reset_session()
+            attached = self._call("initialize", **path)
         want = self._init_kwargs.get("login")
         if attached and want:
             acc = self._call("account_info")
@@ -159,24 +179,41 @@ class MT5ApiAdapter:
             attached = self._call("initialize", **self._init_kwargs)
         if not attached:
             err = self._last_error
-            self.shutdown()
+            self._close_backend()
             raise AdapterError(f"initialize/login failed: {err}")
         self.c = self._b.consts(CONST_NAMES)
         self.offset_s = self._fixed_offset if self._fixed_offset is not None else self._detect_offset()
 
-    def shutdown(self) -> None:
+    def _reset_session(self) -> None:
+        """mt5.shutdown(), only when the shared session is known or suspected dead (then it is dead for all)."""
+        with contextlib.suppress(Exception):
+            self._call("shutdown")
+        self.session_suspect = False
+
+    def _close_backend(self) -> None:
         if self._b is not None:
             with contextlib.suppress(Exception):
-                self._b.call("shutdown")
-            self._b.close()
+                self._b.close()
         self._b = None
 
+    def shutdown(self) -> None:
+        """Close this client's backend. Over rpyc the terminal session stays up for the other clients (the
+        running bot); the native backend ends it itself."""
+        self._close_backend()
+
     def ping(self) -> bool:
+        """Cheap liveness check; the reason for a failure is left in last_error()."""
         try:
             info = self._call("terminal_info")
-            return bool(info and info.get("connected"))
-        except AdapterError:
+        except AdapterError as e:
+            self._last_error = (-1, f"bridge: {e}")
             return False
+        if not info:
+            return False  # terminal_info returned None: last_error already holds the package's reason
+        if not info.get("connected"):
+            self._last_error = (0, "terminal is not connected to the trade server")
+            return False
+        return True
 
     def last_error(self) -> tuple[int, str]:
         return self._last_error

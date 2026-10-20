@@ -146,10 +146,13 @@ class Repo:
             return list(s.scalars(q))
 
     def trades(self, kind: str | None = None, symbol: str | None = None, status: str | None = None,
-               start: datetime | None = None, end: datetime | None = None, limit: int = 1000) -> list[TradeRow]:
+               start: datetime | None = None, end: datetime | None = None, limit: int = 1000,
+               strategy: str | None = None) -> list[TradeRow]:
         q = sa.select(TradeRow).order_by(TradeRow.open_time.desc()).limit(limit)
         if kind:
             q = q.where(TradeRow.kind == kind)
+        if strategy:
+            q = q.where(TradeRow.strategy == strategy)
         if symbol:
             q = q.where(TradeRow.symbol == symbol)
         if status:
@@ -195,9 +198,13 @@ class Repo:
         with self.session() as s:
             return s.scalar(q)
 
-    def peak_equity(self) -> float | None:
+    def peak_equity(self, since: datetime | None = None) -> float | None:
+        """Highest recorded equity, optionally only since `since` (the owner's drawdown_peak_since)."""
+        q = sa.select(sa.func.max(EquitySnapshotRow.equity))
+        if since is not None:
+            q = q.where(EquitySnapshotRow.time >= since)
         with self.session() as s:
-            return s.scalar(sa.select(sa.func.max(EquitySnapshotRow.equity)))
+            return s.scalar(q)
 
     # ------------------------------------------------------------------ configs (versioned, never overwritten)
 

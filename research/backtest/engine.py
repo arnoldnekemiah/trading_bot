@@ -25,7 +25,7 @@ from bot.analytics.metrics import summarize
 from bot.config import RiskConfig, StrategyConfig
 from bot.domain import Side, Signal, SymbolSpec, Tick, Timeframe
 from bot.fills import r_multiple, resolve_bar_exit
-from bot.risk import AccountState, NewsCalendar, Verdict, check_entry, spread_points
+from bot.risk import MAX_TRADES_PER_SYMBOL_PER_DAY, AccountState, NewsCalendar, Verdict, check_entry, spread_points
 from bot.strategies.base import MarketData, Strategy
 from research.backtest.costs import CostModel
 
@@ -73,6 +73,12 @@ class Backtester:
         self.starting_equity, self.news = starting_equity, news
         self.halt_on_force_off = halt_on_force_off  # live bot goes Off; research usually resumes next day
         self.tf = timedelta(seconds=Timeframe(strat_cfg.timeframe).seconds)
+        params_for = getattr(strat_cfg, "params_for", None)  # the book's teaching configs have no parameters
+        for s in strat_cfg.symbols if params_for else ():  # break-even/trailing is live-only: a backtest would lie
+            mgmt = getattr(params_for(s), "management", None)
+            if mgmt is not None and (mgmt.breakeven_at_r is not None or mgmt.trail_atr_mult is not None):
+                raise ValueError(f"{strat_cfg.name} {s}: break-even/trailing (management) is not simulated by the "
+                                 "backtester or the paper tracker; leave it unset for research")
 
     def costs(self, symbol: str) -> CostModel:
         """Per-symbol cost model (slippage in points means very different money on EURUSD and BTCUSD)."""
@@ -178,7 +184,7 @@ class Backtester:
                 trades_today.clear()
             if halted or sym in open_:
                 continue
-            if trades_today[sym] >= 1:  # the one-trade-per-day guard would block any signal: skip evaluating
+            if trades_today[sym] >= MAX_TRADES_PER_SYMBOL_PER_DAY:  # the guard would block it: skip evaluating
                 result.blocks[f"already traded {sym} today"] += 1
                 continue
             sd, spec = data[sym], self.specs[sym]

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
@@ -51,6 +53,7 @@ class Settings(BaseSettings):
     mock_seed: int = 7
     mock_start: str | None = None  # "HH:MM" (UTC, today) or ISO datetime; default: now
 
+    log_file_level: str = "INFO"  # logs/<component>.jsonl level; DEBUG logs every MT5 call (~700 MB/day)
     loop_interval_s: float = 0.5
     heartbeat_interval_s: float = 5.0
     heartbeat_stale_s: float = 20.0
@@ -125,6 +128,9 @@ class RiskConfig(BaseModel):
     limits: RiskLimits = RiskLimits()
     symbols: dict[str, SymbolRisk] = {}
     spread_breach_seconds: int = Field(120, ge=1)
+    # MT5 link lost while trading: keep the owner's mode (no orders can be sent anyway) for this long, then fall
+    # back to Off with an alert. 0 = fall back at the first failed health check.
+    connection_grace_seconds: int = Field(60, ge=0, le=3600)
     approval_timeout_seconds: int = Field(300, ge=5)
     # Approve flow: refuse the order if price moved more than this fraction of the stop distance since the signal
     # (scales with the trade: 20 points is nothing on gold), and optionally more than an absolute number of points.
@@ -132,10 +138,31 @@ class RiskConfig(BaseModel):
     max_entry_drift_points: float | None = Field(None, ge=0)
     rollover_utc: str = "21:00"
     crypto_block_over_rollover: bool = True
+    # The drawdown limit measures from the equity peak since this ISO-8601 instant (UTC). The owner sets it after a
+    # demo balance reset or deposit, so an old, higher peak cannot keep the bot in Off. Null = all-time peak.
+    drawdown_peak_since: str | None = None
     news: NewsGuard = NewsGuard()
     weekend: WeekendGuard = WeekendGuard()
     adaptive: AdaptiveRisk = AdaptiveRisk()
     drift_tolerance: dict[str, float] = {"win_rate": 0.10, "avg_r": 0.25, "profit_factor": 0.4}
+
+    @field_validator("drawdown_peak_since")
+    @classmethod
+    def _iso(cls, v: str | None) -> str | None:
+        if v is None or v == "":
+            return None
+        try:
+            datetime.fromisoformat(v)
+        except ValueError as e:
+            raise ValueError(f"drawdown_peak_since must be an ISO-8601 date/time, got {v!r}") from e
+        return v
+
+    @property
+    def drawdown_peak_since_dt(self) -> datetime | None:
+        if self.drawdown_peak_since is None:
+            return None
+        dt = datetime.fromisoformat(self.drawdown_peak_since)
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
     def symbol(self, base: str) -> SymbolRisk:
         return self.symbols.get(base, SymbolRisk())
@@ -169,6 +196,8 @@ class EntryRules(BaseModel):
     bb_period: int = Field(20, ge=2)
     bb_std: float = Field(2.0, gt=0)
     edge_tolerance_atr: float = Field(0.15, ge=0)
+    # Skip a close that overshot the range edge by more than this many ATR (a stop that small is noise).
+    max_edge_overshoot_atr: float | None = Field(None, ge=0)
 
 
 class ExitRules(BaseModel):
@@ -203,19 +232,36 @@ class QuietRangeParams(BaseModel):
         return v
 
 
+def validate_tz(v: str | None) -> str | None:
+    if v is None:
+        return None
+    try:
+        ZoneInfo(v)
+    except (ZoneInfoNotFoundError, ValueError) as e:
+        raise ValueError(f"unknown time zone {v!r}") from e
+    return v
+
+
 class SessionWindow(BaseModel):
-    """Entries only when the closed bar ends inside [start_utc, end_utc) (may cross midnight)."""
+    """Entries only when the closed bar ends inside [start_utc, end_utc) (may cross midnight). The times are read
+    on the clock of `tz` (e.g. "Europe/London", so the window follows daylight saving); UTC when tz is null."""
 
     model_config = ConfigDict(extra="forbid")
 
     start_utc: str = "07:00"
     end_utc: str = "17:00"
+    tz: str | None = None
 
     @field_validator("start_utc", "end_utc")
     @classmethod
     def _hhmm(cls, v: str) -> str:
         parse_hhmm(v)
         return v
+
+    @field_validator("tz")
+    @classmethod
+    def _tz(cls, v: str | None) -> str | None:
+        return validate_tz(v)
 
 
 class TradeExit(BaseModel):
@@ -225,8 +271,19 @@ class TradeExit(BaseModel):
 
     rr: float = Field(2.0, gt=0)  # take profit at rr x the initial risk
     sl_buffer_atr: float = Field(0.2, ge=0)  # SL beyond the zone/level by this many ATR
+    min_stop_atr: float = Field(0.0, ge=0)  # skip signals whose stop is smaller than this many ATR (0 = off)
+    max_stop_atr: float | None = Field(None, gt=0)  # ... or larger than this many ATR (null = off)
     max_hold_minutes: int = Field(480, ge=15)
     exit_before_rollover: bool = True  # close before the daily rollover (no swap)
+    # Broker rollover (swap) time the time exit stays ahead of. The lab copies risk.yaml's rollover_utc here so the
+    # strategy stays pure and the config states what was tested; the engine warns when the two differ.
+    rollover_utc: str = "21:00"
+
+    @field_validator("rollover_utc")
+    @classmethod
+    def _hhmm(cls, v: str) -> str:
+        parse_hhmm(v)
+        return v
 
 
 class ZoneParams(BaseModel):
@@ -250,11 +307,12 @@ class ZoneParams(BaseModel):
 
 
 class SessionBreakoutParams(BaseModel):
-    """Asian-range breakout at the London open."""
+    """Asian-range breakout at the London open. All times are read on the clock of `tz` (UTC when null)."""
 
     model_config = ConfigDict(extra="forbid")
 
     atr_period: int = Field(14, ge=2)
+    tz: str | None = None
     range_start_utc: str = "00:00"
     range_end_utc: str = "07:00"
     entry_end_utc: str = "11:00"  # breakouts after this are ignored
@@ -272,6 +330,11 @@ class SessionBreakoutParams(BaseModel):
     def _hhmm(cls, v: str) -> str:
         parse_hhmm(v)
         return v
+
+    @field_validator("tz")
+    @classmethod
+    def _tz(cls, v: str | None) -> str | None:
+        return validate_tz(v)
 
     @model_validator(mode="after")
     def _order(self) -> SessionBreakoutParams:

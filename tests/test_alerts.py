@@ -33,6 +33,9 @@ def test_status_and_summary():
         "login": 1, "trade_mode": "demo", "equity": 10000.0, "currency": "USD"}, "today": {"pnl": 12.5},
         "positions": [], "risk_missing": ["limits.risk_per_trade_pct"]}, 3)
     assert "WATCH" in s and "+12.50" in s and "Approve/Auto disabled" in s
+    lost = format_status({"mode": "auto", "connected": False, "connection_lost_for_s": 12.4,
+                          "connection_grace_s": 60}, 3)
+    assert "DISCONNECTED" in lost and "link lost 12s ago" in lost and "up to 60s" in lost
     assert format_status(None, None).startswith("No state")
     txt = format_daily_summary({"trades": 2, "win_rate": 0.5, "net_profit": 10.0, "avg_r": 0.2, "units": "money"},
                                {"trades": 0}, "2026-10-18")
@@ -90,3 +93,31 @@ def test_plan_command_and_caption():
     assert "valid to Tue 10:15 UTC" in text and "trend filter blocks it now" in text
     assert format_plan_item({**item, "zones": []}, "new zone").startswith("🆕 NEW ZONE")
     assert "No fresh zone" in format_plan_item({**item, "zones": []}, "mode")
+
+
+def test_every_help_command_is_registered():
+    import re
+
+    from bot.alerts import HELP, TELEGRAM_COMMANDS
+
+    advertised = set(re.findall(r"(?:^|\s)/(\w+)", HELP))
+    assert advertised and advertised <= set(TELEGRAM_COMMANDS), advertised - set(TELEGRAM_COMMANDS)
+    assert {"plan", "report", "help", "start", "status", "stop"} <= set(TELEGRAM_COMMANDS)
+
+
+def test_blocked_signal_alert_only_in_approve_auto_and_throttled():
+    from types import SimpleNamespace
+
+    from bot.alerts import TelegramService
+
+    ev = {"type": "signal_blocked", "data": {"signal_id": "s1", "symbol": "XAUUSD", "side": "buy", "entry": 4100.5,
+                                             "sl": 4090.0, "tp": 4120.0, "mode": "auto", "strategy": "order_block",
+                                             "reason": "spread 350 pts > max 300"}}
+    text, buttons = format_event(ev)
+    assert "not traded (AUTO)" in text and "BUY XAUUSD" in text and "spread 350" in text and buttons is None
+    assert format_event({**ev, "data": {**ev["data"], "mode": "watch"}}) is None
+    svc = TelegramService(SimpleNamespace(telegram_chat_id=1), bus=None, repo=None)
+    assert svc._dupe("text one", key="blocked:XAUUSD:spread", window_s=900) is False
+    assert svc._dupe("text two", key="blocked:XAUUSD:spread", window_s=900) is True  # same key inside the window
+    assert svc._dupe("text one", key="blocked:GBPUSD:spread", window_s=900) is False
+    assert svc._dupe("plain") is False and svc._dupe("plain") is True  # exact-text dedupe still works

@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 import yaml
 
-from dashboard import charts, fmt
+from dashboard import charts, fmt, tables
 from dashboard.client import Api, ApiError
 
 MODES = ["off", "watch", "approve", "auto"]
@@ -164,11 +164,23 @@ def live() -> None:
 # --------------------------------------------------------------------------- Analytics (FR-20)
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _configured_symbols(base: str, token: str | None) -> list[str]:
+    """The fixed symbols plus every symbol a strategy config lists (cached a minute: 1 + n API calls)."""
+    api = Api(base, token)
+    try:
+        cfgs = [api.get(f"/configs/{n}") for n in (api.get("/configs") or []) if n != "risk"]
+    except ApiError:
+        cfgs = []
+    return tables.symbol_choices(cfgs)
+
+
 def _range_filters(prefix: str) -> tuple[str, str | None, str | None, str | None]:
+    api = _api()
     c = st.columns([1, 2, 1])
     kind = c[0].segmented_control("Trades", ["live", "paper"], default="live", key=f"{prefix}_kind") or "live"
     rng = c[1].date_input("Period", (date.today() - timedelta(days=30), date.today()), key=f"{prefix}_range")
-    sym = c[2].selectbox("Symbol", ["all", *charts.SYMBOL_ORDER], key=f"{prefix}_sym")
+    sym = c[2].selectbox("Symbol", ["all", *_configured_symbols(api.base, api.token)], key=f"{prefix}_sym")
     start = end = None
     if isinstance(rng, tuple) and len(rng) == 2:
         start = datetime.combine(rng[0], time.min, UTC).isoformat()
@@ -246,8 +258,9 @@ def journal() -> None:
         st.info("No trades in this period.")
         return
     df = pd.DataFrame(rows)
-    view = df[["id", "symbol", "side", "status", "open_time", "close_time", "open_price", "close_price",
-               "close_reason", "r_multiple", "profit", "config_version"]].copy()
+    cols = ["id", "strategy", "symbol", "side", "status", "open_time", "close_time", "open_price", "close_price",
+            "close_reason", "r_multiple", "profit", "config_version", "risk_config_version"]
+    view = df[[c for c in cols if c in df]].copy()
     view["open_time"] = view["open_time"].map(fmt.local)
     view["close_time"] = view["close_time"].map(lambda t: fmt.local(t) if t else "-")
     sel = st.dataframe(view, hide_index=True, on_select="rerun", selection_mode="single-row", key="jr_table")
@@ -274,6 +287,53 @@ def journal() -> None:
     if trade.get("orders"):
         with st.expander("MT5 order attempts and return codes"):
             st.dataframe(pd.DataFrame(trade["orders"]), hide_index=True)
+
+
+# --------------------------------------------------------------------------- Signals and errors (FR-19, FR-24)
+
+SIGNAL_STATUSES = ["all", "paper", "blocked", "pending", "approved", "rejected", "expired", "filled", "failed"]
+
+
+def signals() -> None:
+    api = _api()
+    st.title("Signals")
+    st.caption("Every signal the engines produced, what the bot did with it (status) and why (status reason). "
+               "Blocked and failed signals are the ones to read when 'nothing trades'.")
+    c = st.columns(3)
+    status = c[0].selectbox("Status", SIGNAL_STATUSES, key="sg_status")
+    sym = c[1].selectbox("Symbol", ["all", *_configured_symbols(api.base, api.token)], key="sg_sym")
+    limit = c[2].number_input("Rows", min_value=50, max_value=2000, value=200, step=50, key="sg_limit")
+    rows = _call(api.get, "/signals", status=None if status == "all" else status, symbol=None if sym == "all" else sym,
+                 limit=int(limit)) or []
+    if not rows:
+        st.info("No signals yet. The bot evaluates each closed candle in Watch, Approve and Auto; signals appear "
+                "when an engine's rules are met inside its session.")
+        return
+    counts = tables.status_counts(rows)
+    st.caption("  ·  ".join(f"{k}: {v}" for k, v in counts.items()))
+    st.dataframe(tables.signals_frame(rows), hide_index=True)
+
+
+def errors() -> None:
+    api = _api()
+    st.title("Errors & modes")
+    st.subheader("Mode changes")
+    st.caption("Every switch between Off, Watch, Approve and Auto, who made it and why (automatic fall-backs say "
+               "which limit or failure caused them).")
+    rows = _call(api.get, "/mode-changes", limit=100) or []
+    st.dataframe(tables.mode_changes_frame(rows), hide_index=True)
+    st.subheader("Refused mode changes")
+    rows = _call(api.get, "/audit", action="mode_change_refused", limit=50) or []
+    if rows:
+        st.dataframe(tables.refusals_frame(rows), hide_index=True)
+    else:
+        st.caption("None.")
+    st.subheader("Errors")
+    rows = _call(api.get, "/errors", limit=100) or []
+    if rows:
+        st.dataframe(tables.errors_frame(rows), hide_index=True)
+    else:
+        st.caption("No errors recorded.")
 
 
 # --------------------------------------------------------------------------- Settings (FR-22)

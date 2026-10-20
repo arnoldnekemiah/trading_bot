@@ -129,3 +129,57 @@ def test_research_risk_never_binds_account_limits(risk_cfg_complete):
     assert r.limits.risk_per_trade_pct == 0.5
     assert r.limits.max_drawdown_pct == 100 and r.limits.max_daily_loss_pct == 100  # owner's 10%/3% ignored here
     assert r.symbol("XAUUSD").max_spread_points == 1e9
+
+
+def test_backtester_refuses_unsimulated_management(setup):
+    spec, _, risk = setup
+    with_trailing = cfg(management={"breakeven_at_r": 1.0})
+    with pytest.raises(ValueError, match="not simulated"):
+        Backtester(QuietRange(), with_trailing, risk, {"EURUSD": spec}, CostModel(), 10_000)
+
+
+def test_fast_path_equals_slow_path(client, broker, risk_cfg):
+    """The vectorised context/evaluate_at path and the per-bar evaluate() path must trade identically."""
+    from bot.config import StrategyConfig
+    from bot.strategies import OrderBlock
+    from bot.synthetic import resample
+
+    m1 = broker.m1_bars("GBPUSDm")
+    bars = resample(m1, 900)
+    spec = client.spec("GBPUSD")
+    strat_cfg = StrategyConfig(name="order_block", version=1, magic=1, timeframe="M15", symbols=["GBPUSD"],
+                               defaults={"trend_filter": "none", "require_bos": False, "displacement_atr": 1.0,
+                                         "session": {"start_utc": "00:00", "end_utc": "23:59"}})
+    risk = research_risk_config(risk_cfg, 1.0, ["GBPUSD"])
+    fast = Backtester(OrderBlock(), strat_cfg, risk, {"GBPUSD": spec}, CostModel(), 10_000)
+    res_fast = fast.run({"GBPUSD": SymbolData(bars, m1)})
+
+    class Slow:  # the same engine without the fast-path hooks
+        name = "order_block"
+
+        def __init__(self, inner):
+            self._i = inner
+
+        def history_bars(self, c, s):
+            return self._i.history_bars(c, s)
+
+        def wants(self, *a):
+            return self._i.wants(*a)
+
+        def wanted_mask(self, *a):
+            return self._i.wanted_mask(*a)
+
+        def prepare(self, *a):
+            return self._i.prepare(*a)
+
+        def evaluate(self, data, c):
+            return self._i.evaluate(data, c)
+
+        def generate_signal(self, data, c):
+            return self.evaluate(data, c).signal
+
+    slow = Backtester(Slow(OrderBlock()), strat_cfg, risk, {"GBPUSD": spec}, CostModel(), 10_000)
+    res_slow = slow.run({"GBPUSD": SymbolData(bars, m1)})
+    assert len(res_fast.trades) > 0
+    pd.testing.assert_frame_equal(res_fast.trades, res_slow.trades)
+    assert res_fast.skips == res_slow.skips and res_fast.blocks == res_slow.blocks

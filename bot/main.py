@@ -47,16 +47,15 @@ def wait_for_services(repo: Repo, bus: Bus, max_wait_s: float = 1800, sleep=time
 
 def main() -> None:
     settings = get_settings()
-    setup_logging("bot", settings.log_dir)
+    setup_logging("bot", settings.log_dir, file_level=settings.log_file_level)
     repo = Repo(settings.database_url)
     bus = Bus.from_url(settings.redis_url)
     if not wait_for_services(repo, bus):
         raise SystemExit("Postgres/Redis not available: start them with `docker compose up -d`")
     client = MT5Client(make_adapter(settings), allow_live=settings.allow_live)
-    news_cfg = load_risk_config(settings.config_dir).news
+    news_cfg = load_risk_config(settings.config_dir).news  # the engine applies the ACTIVE (DB) risk config's switch
     archive = settings.config_dir.parent / "research" / "data" / "news" / "forexfactory.csv"
-    news = LiveCalendar(settings.config_dir / "news.csv", use_feed=news_cfg.feed,
-                        archive_path=archive) if news_cfg.enabled else None
+    news = LiveCalendar(settings.config_dir / "news.csv", use_feed=news_cfg.feed, archive_path=archive)
     Engine(settings, client, repo, bus, news=news).run_forever()
 
 

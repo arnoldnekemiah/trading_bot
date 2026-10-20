@@ -112,6 +112,7 @@ class MockAdapter:
         self._connected = False
         self._down = False
         self._fail: deque[int] = deque()
+        self._fail_check: deque[int] = deque()
         self._positions: dict[int, _Pos] = {}
         self._deals: list[Deal] = []
         self._tickets = itertools.count(1000)
@@ -122,6 +123,10 @@ class MockAdapter:
 
     def fail_next(self, retcode: int, times: int = 1) -> None:
         self._fail.extend([retcode] * times)
+
+    def fail_check_next(self, retcode: int, times: int = 1) -> None:
+        """Make the next order_check(s) answer `retcode` (LOCAL_NO_RESULT = the package returned None)."""
+        self._fail_check.extend([retcode] * times)
 
     def set_connected(self, up: bool) -> None:
         """Simulate the terminal/bridge going away (False) or coming back (True)."""
@@ -154,7 +159,10 @@ class MockAdapter:
         self._connected = False
 
     def ping(self) -> bool:
-        return self._connected and not self._down
+        up = self._connected and not self._down
+        if not up:
+            self._last_error = (-10004, "No IPC connection")
+        return up
 
     def last_error(self) -> tuple[int, str]:
         return self._last_error
@@ -398,6 +406,9 @@ class MockAdapter:
 
     def order_check(self, request: OrderRequest) -> OrderResult:
         self._require()
+        if self._fail_check:
+            code = self._fail_check.popleft()
+            return OrderResult(retcode=code, comment=rc.name(code))
         code = self._validate(request)
         return OrderResult(retcode=code, comment="Done" if code == 0 else rc.name(code))
 

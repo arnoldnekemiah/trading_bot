@@ -11,6 +11,12 @@ SESSIONS = {
     "ny": {"session.start_utc": "12:00", "session.end_utc": "17:00"},
 }
 
+# Every new dimension is a hypothesis the lab must confirm; an empty fragment {} keeps today's behaviour.
+STOP_FILTER = [{}, {"exit.min_stop_atr": 1.0}]  # zones: skip stops below 1 ATR (tiny stops = noise, huge lots)
+# Asian range end: fixed UTC (the old DST proxy pair) or the London clock (08:00 local = the London open all year)
+BREAKOUT_CLOCK = [{"range_end_utc": "06:00"}, {"range_end_utc": "07:00"},
+                  {"tz": "Europe/London", "range_end_utc": "08:00"}]
+
 GRIDS: dict[str, list[list[dict]]] = {
     "order_block": [
         [{"displacement_atr": v} for v in (1.2, 1.5, 2.0)],
@@ -19,6 +25,7 @@ GRIDS: dict[str, list[list[dict]]] = {
         [{"exit.rr": v} for v in (1.5, 2.0, 3.0)],
         list(SESSIONS.values()),
         [{"max_zone_age_bars": 48}, {"max_zone_age_bars": 96}],
+        STOP_FILTER,
     ],
     "supply_demand": [
         [{"displacement_atr": v} for v in (1.2, 1.5, 2.0)],
@@ -27,14 +34,16 @@ GRIDS: dict[str, list[list[dict]]] = {
         [{"trend_filter": "none"}, {"trend_filter": "ema"}],
         [{"exit.rr": v} for v in (1.5, 2.0, 3.0)],
         [SESSIONS["london+ny"], SESSIONS["ny"]],
+        STOP_FILTER,
     ],
     "session_breakout": [
         [{"buffer_atr": 0.0}, {"buffer_atr": 0.2}],
-        [{"sl": "range_mid"}, {"sl": "range_opposite"}, {"sl": "atr"}],
+        [{"sl": "range_mid"}, {"sl": "atr"}],  # range_opposite = 5-ATR stops with 1-2R targets inside a session
         [{"rr": v} for v in (1.0, 1.5, 2.0)],
         [{"entry_end_utc": "09:00"}, {"entry_end_utc": "11:00"}],
         [{"trend_filter": "none"}, {"trend_filter": "ema"}],
-        [{"range_end_utc": "06:00"}, {"range_end_utc": "07:00"}],
+        BREAKOUT_CLOCK,
+        [{"max_range_atr": None}, {"max_range_atr": 5.0}],  # median Asian range is 4.6-5.5 ATR(14, M15)
     ],
     # quiet_range: the window starts come from research/windows.py per symbol (added by the lab)
     "quiet_range": [
@@ -42,6 +51,7 @@ GRIDS: dict[str, list[list[dict]]] = {
         [{"exit.sl_atr_mult": 1.0}, {"exit.sl_atr_mult": 2.0}],
         [{"exit.tp": "mid"}, {"exit.tp": "opposite"}],
         [{"vol_filter.max_percentile": 80}],
+        [{}, {"entry.max_edge_overshoot_atr": 0.5}],
     ],
 }
 

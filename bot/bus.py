@@ -46,6 +46,7 @@ class CommandType(StrEnum):
 
 class EventType(StrEnum):
     SIGNAL = "signal"
+    SIGNAL_BLOCKED = "signal_blocked"  # Approve/Auto: a signal the bot refused, with the reason
     APPROVAL_REQUEST = "approval_request"
     APPROVAL_RESOLVED = "approval_resolved"
     TRADE_OPENED = "trade_opened"
@@ -162,9 +163,10 @@ class Bus:
         return json.loads(raw) if raw else None
 
     def pending_approvals(self) -> list[dict]:
-        self.r.zremrangebyscore(APPROVALS_INDEX, 0, time.time())
+        """Approvals still inside their window. Expired ids are left in the index for expired_approval_ids(),
+        the only remover, so the bot can mark their signals expired whoever polls first."""
         out = []
-        for sid in self.r.zrange(APPROVALS_INDEX, 0, -1):
+        for sid in self.r.zrangebyscore(APPROVALS_INDEX, time.time(), "+inf"):
             raw = self.r.get(APPROVAL_PREFIX + sid)
             if raw:
                 out.append(json.loads(raw))

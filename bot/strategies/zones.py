@@ -25,9 +25,8 @@ from bot.config import StrategyConfig, ZoneParams
 from bot.domain import Side, Signal, Timeframe
 from bot.indicators import atr
 from bot.strategies.base import Decision, MarketData
-from bot.strategies.structure import confirmed_swings, ema, exit_time, in_window
+from bot.strategies.structure import clock_minutes, confirmed_swings, ema, exit_time, in_window
 
-ROLLOVER_UTC = "21:00"
 OB_LOOKBACK = 5  # how far back from the impulse to look for the opposite candle
 
 
@@ -65,12 +64,12 @@ class _ZoneStrategy:
     def wants(self, bar_open: datetime, config: StrategyConfig, symbol: str) -> bool:
         p = self.params(config, symbol)
         close_t = bar_open + self._tf(config)
-        return bool(in_window(close_t.hour * 60 + close_t.minute, p.session.start_utc, p.session.end_utc))
+        return bool(in_window(clock_minutes(close_t, p.session.tz), p.session.start_utc, p.session.end_utc))
 
     def wanted_mask(self, index: pd.DatetimeIndex, config: StrategyConfig, symbol: str) -> np.ndarray:
         p = self.params(config, symbol)
         close = index + self._tf(config)
-        return np.asarray(in_window(close.hour * 60 + close.minute, p.session.start_utc, p.session.end_utc))
+        return np.asarray(in_window(clock_minutes(close, p.session.tz), p.session.start_utc, p.session.end_utc))
 
     def prepare(self, bars: pd.DataFrame, config: StrategyConfig, symbol: str) -> pd.DataFrame:
         p = self.params(config, symbol)
@@ -115,10 +114,12 @@ class _ZoneStrategy:
     def evaluate_at(self, x: dict, i: int, symbol: str, spec, tick, config: StrategyConfig) -> Decision:
         """The decision for closed bar i, reading only bars <= i (shared by live and backtest)."""
         p = self.params(config, symbol)
+        if i + 1 < max(p.atr_period * 3, 30):  # the same rule as evaluate(): live and backtest decide alike
+            return Decision(None, "not enough history")
         h, lo_, c, a = x["h"], x["l"], x["c"], x["atr"]
         bar_open = x["index"][i].to_pydatetime()
         close_t = bar_open + self._tf(config)
-        if not in_window(close_t.hour * 60 + close_t.minute, p.session.start_utc, p.session.end_utc):
+        if not in_window(clock_minutes(close_t, p.session.tz), p.session.start_utc, p.session.end_utc):
             return Decision(None, "outside session")
         if not a[i] > 0:
             return Decision(None, "ATR unavailable")
@@ -156,6 +157,11 @@ class _ZoneStrategy:
         else:
             entry, sl = tick.bid, z.distal + buf
             tp = entry - p.exit.rr * (sl - entry)
+        stop_atr = abs(entry - sl) / a[i]
+        if stop_atr < p.exit.min_stop_atr:
+            return Decision(None, f"stop too tight ({stop_atr:.2f} ATR < {p.exit.min_stop_atr})")
+        if p.exit.max_stop_atr is not None and stop_atr > p.exit.max_stop_atr:
+            return Decision(None, f"stop too wide ({stop_atr:.2f} ATR > {p.exit.max_stop_atr})")
         sig = Signal(
             strategy=self.name, symbol=symbol, side=z.side, entry=spec.round_price(entry),
             sl=spec.round_price(sl), tp=spec.round_price(tp),
@@ -163,7 +169,7 @@ class _ZoneStrategy:
                     f"{spec.round_price(max(z.distal, z.proximal))} from {x['index'][z.impulse]:%m-%d %H:%M}, "
                     f"ATR {a[i]:.{spec.digits}f}, {p.confirm}, {p.exit.rr}R"),
             bar_time=bar_open,
-            expires_at=exit_time(close_t, p.exit.max_hold_minutes, p.exit.exit_before_rollover, ROLLOVER_UTC),
+            expires_at=exit_time(close_t, p.exit.max_hold_minutes, p.exit.exit_before_rollover, p.exit.rollover_utc),
             config_version=config.version, timeframe=config.timeframe, created_at=tick.time,
         )
         try:
@@ -199,12 +205,15 @@ class _ZoneStrategy:
             sign = z.side.sign
             sl = z.distal - sign * p.exit.sl_buffer_atr * a[i]
             trend_ok = p.trend_filter != "ema" or (not np.isnan(e) and (c[i] > e if z.side is Side.BUY else c[i] < e))
+            stop_atr = abs(z.proximal - sl) / a[i]  # planned stop at the proximal line (the touch bar's close decides)
+            stop_ok = stop_atr >= p.exit.min_stop_atr and (p.exit.max_stop_atr is None
+                                                           or stop_atr <= p.exit.max_stop_atr)
             out.append({"side": z.side.value, "low": float(min(z.distal, z.proximal)),
                         "high": float(max(z.distal, z.proximal)), "entry": float(z.proximal), "sl": float(sl),
                         "tp": float(z.proximal + sign * p.exit.rr * abs(z.proximal - sl)),
                         "formed": (x["index"][z.impulse] + tf).to_pydatetime(),
                         "valid_until": (x["index"][z.impulse] + tf * (p.max_zone_age_bars + 1)).to_pydatetime(),
-                        "trend_ok": bool(trend_ok)})
+                        "trend_ok": bool(trend_ok), "stop_atr": round(float(stop_atr), 2), "stop_ok": bool(stop_ok)})
         return out
 
 

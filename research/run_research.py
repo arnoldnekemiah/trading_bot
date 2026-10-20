@@ -1,22 +1,32 @@
 """Strategy lab: compare engines per symbol on exported Exness data, walk-forward, holdout -> PDF + configs.
 
-    .venv/bin/python -u -m research.run_research --symbols XAUUSD,GBPUSD \
-        --strategies order_block,supply_demand,session_breakout,quiet_range --write-config --save-db
+    .venv/bin/python -u -m research.run_research --symbols XAUUSD,GBPUSD \\
+        --strategies order_block,supply_demand,session_breakout,quiet_range [--workers 12]
+    .venv/bin/python -m research.run_research --from-results research/reports/lab_results.parquet \\
+        --write-config --save-db
 
 1. Every parameter combination of every engine (research/grids.py) is backtested once over the whole history
    with the same strategy/sizing/exit code as the live bot (research sizing: owner risk %, no account limits).
+   Every backtest is cached in research/reports/lab_results.parquet: --from-results re-runs steps 2-7 from the
+   cache in seconds, so --write-config/--save-db can be decided AFTER reading the PDF.
 2. Walk-forward on the in-sample period (train 12 m / test 3 m, rolling): each fold picks the combination with the
    best R profit factor on its train slice and records the following test slice. With research sizing a trade
    never depends on earlier trades (one per symbol per day, no account limits), so slicing a full run by date
    equals separate runs.
 3. Per symbol, the engine with the best walk-forward OUT-OF-SAMPLE result is chosen (never the holdout).
    Its final parameters are the best on the whole in-sample period.
-4. The last 12 months (holdout) are evaluated once for every engine's final parameters, as validation.
-5. Portfolio holdout with the owner's risk settings, Monte Carlo, spread stress, NFP-day split, PRD criteria.
-6. Outputs: reports/research/research_<ts>.pdf (also docs/research-report.pdf), docs/research-report.md,
-   research/reports/*.csv; --write-config enables the chosen engine per symbol in config/strategies/*.yaml and
-   sets per-symbol max spreads in config/risk.yaml; --save-db stores the backtests and saves the configs as new
-   versions (the running bot reloads them).
+4. The last 12 months (holdout) are evaluated once for every engine's final parameters, as validation. The report
+   counts how often this holdout has been looked at (research/holdout_looks.json): it is validation, not
+   out-of-sample, after the first look.
+5. Max spread per symbol is suggested from the chosen engine's real trading window (p95 spread x 1.5).
+6. Portfolio holdout with the OWNER's risk settings (missing spread caps filled with the suggestions; research
+   risk only when the owner's limits themselves are unset, and the report says so), Monte Carlo, spread stress,
+   NFP-day split, PRD criteria.
+7. Outputs: reports/research/research_<ts>.pdf (also docs/research-report.pdf), docs/research-report.md,
+   research/reports/*.csv. --write-config enables ONLY the symbols that pass (every other engine gets
+   symbols: []), writes their per-symbol overrides and max spreads into config/ (limits are never written: they
+   are the owner's); --save-db saves them as new DB versions (the ACTIVE DB risk version is patched, so dashboard
+   edits survive), the portfolio run plus one FR-23 baseline per live engine, and tells the bot to reload.
 """
 
 from __future__ import annotations
@@ -28,18 +38,30 @@ import re
 import shutil
 from concurrent.futures import ProcessPoolExecutor
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import yaml
 
 from bot.analytics.metrics import summarize
-from bot.config import PROJECT_ROOT, StrategyConfig, deep_merge, load_risk_config, load_strategy_config
+from bot.config import (
+    PARAMS_BY_STRATEGY,
+    PROJECT_ROOT,
+    RiskConfig,
+    StrategyConfig,
+    ZoneParams,
+    deep_merge,
+    load_risk_config,
+    load_strategy_config,
+    parse_hhmm,
+)
 from bot.reporting.pdf import PdfReport, add_performance, line_figure
 from bot.strategies import STRATEGIES
+from bot.strategies.structure import clock_minutes, in_window
 from bot.synthetic import resample
 from research.backtest.costs import CostModel
-from research.backtest.engine import Backtester, SymbolData, research_risk_config
+from research.backtest.engine import TRADE_COLUMNS, Backtester, SymbolData, research_risk_config
 from research.data_io import REPORTS_DIR, load_bars, load_spec
 from research.grids import TIMEFRAMES, combos
 from research.montecarlo import monte_carlo
@@ -53,6 +75,9 @@ WARMUP_DAYS = 30
 # Exness Standard: no commission. Adverse slippage on market fills, in points.
 SLIPPAGE_POINTS = {"XAUUSD": 30, "GBPUSD": 3, "EURUSD": 2, "USDJPY": 3, "BTCUSD": 300}
 PDF_DIR = PROJECT_ROOT / "reports" / "research"
+RESULTS_CACHE = REPORTS_DIR / "lab_results.parquet"
+HOLDOUT_LOOKS = PROJECT_ROOT / "research" / "holdout_looks.json"
+STARTING_EQUITY = 10_000.0
 
 _DATA: dict = {}
 
@@ -107,6 +132,127 @@ def sl(df: pd.DataFrame, a, b) -> pd.DataFrame:
     return df[(df["open_time"] >= pd.Timestamp(a)) & (df["open_time"] < pd.Timestamp(b))]
 
 
+def final_config(strategy: str, symbol: str, params: dict, rollover_utc: str, config_dir: Path | None = None,
+                 timeframe: str | None = None) -> StrategyConfig:
+    """The one place that turns a grid point into a config: the YAML defaults + the dotted params; zone engines
+    get the risk config's rollover in exit.rollover_utc so the config states what was tested."""
+    defaults = deep_merge(load_strategy_config(strategy, config_dir).defaults, nested(params))
+    if PARAMS_BY_STRATEGY[strategy] is ZoneParams:
+        defaults.setdefault("exit", {})["rollover_utc"] = rollover_utc
+    return StrategyConfig(name=strategy, version=0, magic=1, timeframe=timeframe or TIMEFRAMES[strategy],
+                          symbols=[symbol], defaults=defaults)
+
+
+def trading_window(strategy: str, params) -> tuple[str, str, str | None]:
+    """(start, end, tz) clock window in which the engine enters, from its validated merged parameters."""
+    if strategy == "quiet_range":
+        h, m = parse_hhmm(params.window_start_utc)
+        end = (h * 60 + m + params.window_minutes) % 1440
+        return params.window_start_utc, f"{end // 60:02d}:{end % 60:02d}", None
+    if strategy == "session_breakout":
+        return params.range_end_utc, params.entry_end_utc, getattr(params, "tz", None)
+    return params.session.start_utc, params.session.end_utc, getattr(params.session, "tz", None)
+
+
+def spread_cap(m1: pd.DataFrame, start: str, end: str, tz: str | None = None) -> float | None:
+    """Max spread guard: p95 of the M1 spread (points) inside the clock window, x 1.5, rounded up; None when
+    the window has no bars. Windows may cross midnight and may be on a local clock (tz)."""
+    if m1.empty:
+        return None
+    minutes = clock_minutes(m1.index, tz)
+    inside = np.ones(len(m1), dtype=bool) if start == end else np.asarray(in_window(minutes, start, end))
+    spreads = m1["spread"].to_numpy(dtype=float)[inside]
+    spreads = spreads[~np.isnan(spreads)]
+    if not len(spreads):
+        return None
+    return float(np.ceil(np.quantile(spreads, 0.95) * 1.5))
+
+
+def spread_note(value: float | None, written: bool) -> str:
+    if value is None:
+        return "max spread: no spread data in the trading window, nothing suggested"
+    return (f"max spread guard {value:g} points (p95 spread in the trading hours x 1.5): "
+            + ("written to config/risk.yaml" if written else "suggested; not written (run with --write-config)"))
+
+
+def portfolio_risk(owner: RiskConfig, research: RiskConfig, symbols: list[str],
+                   suggested: dict[str, float]) -> tuple[RiskConfig, list[str]]:
+    """Risk config for the holdout portfolio: the owner's limits, with the lab's spread suggestion filled in
+    only where the owner set none. Research risk (no limits) only when the owner's limits themselves are unset,
+    and then the notes say so instead of the report claiming owner risk."""
+    unset = [f"limits.{k}" for k, v in owner.limits.model_dump().items() if v is None]
+    if unset:
+        return research, [f"owner limits not set ({', '.join(unset)}): the holdout portfolio uses RESEARCH risk "
+                          f"(no account limits, no spread cap)"]
+    data = owner.model_dump()
+    notes = []
+    for s in symbols:
+        if owner.symbol(s).max_spread_points is not None:
+            continue
+        if suggested.get(s) is None:
+            notes.append(f"{s}: owner max spread not set and nothing to suggest (its entries are blocked)")
+            continue
+        data["symbols"][s] = {"max_spread_points": suggested[s]}
+        notes.append(f"{s}: owner max spread not set; lab suggestion {suggested[s]:g} pts used for the holdout")
+    return RiskConfig.model_validate(data), notes
+
+
+def save_results(results: dict[tuple[str, str], dict[str, pd.DataFrame]], path: Path,
+                 meta: dict | None = None) -> Path:
+    """Every backtest's trades in one long frame (empty runs keep a marker row so their keys survive), plus a
+    <name>.meta.json sidecar (e.g. quick: true, so a re-analysis of a plumbing run stays harmless)."""
+    parts = []
+    for (strat, sym), runs in results.items():
+        for key, df in runs.items():
+            if len(df):
+                parts.append(df.assign(strategy=strat, symbol=sym, params=key))
+            else:
+                parts.append(pd.DataFrame([{"strategy": strat, "symbol": sym, "params": key}]))
+    long = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=["strategy", "symbol", "params"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    long.to_parquet(path)
+    path.with_suffix(".meta.json").write_text(json.dumps(meta or {}, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def load_meta(path: Path) -> dict:
+    side = path.with_suffix(".meta.json")
+    return json.loads(side.read_text()) if side.exists() else {}
+
+
+def load_results(path: Path) -> dict[tuple[str, str], dict[str, pd.DataFrame]]:
+    long = pd.read_parquet(path)
+    out: dict[tuple[str, str], dict[str, pd.DataFrame]] = {}
+    for (strat, sym, key), g in long.groupby(["strategy", "symbol", "params"], sort=False):
+        g = g.drop(columns=["strategy", "params"]).reset_index(drop=True)
+        if "open_time" not in g or g["open_time"].isna().all():
+            g = pd.DataFrame(columns=TRADE_COLUMNS)
+        else:
+            g = g[TRADE_COLUMNS].copy()
+            g["open_time"] = pd.to_datetime(g["open_time"], utc=True)
+            g["close_time"] = pd.to_datetime(g["close_time"], utc=True)
+        out.setdefault((str(strat), str(sym)), {})[str(key)] = g
+    return out
+
+
+def bump_holdout_looks(path: Path, holdout_start: datetime, fresh: bool) -> tuple[int, dict[str, int]]:
+    """How often the holdout starting at `holdout_start` has been evaluated (incremented on fresh grid runs)."""
+    data = json.loads(path.read_text()) if path.exists() else {}
+    key = holdout_start.date().isoformat()
+    if fresh:
+        data[key] = int(data.get(key, 0)) + 1
+        path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    return int(data.get(key, 0)), {k: int(v) for k, v in data.items() if k != key}
+
+
+def holdout_note(holdout_start: datetime, looks: int, others: dict[str, int]) -> str:
+    note = (f"Holdout from {holdout_start:%Y-%m-%d} evaluated {looks} time(s): after the first look it is "
+            f"validation, not out-of-sample; the walk-forward table is the estimate, the forward test the proof.")
+    if others:
+        note += " Earlier holdouts: " + ", ".join(f"{k} x{v}" for k, v in sorted(others.items())) + "."
+    return note
+
+
 # --------------------------------------------------------------------------- worker
 
 
@@ -123,13 +269,9 @@ def run_combo(task: tuple) -> tuple[str, str, str, list[dict]]:
     strategy, symbol, params, risk_data, rollover = task
     tf = TIMEFRAMES[strategy]
     data, spec = _load(symbol, tf)
-    base = load_strategy_config(strategy)
-    cfg = StrategyConfig(name=strategy, version=0, magic=1, timeframe=tf, symbols=[symbol],
-                         defaults=deep_merge(base.defaults, nested(params)))
-    from bot.config import RiskConfig
-
+    cfg = final_config(strategy, symbol, params, rollover, timeframe=tf)
     bt = Backtester(STRATEGIES[strategy], cfg, RiskConfig.model_validate(risk_data), {symbol: spec},
-                    costs_for(symbol, rollover), 10_000.0)
+                    costs_for(symbol, rollover), STARTING_EQUITY)
     res = bt.run({symbol: data}, start=(data.bars.index[0] + pd.Timedelta(days=WARMUP_DAYS)).to_pydatetime())
     return strategy, symbol, json.dumps(params, sort_keys=True), res.trades.to_dict("records")
 
@@ -144,15 +286,31 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2 - 1))
     ap.add_argument("--write-config", action="store_true")
     ap.add_argument("--save-db", action="store_true")
-    ap.add_argument("--quick", action="store_true", help="2 combinations per engine (plumbing check)")
+    ap.add_argument("--quick", action="store_true",
+                    help="2 combinations per engine: a plumbing check (not counted as a holdout look; the PDF is "
+                         "written as research_quick_<ts>.pdf and docs/ is left alone)")
+    ap.add_argument("--from-results", metavar="PARQUET", help="skip the grid: analyse this cached lab_results")
+    ap.add_argument("--results-out", default=str(RESULTS_CACHE), help="where a fresh grid run caches its trades")
     args = ap.parse_args()
-    symbols = [s.strip() for s in args.symbols.split(",")]
-    strategies = [s.strip() for s in args.strategies.split(",")]
     owner_risk = load_risk_config()
     risk_pct = owner_risk.limits.risk_per_trade_pct or 0.5
-    research_risk = research_risk_config(owner_risk, risk_pct, symbols)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M")
+
+    results: dict[tuple[str, str], dict[str, pd.DataFrame]] = {}
+    if args.from_results:
+        results = load_results(Path(args.from_results))
+        if load_meta(Path(args.from_results)).get("quick"):
+            args.quick = True  # a plumbing cache: no holdout look, no docs/ overwrite
+        symbols = sorted({sym for _, sym in results})
+        strategies = sorted({strat for strat, _ in results})
+        n_tasks = sum(len(r) for r in results.values())
+        print(f"loaded {n_tasks} cached backtests ({', '.join(strategies)} on {', '.join(symbols)}) from "
+              f"{args.from_results}", flush=True)
+    else:
+        symbols = [s.strip() for s in args.symbols.split(",")]
+        strategies = [s.strip() for s in args.strategies.split(",")]
+    research_risk = research_risk_config(owner_risk, risk_pct, symbols)
 
     m1 = {s: load_bars(s, "M1") for s in symbols}
     specs = {s: load_spec(s) for s in symbols}
@@ -162,34 +320,43 @@ def main() -> None:
     is_start = data_start + timedelta(days=WARMUP_DAYS)
     print(f"data {data_start:%Y-%m-%d} -> {data_end:%Y-%m-%d}; holdout from {holdout_start:%Y-%m-%d}", flush=True)
 
-    # 1. tasks
-    tasks = []
-    for s in symbols:
-        extra = None
-        if "quiet_range" in strategies:
-            ranked = rank_windows(m1[s][m1[s].index < holdout_start], specs[s].point, 60)
-            ranked.to_csv(REPORTS_DIR / f"windows_{s}.csv", index=False)
-            extra = [[{"window_start_utc": w} for w in ranked["window_start_utc"].head(2)]]
-        for strat in strategies:
-            grid = combos(strat, extra if strat == "quiet_range" else None)
-            for params in grid[:2] if args.quick else grid:
-                tasks.append((strat, s, params, research_risk.model_dump(), research_risk.rollover_utc))
-    print(f"running {len(tasks)} backtests on {args.workers} workers...", flush=True)
-    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
-        os.environ.setdefault(var, "1")
-    results: dict[tuple[str, str], dict[str, pd.DataFrame]] = {}
-    done = 0
-    for s in symbols:  # one pool per symbol keeps worker memory to one symbol's history
-        with ProcessPoolExecutor(args.workers) as ex:
-            for strat, sym, key, recs in ex.map(run_combo, [t for t in tasks if t[1] == s], chunksize=4):
-                df = pd.DataFrame(recs)
-                if len(df):
-                    df["open_time"] = pd.to_datetime(df["open_time"], utc=True)
-                    df["close_time"] = pd.to_datetime(df["close_time"], utc=True)
-                results.setdefault((strat, sym), {})[key] = df
-                done += 1
-                if done % 50 == 0:
-                    print(f"  {done}/{len(tasks)}", flush=True)
+    if not args.from_results:
+        # 1. tasks
+        tasks = []
+        for s in symbols:
+            extra = None
+            if "quiet_range" in strategies:
+                ranked = rank_windows(m1[s][m1[s].index < holdout_start], specs[s].point, 60)
+                ranked.to_csv(REPORTS_DIR / f"windows_{s}.csv", index=False)
+                extra = [[{"window_start_utc": w} for w in ranked["window_start_utc"].head(2)]]
+            for strat in strategies:
+                grid = combos(strat, extra if strat == "quiet_range" else None)
+                for params in grid[:2] if args.quick else grid:
+                    tasks.append((strat, s, params, research_risk.model_dump(), research_risk.rollover_utc))
+        n_tasks = len(tasks)
+        print(f"running {n_tasks} backtests on {args.workers} workers...", flush=True)
+        for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+            os.environ.setdefault(var, "1")
+        done = 0
+        meta = {"quick": bool(args.quick), "symbols": symbols, "strategies": strategies,
+                "data_start": data_start.isoformat(), "data_end": data_end.isoformat(),
+                "holdout_start": holdout_start.isoformat(), "generated": datetime.now(UTC).isoformat()}
+        for s in symbols:  # one pool per symbol keeps worker memory to one symbol's history
+            with ProcessPoolExecutor(args.workers) as ex:
+                for strat, sym, key, recs in ex.map(run_combo, [t for t in tasks if t[1] == s], chunksize=4):
+                    df = pd.DataFrame(recs, columns=TRADE_COLUMNS if not recs else None)
+                    if len(df):
+                        df["open_time"] = pd.to_datetime(df["open_time"], utc=True)
+                        df["close_time"] = pd.to_datetime(df["close_time"], utc=True)
+                    results.setdefault((strat, sym), {})[key] = df
+                    done += 1
+                    if done % 50 == 0:
+                        print(f"  {done}/{n_tasks}", flush=True)
+            # cache after every symbol: an interrupted run keeps the finished symbols (--from-results)
+            print(f"  {s} done ({done}/{n_tasks}); cached in {save_results(results, Path(args.results_out), meta)}",
+                  flush=True)
+    looks, other_looks = bump_holdout_looks(HOLDOUT_LOOKS, holdout_start,
+                                            fresh=not args.from_results and not args.quick)
 
     # 2-4. walk-forward, final params, holdout per (strategy, symbol)
     rows, folds, oos_curves, chosen_params = [], [], {}, {}
@@ -237,34 +404,43 @@ def main() -> None:
         chosen[s] = best
     passing = [s for s, r in chosen.items() if oos_score(r)[0] and r["holdout"].get("sum_r", 0) > 0]
 
-    # 5. portfolio holdout with the owner's settings (per-engine runs merged by time)
-    live_risk = owner_risk if not owner_risk.missing(symbols) else research_risk
-    trade_syms = passing or symbols
+    # 5. max spread guards from each chosen engine's real trading window: p95 spread x 1.5 (before the holdout)
+    max_spread: dict[str, float | None] = {}
+    for s in symbols:
+        strat = chosen[s]["strategy"]
+        params = final_config(strat, s, chosen_params[(strat, s)], owner_risk.rollover_utc).params_for(s)
+        start, end, tz = trading_window(strat, params)
+        max_spread[s] = spread_cap(m1[s][m1[s].index < holdout_start], start, end, tz)
+
+    # 6. portfolio holdout with the owner's settings (per-engine runs merged by time); nothing that failed trades
+    live_risk, risk_notes = portfolio_risk(owner_risk, research_risk, symbols,
+                                           {s: v for s, v in max_spread.items() if v is not None})
+    trade_syms = passing
+    end_incl = data_end + timedelta(days=1)
 
     def run_final(s: str, start, end, **cost_kw) -> pd.DataFrame:
         strat = chosen[s]["strategy"]
-        tf = TIMEFRAMES[strat]
-        data, spec = _load(s, tf)
-        cfg = StrategyConfig(name=strat, version=0, magic=1, timeframe=tf, symbols=[s],
-                             defaults=deep_merge(load_strategy_config(strat).defaults,
-                                                 nested(chosen_params[(strat, s)])))
+        data, spec = _load(s, TIMEFRAMES[strat])
+        cfg = final_config(strat, s, chosen_params[(strat, s)], live_risk.rollover_utc)
         bt = Backtester(STRATEGIES[strat], cfg, live_risk, {s: spec},
-                        costs_for(s, live_risk.rollover_utc, **cost_kw), 10_000.0)
-        t = bt.run({s: data}, start, end).trades
-        return t.assign(strategy=strat)
+                        costs_for(s, live_risk.rollover_utc, **cost_kw), STARTING_EQUITY)
+        return bt.run({s: data}, start, end).trades.assign(strategy=strat)
 
-    hold_trades = pd.concat([run_final(s, holdout_start, data_end) for s in trade_syms], ignore_index=True)
-    hold_m = summarize(hold_trades, 10_000.0)
+    def portfolio(start, end, **cost_kw) -> pd.DataFrame:
+        frames = [run_final(s, start, end, **cost_kw) for s in trade_syms]
+        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=[*TRADE_COLUMNS, "strategy"])
+
+    hold_trades = portfolio(holdout_start, end_incl)
+    hold_m = summarize(hold_trades, STARTING_EQUITY)
     net = (hold_trades["profit"] + hold_trades["commission"] + hold_trades["swap"]).to_numpy() \
         if len(hold_trades) else np.array([])
-    mc = monte_carlo(net, 10_000.0) if len(net) else {"trades": 0}
+    mc = monte_carlo(net, STARTING_EQUITY) if len(net) else {"trades": 0}
     stress = []
     for label, kw in (("spread x1.5", {"spread_multiplier": 1.5}), ("spread x2", {"spread_multiplier": 2.0})):
-        st = pd.concat([run_final(s, holdout_start, data_end, **kw) for s in trade_syms], ignore_index=True)
-        m = summarize(st, 10_000.0)
+        m = summarize(portfolio(holdout_start, end_incl, **kw), STARTING_EQUITY)
         stress.append({"scenario": label, **{k: m.get(k) for k in ("trades", "net_profit", "profit_factor",
                                                                     "max_drawdown_pct")}})
-    news = news_day_split(hold_trades, nfp_days(holdout_start.date(), data_end.date()), 10_000.0)
+    news = news_day_split(hold_trades, nfp_days(holdout_start.date(), data_end.date()), STARTING_EQUITY)
     oos_years: dict[str, float] = {}
     for s in trade_syms:
         for y, st in chosen[s]["oos_by_year"].items():
@@ -278,102 +454,153 @@ def main() -> None:
     }
     verdict = all(criteria.values())
 
-    # max spread guards: p95 spread during the chosen engine's trading hours x 1.5
-    max_spread = {}
-    for s in symbols:
-        t = load_bars(s, "M1")
-        t = t[t.index < holdout_start]
-        p = chosen_params[(chosen[s]["strategy"], s)]
-        start = p.get("session.start_utc", p.get("range_end_utc", "07:00"))
-        end = p.get("session.end_utc", p.get("entry_end_utc", "17:00"))
-        mod = t.index.hour * 60 + t.index.minute
-        h0, m0 = (int(x) for x in start.split(":"))
-        h1, m1_ = (int(x) for x in end.split(":"))
-        inside = (mod >= h0 * 60 + m0) & (mod < h1 * 60 + m1_)
-        max_spread[s] = float(np.ceil(t[inside]["spread"].quantile(0.95) * 1.5))
-
-    # 6. outputs
+    # 7. outputs
     summary = pd.DataFrame([{"strategy": r["strategy"], "symbol": r["symbol"], "combos": r["combos"],
                              **{f"oos_{k}": v for k, v in r["wf_oos"].items()},
                              **{f"holdout_{k}": v for k, v in r["holdout"].items()},
                              "chosen": chosen[r["symbol"]] is r, "params": r["params"]} for r in rows])
     summary.to_csv(REPORTS_DIR / "lab_summary.csv", index=False)
     hold_trades.to_csv(REPORTS_DIR / "holdout_trades.csv", index=False)
+    written = {s: bool(args.write_config and s in trade_syms) for s in symbols}
+    looks_text = holdout_note(holdout_start, looks, other_looks)
     pdf = build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, chosen, chosen_params,
                     passing, trade_syms, hold_trades, hold_m, mc, stress, news, criteria, verdict, folds,
-                    oos_curves, max_spread, risk_pct, live_risk, len(tasks))
+                    oos_curves, max_spread, risk_pct, live_risk, n_tasks, risk_notes, written, looks_text)
     PDF_DIR.mkdir(parents=True, exist_ok=True)
-    pdf_path = PDF_DIR / f"research_{stamp}.pdf"
+    pdf_path = PDF_DIR / f"research_{'quick_' if args.quick else ''}{stamp}.pdf"
     pdf_path.write_bytes(pdf)
-    shutil.copy(pdf_path, PROJECT_ROOT / "docs" / "research-report.pdf")
     md = render_markdown(data_start, data_end, holdout_start, rows, chosen, passing, hold_m, criteria, verdict,
-                         pdf_path, len(tasks))
-    (PROJECT_ROOT / "docs" / "research-report.md").write_text(md)
+                         pdf_path, n_tasks, risk_notes, max_spread, written, looks_text)
+    if not args.quick:  # a quick run must not replace the real report
+        shutil.copy(pdf_path, PROJECT_ROOT / "docs" / "research-report.pdf")
+        (PROJECT_ROOT / "docs" / "research-report.md").write_text(md)
     print(md, flush=True)
     print("PDF:", pdf_path, flush=True)
 
+    versions: dict[str, int | None] = {}
     if args.write_config:
-        write_configs(strategies, chosen, chosen_params, trade_syms, max_spread, verdict, data_start, data_end,
-                      holdout_start, args.save_db)
+        versions = write_configs(strategies, chosen, chosen_params, trade_syms, max_spread, verdict, data_start,
+                                 data_end, holdout_start, args.save_db, rollover_utc=owner_risk.rollover_utc)
     if args.save_db:
         from bot.config import get_settings
         from db.repo import Repo
 
         repo = Repo(get_settings().database_url)
-        rid = repo.save_backtest(name=f"lab holdout {stamp}", strategy="+".join(sorted({chosen[s]['strategy']
-                                                                                     for s in trade_syms})),
-                                 config_version=None, config={"chosen": {s: {"strategy": chosen[s]["strategy"],
-                                                                            "params": chosen[s]["params"]}
-                                                                        for s in trade_syms}},
+        label = "+".join(sorted({chosen[s]["strategy"] for s in trade_syms})) or "none"
+        rid = repo.save_backtest(name=f"lab holdout {stamp}", strategy=label, config_version=None,
+                                 config={"chosen": {s: {"strategy": chosen[s]["strategy"],
+                                                        "params": chosen[s]["params"]} for s in trade_syms}},
                                  symbols=trade_syms, start=holdout_start, end=data_end, metrics=hold_m,
-                                 trades=hold_trades, notes="strategy lab; Exness demo data; Standard costs")
+                                 trades=hold_trades, notes="; ".join(["strategy lab portfolio", *risk_notes]))
         print("saved backtest run", rid, flush=True)
+        for bid in save_baselines(repo, stamp, chosen, chosen_params, trade_syms, versions, holdout_start, is_start,
+                                 end_incl, live_risk, risk_notes):
+            print("saved FR-23 baseline run", bid, flush=True)
 
 
 # --------------------------------------------------------------------------- config output
 
 
 def write_configs(strategies, chosen, chosen_params, trade_syms, max_spread, verdict, data_start, data_end,
-                  holdout_start, save_db: bool) -> None:
-    written = {}
+                  holdout_start, save_db: bool, *, rollover_utc: str = "21:00", config_dir: Path | None = None,
+                  repo=None, notify: bool = True) -> dict[str, int | None]:
+    """Write the chosen configs: ONLY passing symbols are enabled (every other engine gets symbols: []), with the
+    per-symbol overrides the lab chose; risk.yaml gets the max spread of the enabled symbols only (never the
+    owner's limits). With save_db, new DB versions are saved (the ACTIVE DB risk version is patched, so limits
+    edited on the dashboard survive) and the running bot is told to reload. Returns the DB version per strategy."""
+    config_dir = config_dir or PROJECT_ROOT / "config"
+    written: dict[str, dict] = {}
+    versions: dict[str, int | None] = {}
     for strat in strategies:
-        path = PROJECT_ROOT / "config" / "strategies" / f"{strat}.yaml"
-        cfg = load_strategy_config(strat)
+        path = config_dir / "strategies" / f"{strat}.yaml"
+        cfg = load_strategy_config(strat, config_dir)
         mine = [s for s in trade_syms if chosen[s]["strategy"] == strat]
+        failed = [s for s, r in chosen.items() if r["strategy"] == strat and s not in trade_syms]
         data = cfg.model_dump()
         data["symbols"] = mine
         data["overrides"] = {s: nested(chosen_params[(strat, s)]) for s in mine}
-        head = (f"# {strat}: written by research/run_research.py ({datetime.now(UTC):%Y-%m-%d}), data "
-                f"{data_start:%Y-%m-%d} -> {data_end:%Y-%m-%d}, holdout from {holdout_start:%Y-%m-%d}.\n"
+        if PARAMS_BY_STRATEGY[strat] is ZoneParams:
+            data.setdefault("defaults", {}).setdefault("exit", {})["rollover_utc"] = rollover_utc
+        head = [f"# {strat}: written by research/run_research.py ({datetime.now(UTC):%Y-%m-%d}), data "
+                f"{data_start:%Y-%m-%d} -> {data_end:%Y-%m-%d}, holdout from {holdout_start:%Y-%m-%d}.",
                 f"# {'Enabled for ' + ', '.join(mine) if mine else 'Not chosen for any symbol (off).'} "
-                f"Verdict: {'meets' if verdict else 'does NOT meet'} the PRD criteria - see docs/research-report.pdf\n")
-        path.write_text(head + yaml.safe_dump(data, sort_keys=False))
+                f"Verdict: {'meets' if verdict else 'does NOT meet'} the PRD criteria - see docs/research-report.pdf"]
+        for s in failed:
+            w, h = chosen[s]["wf_oos"], chosen[s]["holdout"]
+            head.append(f"# {s} not enabled: walk-forward OOS PF(R) {w.get('pf_r', '-')} ({w.get('sum_r', '-')}R), "
+                        f"holdout {h.get('sum_r', '-')}R")
+        path.write_text("\n".join(head) + "\n" + yaml.safe_dump(data, sort_keys=False))
         written[strat] = data
-    rpath = PROJECT_ROOT / "config" / "risk.yaml"
+        versions[strat] = None
+    rpath = config_dir / "risk.yaml"
     text = rpath.read_text()
-    for s, v in max_spread.items():
+    caps = {s: v for s, v in max_spread.items() if s in trade_syms and v is not None}
+    for s, v in caps.items():
         pat = re.compile(rf"(?m)^(\s+{s}:\s*\{{max_spread_points:\s*)[^}}]*(\}})")
         if pat.search(text):
             text = pat.sub(rf"\g<1>{v:g}\g<2>", text)
         else:
             text = re.sub(r"(?m)^(symbols:.*\n)", rf"\g<1>  {s}: {{max_spread_points: {v:g}}}\n", text, count=1)
     rpath.write_text(text)
-    print("wrote strategy configs and max spreads", flush=True)
-    if save_db:
-        from bot.bus import Bus, Command, CommandType
+    print(f"wrote strategy configs ({', '.join(trade_syms) or 'nothing enabled'}) and max spreads "
+          f"{caps or '{}'} to {config_dir}", flush=True)
+    if not save_db:
+        return versions
+    if repo is None:
         from bot.config import get_settings
         from db.repo import Repo
 
+        repo = Repo(get_settings().database_url)
+    for strat, data in written.items():
+        versions[strat] = repo.save_config(strat, data, actor="research", comment="strategy lab")
+    active = repo.active_config("risk")
+    risk_data = dict(active[1]) if active else load_risk_config(config_dir).model_dump()
+    risk_data["symbols"] = dict(risk_data.get("symbols") or {})
+    for s, v in caps.items():
+        risk_data["symbols"][s] = {**(risk_data["symbols"].get(s) or {}), "max_spread_points": v}
+    RiskConfig.model_validate(risk_data)
+    repo.save_config("risk", risk_data, actor="research",
+                     comment=f"strategy lab: max spreads for {', '.join(caps) or 'no symbol'}")
+    if notify:
+        from bot.bus import Bus, Command, CommandType
+        from bot.config import get_settings
+
         settings = get_settings()
-        repo = Repo(settings.database_url)
-        for strat, data in written.items():
-            repo.save_config(strat, data, actor="research", comment="strategy lab")
-        risk = load_risk_config()
-        repo.save_config("risk", risk.model_dump(), actor="research", comment="strategy lab: max spreads")
         bus = Bus.from_url(settings.redis_url)
         if bus.bot_online(settings.heartbeat_stale_s):
             ack = bus.send_command(Command(CommandType.RELOAD_CONFIG, {}, actor="research", source="research"), 15)
             print("bot reload:", ack.message if ack else "no answer", flush=True)
+    return versions
+
+
+def save_baselines(repo, stamp, chosen, chosen_params, trade_syms, versions, holdout_start, is_start, end,
+                   live_risk: RiskConfig, risk_notes: list[str]) -> list[int]:
+    """FR-23: one backtest run per live engine with exactly the config the bot runs (holdout, plus the full
+    history as an optimistic in-sample estimate), so the dashboard compares like with like."""
+    by_strat: dict[str, list[str]] = {}
+    for s in trade_syms:
+        by_strat.setdefault(chosen[s]["strategy"], []).append(s)
+    ids = []
+    for strat, syms in by_strat.items():
+        base = load_strategy_config(strat)
+        defaults = dict(base.defaults)
+        if PARAMS_BY_STRATEGY[strat] is ZoneParams:
+            defaults = deep_merge(defaults, {"exit": {"rollover_utc": live_risk.rollover_utc}})
+        cfg = StrategyConfig(name=strat, version=versions.get(strat) or 0, magic=base.magic, timeframe=base.timeframe,
+                             symbols=syms, defaults=defaults,
+                             overrides={s: nested(chosen_params[(strat, s)]) for s in syms})
+        data = {s: _load(s, TIMEFRAMES[strat])[0] for s in syms}
+        specs = {s: _load(s, TIMEFRAMES[strat])[1] for s in syms}
+        costs = {s: costs_for(s, live_risk.rollover_utc) for s in syms}
+        for label, start in (("holdout", holdout_start), ("full history, in-sample optimistic", is_start)):
+            trades = Backtester(STRATEGIES[strat], cfg, live_risk, specs, costs, STARTING_EQUITY) \
+                .run(data, start, end).trades.assign(strategy=strat)
+            ids.append(repo.save_backtest(
+                name=f"lab {stamp} {label}: {strat} {' '.join(syms)}", strategy=strat,
+                config_version=versions.get(strat), config=cfg.model_dump(), symbols=syms, start=start,
+                end=end - timedelta(days=1), metrics=summarize(trades, STARTING_EQUITY), trades=trades,
+                notes="; ".join([f"FR-23 baseline ({label})", *risk_notes])))
+    return ids
 
 
 # --------------------------------------------------------------------------- reports
@@ -383,25 +610,31 @@ def _flat(r: dict, key: str) -> dict:
     return {f"{key} {k}": v for k, v in r[key].items() if k in ("trades", "win_rate", "pf_r", "avg_r", "sum_r")}
 
 
+def risk_line(risk_pct: float, live_risk: RiskConfig, risk_notes: list[str]) -> str:
+    line = (f"Sizing {risk_pct}% risk per trade; holdout portfolio limits: daily loss "
+            f"{live_risk.limits.max_daily_loss_pct}% / drawdown {live_risk.limits.max_drawdown_pct}%")
+    return line + ("; " + "; ".join(risk_notes) if risk_notes else " (the owner's)") + "."
+
+
 def build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, chosen, chosen_params, passing,
               trade_syms, hold_trades, hold_m, mc, stress, news, criteria, verdict, folds, oos_curves, max_spread,
-              risk_pct, live_risk, n_tasks) -> bytes:
+              risk_pct, live_risk, n_tasks, risk_notes, written, looks_text) -> bytes:
     rep = PdfReport("Strategy research report",
                     f"{', '.join(symbols)} - Exness demo data {data_start:%Y-%m-%d} -> {data_end:%Y-%m-%d}")
     rep.heading("Verdict")
     rep.para(f"{'MEETS' if verdict else 'Does NOT meet'} the PRD success criteria.", bold=True)
     rep.table([{"criterion": k, "result": "PASS" if v else "FAIL"} for k, v in criteria.items()])
-    rep.para("Chosen engine per symbol (selected on walk-forward out-of-sample results only; the holdout was "
-             "looked at once, for validation): " +
+    rep.para("Chosen engine per symbol (selected on walk-forward out-of-sample results only; the holdout is "
+             "validation): " +
              "; ".join(f"{s}: {chosen[s]['strategy']}" + (" (holds up)" if s in passing else " (does not hold up)")
                        for s in symbols))
+    rep.para(looks_text)
     rep.bullets([
         f"{n_tasks} backtests ({', '.join(strategies)}). Walk-forward: train {TRAIN_MONTHS} months / test "
         f"{TEST_MONTHS} months, rolling; holdout from {holdout_start:%Y-%m-%d} (last {HOLDOUT_MONTHS} months).",
         f"Costs: Exness Standard spreads from the data (no commission), slippage {SLIPPAGE_POINTS} points, swaps from "
         f"symbol specs; positions close before rollover by default.",
-        f"Sizing {risk_pct}% risk per trade; holdout portfolio also applies the owner's daily loss and drawdown "
-        f"limits ({live_risk.limits.max_daily_loss_pct}% / {live_risk.limits.max_drawdown_pct}%).",
+        risk_line(risk_pct, live_risk, risk_notes),
         "Many combinations were tested; walk-forward results are the honest estimate, the in-sample best is "
         "optimistic. Backtests are not a guarantee of future results and this is not financial advice.",
         "News: the live bot uses the Forex Factory weekly calendar; backtests have no historical news filter yet "
@@ -418,9 +651,9 @@ def build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, ch
             rep.chart(line_figure(curves, f"{s}: walk-forward out-of-sample cumulative R by engine", "R"))
     rep.page_break()
     rep.heading("Holdout portfolio (owner risk settings)")
-    rep.para(f"Symbols traded: {', '.join(trade_syms)}. Each engine runs separately and the trades are merged by "
-             f"time (equity approximate).")
-    add_performance(rep, hold_trades, 10_000.0, None)
+    rep.para(f"Symbols traded: {', '.join(trade_syms) or 'none (no symbol passed)'}. Each engine runs separately "
+             f"and the trades are merged by time (equity approximate).")
+    add_performance(rep, hold_trades, STARTING_EQUITY, None)
     rep.heading("Monte Carlo (holdout trades)", 2)
     rep.table([mc])
     rep.heading("Spread stress (holdout)", 2)
@@ -437,8 +670,7 @@ def build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, ch
         by_year = chosen[s]["oos_by_year"]
         if by_year:
             rep.table([{"OOS year": y, **v} for y, v in by_year.items()])
-        rep.para(f"Max spread guard written to risk.yaml: {max_spread.get(s):g} points "
-                 f"(p95 spread in the trading hours x 1.5).")
+        rep.para(spread_note(max_spread.get(s), written.get(s, False)))
     rep.page_break()
     rep.heading("Walk-forward folds")
     rep.table(pd.DataFrame(folds).drop(columns=["params"]), max_rows=80)
@@ -446,14 +678,16 @@ def build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, ch
 
 
 def render_markdown(data_start, data_end, holdout_start, rows, chosen, passing, hold_m, criteria, verdict, pdf_path,
-                    n_tasks) -> str:
+                    n_tasks, risk_notes=(), max_spread=None, written=None, looks_text: str = "") -> str:
     lines = ["# Research report: strategy lab", "",
              f"Generated {datetime.now(UTC):%Y-%m-%d %H:%M} UTC by `python -m research.run_research`. Full report "
              f"with charts: [docs/research-report.pdf](research-report.pdf) (archived as `{pdf_path.name}` in "
              "`reports/research/`).", "",
              f"Data {data_start:%Y-%m-%d} -> {data_end:%Y-%m-%d}; holdout from {holdout_start:%Y-%m-%d}; "
-             f"{n_tasks} backtests. Not financial advice.", "",
-             f"**Verdict: {'meets' if verdict else 'does NOT meet'} the PRD success criteria.**", ""]
+             f"{n_tasks} backtests. Not financial advice.", ""]
+    if looks_text:
+        lines += [looks_text, ""]
+    lines += [f"**Verdict: {'meets' if verdict else 'does NOT meet'} the PRD success criteria.**", ""]
     lines += [f"- {'PASS' if v else 'FAIL'}: {k}" for k, v in criteria.items()]
     lines += ["", "| strategy | symbol | OOS trades | OOS PF (R) | OOS sum R | holdout trades | holdout sum R "
                   "| chosen |", "|---|---|---|---|---|---|---|---|"]
@@ -465,6 +699,12 @@ def render_markdown(data_start, data_end, holdout_start, rows, chosen, passing, 
     lines += ["", f"Holdout portfolio: {hold_m.get('trades', 0)} trades, profit factor {hold_m.get('profit_factor')}, "
                   f"net {hold_m.get('net_profit')}, max drawdown {hold_m.get('max_drawdown_pct')}%.",
               f"Symbols that hold up out of sample: {', '.join(passing) or 'none'}."]
+    if risk_notes:
+        lines += ["", "Risk used for the holdout portfolio: " + "; ".join(risk_notes) + "."]
+    else:
+        lines += ["", "Risk used for the holdout portfolio: the owner's limits from config/risk.yaml."]
+    for s, v in (max_spread or {}).items():
+        lines.append(f"- {s}: {spread_note(v, (written or {}).get(s, False))}")
     return "\n".join(lines) + "\n"
 
 

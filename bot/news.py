@@ -18,6 +18,9 @@ from pathlib import Path
 from loguru import logger
 
 WEEKLY_FEED_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+# The feed answers 403 to urllib's default agent and 429 when polled too often: identify as a browser, poll gently.
+FEED_USER_AGENT = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/124.0 Safari/537.36")
 
 
 @dataclass(frozen=True)
@@ -92,20 +95,23 @@ class LiveCalendar(StaticCalendar):
     """Manual CSV + (optional) Forex Factory weekly feed, refreshed every `refresh_s`; feed weeks are archived."""
 
     def __init__(self, csv_path: Path, use_feed: bool = True, refresh_s: float = 6 * 3600, timeout_s: float = 10,
-                 archive_path: Path | None = None):
+                 archive_path: Path | None = None, retry_s: float = 900):
         super().__init__()
         self.csv_path, self.use_feed, self.archive_path = csv_path, use_feed, archive_path
-        self.refresh_s, self.timeout_s = refresh_s, timeout_s
+        self.refresh_s, self.timeout_s, self.retry_s = refresh_s, timeout_s, retry_s
         self._feed: list[NewsEvent] = []
-        self._loaded_at = 0.0
+        self._next_refresh = 0.0
 
     def refresh(self, force: bool = False) -> None:
-        if not force and time.time() - self._loaded_at < self.refresh_s:
+        """Reload the CSV and the feed. A failed fetch is retried after `retry_s`, not after `refresh_s`."""
+        now = time.time()
+        if not force and now < self._next_refresh:
             return
-        self._loaded_at = time.time()
+        self._next_refresh = now + self.refresh_s
         if self.use_feed:
             try:
-                with urllib.request.urlopen(WEEKLY_FEED_URL, timeout=self.timeout_s) as r:  # noqa: S310
+                req = urllib.request.Request(WEEKLY_FEED_URL, headers={"User-Agent": FEED_USER_AGENT})
+                with urllib.request.urlopen(req, timeout=self.timeout_s) as r:  # noqa: S310
                     self._feed = parse_weekly_feed(r.read().decode())
                 logger.info("news feed: {} events this week", len(self._feed))
                 if self.archive_path is not None:
@@ -113,7 +119,9 @@ class LiveCalendar(StaticCalendar):
                     if added:
                         logger.info("archived {} Forex Factory events to {}", added, self.archive_path)
             except Exception as e:
-                logger.warning("news feed unavailable, keeping {} cached events: {}", len(self._feed), e)
+                self._next_refresh = now + self.retry_s
+                logger.warning("news feed unavailable (retry in {:.0f}s), keeping {} cached events: {}",
+                               self.retry_s, len(self._feed), e)
         self.events = sorted(load_csv(self.csv_path) + self._feed, key=lambda e: e.time)
 
     def blackout(self, symbol: str, at: datetime, minutes_before: int, minutes_after: int,

@@ -41,9 +41,11 @@ def set_key(lines: list[str], key: str, value: str) -> list[str]:
     return [*lines, f"{key}={value}\n"]
 
 
-def pg_volume_exists() -> bool:
+def pg_volume_exists(project: str | None = None) -> bool:
+    """Compose names the database volume <project>_pgdata (COMPOSE_PROJECT_NAME, else the folder name)."""
     try:
-        r = subprocess.run(["docker", "volume", "inspect", f"{ROOT.name}_pgdata"], capture_output=True, timeout=20)
+        r = subprocess.run(["docker", "volume", "inspect", f"{project or ROOT.name}_pgdata"], capture_output=True,
+                           timeout=20)
         return r.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -70,7 +72,7 @@ def main() -> int:
 
     pg = vals.get("POSTGRES_PASSWORD", "")
     if not pg or pg.lower().startswith("change-me"):  # placeholder from an older .env.example
-        if pg_volume_exists():
+        if pg_volume_exists(vals.get("COMPOSE_PROJECT_NAME") or None):
             sys.exit("refusing to change POSTGRES_PASSWORD: the database volume was initialised with the old one")
         pw = secrets.token_urlsafe(24)
         lines = set_key(lines, "POSTGRES_PASSWORD", pw)

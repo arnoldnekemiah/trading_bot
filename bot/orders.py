@@ -39,6 +39,19 @@ class OrderOutcome:
         return self.retcode in rc.NEEDS_OWNER
 
 
+PROBE_MIN_POINTS = 300
+
+
+def probe_levels(spec: SymbolSpec, tick: Tick, side: Side,
+                 min_points: int = PROBE_MIN_POINTS) -> tuple[float, float, float]:
+    """(entry, sl, tp) for a minimum-size probe or smoke order: stops max(min_points, 2 x stops_level + 50) points
+    away on the correct side. Shared by scripts/check_connection.py --order-check and scripts/smoke_trade.py."""
+    dist = max(min_points, spec.stops_level * 2 + 50) * spec.point
+    entry = tick.price_for(side)
+    return (spec.round_price(entry), spec.round_price(entry - side.sign * dist),
+            spec.round_price(entry + side.sign * dist))
+
+
 def comment_for(signal: Signal) -> str:
     return f"{STRATEGY_PREFIX.get(signal.strategy, signal.strategy[:4])}:{signal.id}"[:31]
 

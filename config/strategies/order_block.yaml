@@ -1,4 +1,6 @@
-# Order-block engine (smart-money style, M15). Off until research enables symbols (research/run_research.py).
+# order_block: written by research/run_research.py (2026-10-20), data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16.
+# Not chosen for any symbol (off). Verdict: meets the PRD criteria - see docs/research-report.pdf
+# GBPUSD not enabled: walk-forward OOS PF(R) 0.898 (-2.29R), holdout 3.74R
 name: order_block
 version: 1
 magic: 260102
@@ -7,13 +9,20 @@ symbols: []
 defaults:
   atr_period: 14
   lookback_bars: 300
-  max_zone_age_bars: 96          # 24 h on M15
-  displacement_atr: 1.5          # impulse body >= 1.5 ATR
+  max_zone_age_bars: 96
+  displacement_atr: 1.5
   swing_len: 3
-  require_bos: true              # impulse must break the last confirmed swing
-  confirm: touch                 # touch | rejection
+  require_bos: true
+  confirm: touch
   trend_filter: ema
   ema_period: 200
-  session: {start_utc: "07:00", end_utc: "17:00"}
-  exit: {rr: 2.0, sl_buffer_atr: 0.2, max_hold_minutes: 480, exit_before_rollover: true}
+  session:
+    start_utc: 07:00
+    end_utc: '17:00'
+  exit:
+    rr: 2.0
+    sl_buffer_atr: 0.2
+    max_hold_minutes: 480
+    exit_before_rollover: true
+    rollover_utc: '21:00'
 overrides: {}

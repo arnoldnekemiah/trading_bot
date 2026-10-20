@@ -13,12 +13,16 @@ limits:
   max_open_trades_per_symbol: 1
 
 symbols:                            # per-symbol max spread in POINTS (depends on account type)
+  # Owner decision 2026-10-20: lab-derived caps (p95 spread in the engine's trading hours x 1.5) may be written here.
+  # XAUUSD 300 and GBPUSD 18 come from the 2026-10-19 lab (GBPUSD's old 179 was a quiet-range 22:30 value).
   EURUSD: {max_spread_points: 15}
-  GBPUSD: {max_spread_points: 179}
+  GBPUSD: {max_spread_points: 18}
   USDJPY: {max_spread_points: 17}
   BTCUSD: {max_spread_points: 7704}
+  XAUUSD: {max_spread_points: 300}
 
 spread_breach_seconds: 120          # spread above max for this long while trading -> fall back to Off
+connection_grace_seconds: 60        # MT5 link lost: keep the mode (no orders) this long, then fall back to Off
 approval_timeout_seconds: 300       # Approve mode: Yes/No expiry (5 minutes, enough to judge on a phone)
 max_entry_drift_r: 0.3              # Approve mode: refuse if price moved > 30% of the stop distance since the signal
 max_entry_drift_points: null        # optional absolute cap in points
@@ -37,9 +41,9 @@ weekend:
   sunday_open_utc: "22:00"
 
 adaptive:                           # Phase 5: scale risk down after drawdown / high volatility
-  drawdown_steps: []                # e.g. [[5, 0.5], [10, 0.25]]
-  high_vol_atr_ratio: null
-  high_vol_multiplier: 1.0
+  drawdown_steps: []                # e.g. [[5, 0.5], [10, 0.25]] (applied live and in backtests)
+  high_vol_atr_ratio: null          # RESERVED, not applied yet: no ATR ratio is computed on either side
+  high_vol_multiplier: 1.0          # (would need the same ratio live, on the Approve re-check and in backtests)
 
 drift_tolerance:                    # FR-23: live vs backtest, absolute difference allowed
   win_rate: 0.10

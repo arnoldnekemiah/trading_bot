@@ -141,6 +141,7 @@ class MT5Client:
         with self._lock:
             ok = self.adapter.ping()
         if not ok:
+            logger.warning("mt5 health check failed: {}", self.adapter.last_error())
             self._set_state(ConnectionState.DISCONNECTED)
         return ok
 

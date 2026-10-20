@@ -1,20 +1,33 @@
-# Asian-range breakout at the London open (M15). Off until research enables symbols.
+# session_breakout: written by research/run_research.py (2026-10-20), data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16.
+# Enabled for XAUUSD Verdict: meets the PRD criteria - see docs/research-report.pdf
+# EURUSD not enabled: walk-forward OOS PF(R) 0.894 (-11.54R), holdout 4.95R
+# USDJPY not enabled: walk-forward OOS PF(R) 0.932 (-2.64R), holdout -3.9R
 name: session_breakout
 version: 1
 magic: 260104
 timeframe: M15
-symbols: []
+symbols:
+- XAUUSD
 defaults:
   atr_period: 14
-  range_start_utc: "00:00"
-  range_end_utc: "07:00"
-  entry_end_utc: "11:00"
-  exit_utc: "16:00"
+  range_start_utc: 00:00
+  range_end_utc: 07:00
+  entry_end_utc: '11:00'
+  exit_utc: '16:00'
   buffer_atr: 0.1
   max_range_atr: null
-  sl: range_mid                  # range_mid | range_opposite | atr
+  sl: range_mid
   sl_atr_mult: 1.5
   rr: 1.5
   trend_filter: none
   ema_period: 200
-overrides: {}
+overrides:
+  XAUUSD:
+    buffer_atr: 0.2
+    entry_end_utc: 09:00
+    max_range_atr: 5.0
+    range_end_utc: 08:00
+    rr: 1.5
+    sl: atr
+    trend_filter: ema
+    tz: Europe/London

@@ -136,11 +136,20 @@ class QuietRange:
         sl_dist = p.exit.sl_atr_mult * atr_now
         mid = (range_high + range_low) / 2
         spec, tick = data.spec, data.tick
-        if close >= range_high - tol and sell_ok:
+        near_high, near_low = close >= range_high - tol, close <= range_low + tol
+        if near_high and near_low:  # a range narrower than 2 x tolerance: the nearer edge decides
+            near_high = abs(close - range_high) <= abs(close - range_low)
+            near_low = not near_high
+        cap = p.entry.max_edge_overshoot_atr
+        if near_high and sell_ok:
+            if cap is not None and close - range_high > cap * atr_now:
+                return Decision(None, f"overshot the range high by {(close - range_high) / atr_now:.2f} ATR")
             side, entry = Side.SELL, tick.bid
             sl, tp = range_high + sl_dist, (mid if p.exit.tp == "mid" else range_low)
             edge = "high"
-        elif close <= range_low + tol and buy_ok:
+        elif near_low and buy_ok:
+            if cap is not None and range_low - close > cap * atr_now:
+                return Decision(None, f"overshot the range low by {(range_low - close) / atr_now:.2f} ATR")
             side, entry = Side.BUY, tick.ask
             sl, tp = range_low - sl_dist, (mid if p.exit.tp == "mid" else range_high)
             edge = "low"

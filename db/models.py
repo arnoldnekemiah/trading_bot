@@ -93,6 +93,7 @@ class TradeRow(Base):
     signal_id: Mapped[str | None] = mapped_column(sa.ForeignKey("signals.id"), index=True)
     strategy: Mapped[str] = mapped_column(sa.String(40))
     config_version: Mapped[int]  # NFR-10
+    risk_config_version: Mapped[int | None]  # NFR-10: the risk config version that sized it
     symbol: Mapped[str] = mapped_column(sa.String(20), index=True)
     side: Mapped[str] = mapped_column(sa.String(4))
     magic: Mapped[int]

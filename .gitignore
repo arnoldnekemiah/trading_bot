@@ -25,3 +25,7 @@ bridge/ea/files/
 
 # study book: cached backtests used by its figures
 book/.cache/
+
+# Wine (DXVK / WebView) writes these into the bridge's working directory
+settings.dat
+*.dxvk-cache

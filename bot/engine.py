@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -18,8 +18,18 @@ import pandas as pd
 from loguru import logger
 
 from bot import retcodes as rc
+from bot.adapters.base import AdapterError
 from bot.bus import Ack, Bus, Command, CommandType, EventType
-from bot.config import RiskConfig, Settings, StrategyConfig, load_risk_config, load_strategy_config, validate_config
+from bot.config import (
+    PARAMS_BY_STRATEGY,
+    RiskConfig,
+    Settings,
+    StrategyConfig,
+    ZoneParams,
+    load_risk_config,
+    load_strategy_config,
+    validate_config,
+)
 from bot.domain import Mode, Position, Side, Signal
 from bot.indicators import atr
 from bot.market import CandleTracker, closed_bars
@@ -61,6 +71,7 @@ class Engine:
                  strategies: dict[str, Strategy] | None = None, wall: Callable[[], float] = time.time,
                  order_sleep: Callable[[float], None] = time.sleep):
         self.settings, self.client, self.repo, self.bus = settings, client, repo, bus
+        self._news_source = news  # the active risk config decides whether it is used (news.enabled)
         self.news = news
         self.strategies = strategies or STRATEGIES
         self.wall = wall
@@ -74,6 +85,7 @@ class Engine:
         self.reconciler = Reconciler(client, repo, set())
         self._ps = None
         self._spread_breach: dict[str, float] = {}
+        self._down_since: float | None = None  # wall time the MT5 link was first seen down (connection grace)
         self._day: object = None
         self._day_start_equity = 0.0
         self._peak_equity = 0.0
@@ -94,8 +106,17 @@ class Engine:
             _, data = self.repo.seed_config(name, load_strategy_config(name, self.settings.config_dir).model_dump())
             self.strat_cfgs[name] = validate_config(name, data)  # type: ignore[assignment]
         self.reconciler.magics = {c.magic for c in self.strat_cfgs.values()}
-        if hasattr(self.news, "use_feed"):  # the active (DB) risk config decides, not the YAML read at start-up
+        self.news = self._news_source if self.risk_cfg.news.enabled else None  # the active (DB) risk config decides
+        if hasattr(self.news, "use_feed"):
             self.news.use_feed = self.risk_cfg.news.feed
+        self._peak_equity = 0.0  # re-read with the (possibly new) drawdown_peak_since on the next refresh
+        for name, cfg in self.strat_cfgs.items():  # zone time exits must stay ahead of the broker rollover
+            if PARAMS_BY_STRATEGY.get(name) is ZoneParams:
+                for sym in cfg.symbols:
+                    roll = cfg.params_for(sym).exit.rollover_utc
+                    if roll != self.risk_cfg.rollover_utc:
+                        self._error("config", f"{name} {sym}: exit.rollover_utc {roll} differs from the risk "
+                                              f"config's rollover_utc {self.risk_cfg.rollover_utc}")
 
     @property
     def magics(self) -> dict[int, str]:
@@ -139,6 +160,7 @@ class Engine:
             for cfg in self.strat_cfgs.values():
                 if sym in cfg.symbols:
                     self.candles.new_closed(self.client, sym, cfg.timeframe, self.now())  # baseline
+        self._recheck_preconditions("reconnect")
 
     def paper_resume(self) -> None:
         n = len(self.repo.open_trades("paper"))
@@ -156,17 +178,23 @@ class Engine:
         self.boot(connect_attempts=1)  # keep heartbeating while MT5 is down; the loop retries every 10 s
         while not self._stop:
             started = time.monotonic()
-            try:
-                self.step()
-            except Exception as e:  # never die silently with trading on
-                logger.exception("step failed: {}", e)
-                self._error("engine", str(e))
-                self.modes.force_off(f"engine error: {e}")
+            self._safe_step()
             time.sleep(max(0.0, self.settings.loop_interval_s - (time.monotonic() - started)))
         self.modes.force_off("bot shutting down", source="bot")
         self.client.shutdown()
         self.end_session()
         logger.info("bot stopped")
+
+    def _safe_step(self) -> None:
+        try:
+            self.step()
+        except AdapterError as e:  # an MT5 call failed mid-step: the client is disconnected now; the grace decides
+            logger.warning("step interrupted by an MT5 error: {}", e)
+            self._error("mt5", str(e))
+        except Exception as e:  # never die silently with trading on
+            logger.exception("step failed: {}", e)
+            self._error("engine", str(e))
+            self.modes.force_off(f"engine error: {e}")
 
     def end_session(self) -> Path | None:
         """After every bot run: write the session's performance PDF and announce it (Telegram sends it too)."""
@@ -208,6 +236,7 @@ class Engine:
         if not self.check_connection():
             self.publish_state()
             return
+        self.refresh_news()
         now = self.now()
         self.refresh_account(now)
         self.check_limits()
@@ -237,19 +266,39 @@ class Engine:
             self.modes.force_off("database unavailable (heartbeat)")
 
     def check_connection(self) -> bool:
+        """Health-check the MT5 link. A lost link keeps the owner's mode for `connection_grace_seconds` (no
+        orders can be sent meanwhile; broker-side SL/TP protect open positions), then falls back to Off."""
         w = self.wall()
         if self.client.connected and w - self.t.health >= 5:
             self.t.health = w
             self.client.healthy()
         if self.client.connected:
+            self._down_since = None
             return True
-        self.modes.force_off("MT5 connection or login lost")
+        grace = self.risk_cfg.connection_grace_seconds
+        if self._down_since is None:
+            self._down_since = w
+            if self.modes.trading and grace:
+                logger.warning("MT5 link lost; keeping mode {} for up to {} s", self.modes.mode.value, grace)
+        if self.modes.trading and w - self._down_since >= grace:
+            self.modes.force_off("MT5 connection or login lost" + (f" for more than {grace} s" if grace else ""))
         if w - self.t.reconnect >= 10:
             self.t.reconnect = w
             if self.client.connect(attempts=1):
-                self._on_connected()
+                self._down_since = None
+                self._on_connected(f"MT5 reconnected (mode {self.modes.mode.value})")
                 return True
         return False
+
+    def refresh_news(self) -> None:
+        """Fetch the calendar between candles (throttled inside), not at the moment a signal needs it."""
+        refresh = getattr(self.news, "refresh", None)
+        if refresh is None:
+            return
+        try:
+            refresh()
+        except Exception as e:
+            logger.warning("news refresh failed: {}", e)
 
     def refresh_account(self, now: datetime) -> None:
         acc = self.client.account_info()
@@ -261,7 +310,8 @@ class Engine:
             self._day = day
             start = datetime(day.year, day.month, day.day, tzinfo=UTC)
             self._day_start_equity = self.repo.first_equity_since(start) or acc.equity
-        self._peak_equity = max(self._peak_equity, self.repo.peak_equity() or 0.0, acc.equity)
+        since = self.risk_cfg.drawdown_peak_since_dt
+        self._peak_equity = max(self._peak_equity, self.repo.peak_equity(since) or 0.0, acc.equity)
 
     def account_state(self, now: datetime) -> AccountState:
         acc = self.client.account
@@ -349,25 +399,27 @@ class Engine:
             guard = entry_guards(signal, spec, tick, self.risk_cfg, now, self.news,
                                  self.repo.count_trades_since(signal.symbol, start, ("paper",)), strict=False)
             if guard:
+                logger.info("signal {} {} {} {} not papered: {}", signal.id, signal.strategy, signal.symbol,
+                            signal.side.value, guard)
                 self.repo.set_signal_status(signal.id, "blocked", guard)
                 return
-            self.paper.open(signal, tick, spread_points(tick, spec))
+            self.paper.open(signal, tick, spread_points(tick, spec), risk_version=self.risk_cfg.version)
             self.repo.set_signal_status(signal.id, "paper")
             return
 
         decision = check_entry(signal, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
                                self._loss_per_lot(signal))
         if decision.verdict is Verdict.FORCE_OFF:
-            self.repo.set_signal_status(signal.id, "blocked", decision.reason)
+            self._signal_blocked(signal, event, decision.reason)
             self.modes.force_off(decision.reason)
             return
         if not decision.allowed:
-            self.repo.set_signal_status(signal.id, "blocked", decision.reason)
+            self._signal_blocked(signal, event, decision.reason)
             return
 
         if mode is Mode.APPROVE:
             if any(a.get("symbol") == signal.symbol for a in self.bus.pending_approvals()):
-                self.repo.set_signal_status(signal.id, "blocked", "an approval for this symbol is already pending")
+                self._signal_blocked(signal, event, "an approval for this symbol is already pending")
                 return
             ttl = self.risk_cfg.approval_timeout_seconds
             self.bus.put_approval(signal.id, {**event, "volume": decision.volume, "risk": decision.reason,
@@ -378,6 +430,13 @@ class Engine:
                                                                 "chart": chart})
             return
         self.execute(signal, decision.volume, cfg.magic, actor="bot")
+
+    def _signal_blocked(self, signal: Signal, event: dict, reason: str) -> None:
+        """A signal the bot refused in Approve/Auto: DB status, WARNING log and an event the owner can see."""
+        logger.warning("signal {} {} {} {} blocked in {}: {}", signal.id, signal.strategy, signal.symbol,
+                       signal.side.value, self.modes.mode.value, reason)
+        self.repo.set_signal_status(signal.id, "blocked", reason)
+        self.bus.publish_event(EventType.SIGNAL_BLOCKED, {**event, "reason": reason})
 
     # ------------------------------------------------------------------ trade plan (zones being watched)
 
@@ -456,6 +515,8 @@ class Engine:
             return False
         out = self.orders.open(signal, volume, magic)
         if not out.ok:
+            logger.warning("signal {} {} {} {}: order failed: {}", signal.id, signal.strategy, signal.symbol,
+                           signal.side.value, out.message)
             self.repo.set_signal_status(signal.id, "failed", out.message)
             self._error("orders", f"open {signal.symbol} failed: {out.message}", {"signal_id": signal.id})
             if out.needs_owner:
@@ -466,6 +527,7 @@ class Engine:
         slippage = round((out.price - signal.entry) * signal.side.sign / spec.point, 1)
         trade_id = self.repo.open_trade(
             kind="live", signal_id=signal.id, strategy=signal.strategy, config_version=signal.config_version,
+            risk_config_version=self.risk_cfg.version,
             symbol=signal.symbol, side=signal.side.value, magic=magic, position_ticket=out.ticket, volume=out.volume,
             open_time=self.now(), open_price=out.price, requested_price=signal.entry, sl=spec.round_price(signal.sl),
             tp=spec.round_price(signal.tp), initial_sl=spec.round_price(signal.sl), expires_at=signal.expires_at,
@@ -541,6 +603,8 @@ class Engine:
             self.bus.publish_event(EventType.APPROVAL_RESOLVED, {"signal_id": sid, "result": "expired"})
 
     def approve(self, signal_id: str, actor: str) -> tuple[bool, str]:
+        if not self.client.connected:
+            return False, "MT5 not connected; try again when the link is back"
         pending = self.bus.take_approval(signal_id)
         if pending is None:
             return False, "approval expired or already handled"
@@ -565,8 +629,16 @@ class Engine:
             why = f"price moved {pts:.0f} pts ({drift_r:.2f} of the stop distance) since the signal"
             self.repo.set_signal_status(signal_id, "rejected", why)
             return False, why + "; not sent"
-        decision = check_entry(signal, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
-                               self._loss_per_lot(signal))
+        # size and send at the price of NOW, with the signal's SL/TP: the risk is what the owner approved
+        live = replace(signal, entry=spec.round_price(tick.price_for(signal.side)))
+        try:
+            live.validate()
+        except ValueError as e:
+            why = f"price crossed the stop or target since the signal ({e})"
+            self.repo.set_signal_status(signal_id, "rejected", why)
+            return False, why + "; not sent"
+        decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
+                               self._loss_per_lot(live))
         if not decision.allowed:
             self.repo.set_signal_status(signal_id, "blocked", decision.reason)
             if decision.verdict is Verdict.FORCE_OFF:
@@ -574,7 +646,7 @@ class Engine:
             return False, decision.reason
         self.repo.set_signal_status(signal_id, "approved", decided_by=actor)
         magic = self.strat_cfgs[signal.strategy].magic
-        ok = self.execute(signal, decision.volume, magic, actor)
+        ok = self.execute(live, decision.volume, magic, actor)
         self.bus.publish_event(EventType.APPROVAL_RESOLVED,
                                {"signal_id": signal_id, "result": "sent" if ok else "failed", "by": actor})
         return ok, "order sent" if ok else "order failed (see errors)"
@@ -643,11 +715,15 @@ class Engine:
         if cmd.type is CommandType.SET_SWITCH:
             self.bus.set_switch(a["strategy"], a.get("symbol"), bool(a["enabled"]))
             target = f"{a['strategy']}:{a['symbol']}" if a.get("symbol") else a["strategy"]
-            return True, f"{target} {'on' if a['enabled'] else 'off'}"
+            msg = f"{target} {'on' if a['enabled'] else 'off'}"
+            problem = self._recheck_preconditions("switch change")
+            return True, msg + (f"; fell back to Off: {problem}" if problem else "")
         if cmd.type is CommandType.RELOAD_CONFIG:
             self.load_configs()
-            return True, "configs reloaded: " + ", ".join(f"{n} v{c.version}" for n, c in self.strat_cfgs.items()) + \
+            msg = "configs reloaded: " + ", ".join(f"{n} v{c.version}" for n, c in self.strat_cfgs.items()) + \
                 f", risk v{self.risk_cfg.version}"
+            problem = self._recheck_preconditions("config reload")
+            return True, msg + (f"; fell back to Off: {problem}" if problem else "")
         if cmd.type is CommandType.PLAN:
             if not self.client.connected:
                 return False, "MT5 not connected"
@@ -659,6 +735,18 @@ class Engine:
         if cmd.type is CommandType.PING:
             return True, "pong"
         return False, f"unknown command {cmd.type}"
+
+    def _recheck_preconditions(self, why: str) -> str | None:
+        """After a switch, a config reload or a reconnect: a trading mode whose preconditions no longer hold
+        (risk settings missing for an enabled symbol, Algo Trading off) falls back to Off with the reason,
+        instead of every later signal being blocked silently."""
+        if not self.modes.trading:
+            return None
+        problem = self._mode_precondition(self.modes.mode)
+        if problem:
+            logger.warning("mode {} no longer allowed after {}: {}", self.modes.mode.value, why, problem)
+            self.modes.force_off(f"{problem} (after {why})")
+        return problem
 
     def _mode_precondition(self, to: Mode) -> str | None:
         if not self.client.connected:
@@ -697,7 +785,10 @@ class Engine:
                        "bridge": self.client.adapter.name, "switches": self.bus.switches(),
                        "configs": {**{n: c.version for n, c in self.strat_cfgs.items()}, "risk": self.risk_cfg.version},
                        "risk_missing": self.risk_cfg.missing(self.enabled_symbols()) if self.strat_cfgs else [],
-                       "pending_approvals": len(self.bus.pending_approvals())}
+                       "pending_approvals": len(self.bus.pending_approvals()),
+                       "connection_lost_for_s": (round(w - self._down_since, 1) if self._down_since is not None
+                                                 else None),
+                       "connection_grace_s": self.risk_cfg.connection_grace_seconds}
         if self.client.connected and self.client.account is not None:
             try:
                 now = self.now()

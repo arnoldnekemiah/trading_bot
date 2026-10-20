@@ -22,7 +22,7 @@ def init_env(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "ROOT", tmp_path)
     monkeypatch.setattr(mod, "ENV", tmp_path / ".env")
     monkeypatch.setattr(mod, "EXAMPLE", ROOT / ".env.example")
-    monkeypatch.setattr(mod, "pg_volume_exists", lambda: False)
+    monkeypatch.setattr(mod, "pg_volume_exists", lambda *a: False)
 
     def run(*args):
         monkeypatch.setattr(sys, "argv", ["init_env.py", *args])
@@ -68,19 +68,150 @@ def test_wait_for_services(tmp_path):
     assert wait_for_services(repo, bus, max_wait_s=5, sleep=sleeps.append) is True
 
 
-def test_enable_strategy_saves_a_new_version():
-    from bot.config import load_strategy_config
-    from tests.conftest import FIXTURE_CONFIG
-
-    spec = importlib.util.spec_from_file_location("enable_strategy", ROOT / "scripts" / "enable_strategy.py")
+def _load_script(name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def _repo_with_configs(config_dir=None) -> Repo:
+    from bot.config import load_risk_config, load_strategy_config
+    from tests.conftest import FIXTURE_CONFIG
+
+    config_dir = config_dir or FIXTURE_CONFIG
     repo = Repo("sqlite://")
     repo.create_all()
-    repo.seed_config("order_block", load_strategy_config("order_block", FIXTURE_CONFIG).model_dump())
-    v = mod.set_symbols(repo, "order_block", ["xauusd"])
-    assert v == 2 and repo.active_config("order_block")[1]["symbols"] == ["XAUUSD"]
-    assert mod.set_symbols(repo, "order_block", []) == 3 and repo.active_config("order_block")[1]["symbols"] == []
+    repo.seed_config("order_block", load_strategy_config("order_block", config_dir).model_dump())
+    repo.seed_config("risk", load_risk_config(config_dir).model_dump())
+    return repo
+
+
+def test_enable_strategy_saves_a_new_version():
+    mod = _load_script("enable_strategy")
+    repo = _repo_with_configs()
+    assert mod.set_symbols(repo, "order_block", ["xauusd"], max_spread={"xauusd": 300}) == (2, 2)
+    assert repo.active_config("order_block")[1]["symbols"] == ["XAUUSD"]
+    assert mod.set_symbols(repo, "order_block", []) == (3, None)
+    assert repo.active_config("order_block")[1]["symbols"] == []
     assert [r.version for r in repo.config_versions("order_block")] == [3, 2, 1]  # old versions are kept
     with pytest.raises(SystemExit):
         mod.set_symbols(repo, "risk", ["XAUUSD"])
+
+
+def test_enable_strategy_refuses_symbol_without_max_spread():
+    mod = _load_script("enable_strategy")
+    repo = _repo_with_configs()
+    with pytest.raises(SystemExit, match=r"symbols\.XAUUSD\.max_spread_points"):
+        mod.set_symbols(repo, "order_block", ["XAUUSD"])
+    assert repo.active_config("order_block")[0] == 1 and repo.active_config("risk")[0] == 1  # nothing saved
+    assert mod.parse_spreads(["xauusd=300", "GBPUSD=18.5"]) == {"XAUUSD": 300.0, "GBPUSD": 18.5}
+    with pytest.raises(SystemExit):
+        mod.parse_spreads(["XAUUSD"])
+
+
+def test_enable_strategy_saves_owner_max_spread_as_new_risk_version():
+    mod = _load_script("enable_strategy")
+    repo = _repo_with_configs()
+    version, risk_version = mod.set_symbols(repo, "order_block", ["XAUUSD"], max_spread={"XAUUSD": 300})
+    assert (version, risk_version) == (2, 2)
+    risk = repo.active_config("risk")[1]
+    assert risk["symbols"]["XAUUSD"] == {"max_spread_points": 300.0}
+    assert risk["symbols"]["EURUSD"] == {"max_spread_points": None}  # nothing else touched
+    assert risk["limits"]["risk_per_trade_pct"] is None  # limits are never written by the CLI
+    assert any(r.action == "config_max_spread" and r.details["version"] == 2 for r in repo.audit_log())
+    # already enabled with a cap: no new risk version, no cap needed
+    assert mod.set_symbols(repo, "order_block", ["XAUUSD"]) == (3, None)
+
+
+def test_enable_strategy_carries_yaml_overrides_for_new_symbols(tmp_path):
+    import shutil
+
+    from tests.conftest import FIXTURE_CONFIG
+
+    cfg_dir = tmp_path / "config"
+    shutil.copytree(FIXTURE_CONFIG, cfg_dir)
+    yml = cfg_dir / "strategies" / "order_block.yaml"
+    text = yml.read_text().replace("symbols: []", "symbols: [XAUUSD, GBPUSD]")  # the lab lists what it tuned
+    yml.write_text(text.replace("overrides: {}", "overrides:\n  XAUUSD: {displacement_atr: 2.0}\n"
+                                                 "  GBPUSD: {exit: {rr: 3.0}}\n"))
+    mod = _load_script("enable_strategy")
+    repo = _repo_with_configs(cfg_dir)
+    mod.set_symbols(repo, "order_block", ["XAUUSD"], max_spread={"XAUUSD": 300}, from_yaml=True, config_dir=cfg_dir)
+    assert repo.active_config("order_block")[1]["overrides"] == {"XAUUSD": {"displacement_atr": 2.0}}
+    # without --from-yaml a newly enabled symbol gets no overrides; existing DB overrides are kept
+    mod.set_symbols(repo, "order_block", ["XAUUSD", "GBPUSD"], max_spread={"GBPUSD": 18}, config_dir=cfg_dir)
+    assert repo.active_config("order_block")[1]["overrides"] == {"XAUUSD": {"displacement_atr": 2.0}}
+    # --from-yaml also fills an already-enabled symbol that has no overrides yet (the DB's own ones still win)
+    data = repo.active_config("order_block")[1]
+    repo.save_config("order_block", {**data, "overrides": {"XAUUSD": {"displacement_atr": 1.2}}}, "owner")
+    mod.set_symbols(repo, "order_block", ["XAUUSD", "GBPUSD"], from_yaml=True, config_dir=cfg_dir)
+    assert repo.active_config("order_block")[1]["overrides"] == {"XAUUSD": {"displacement_atr": 1.2},
+                                                                 "GBPUSD": {"exit": {"rr": 3.0}}}
+    # removing a symbol drops its overrides
+    mod.set_symbols(repo, "order_block", ["GBPUSD"], from_yaml=True, config_dir=cfg_dir)
+    assert repo.active_config("order_block")[1]["overrides"] == {"GBPUSD": {"exit": {"rr": 3.0}}}
+
+
+def test_check_connection_order_check_sends_nothing(settings, broker, monkeypatch, capsys):
+    mod = _load_script("check_connection")
+    monkeypatch.setattr(mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(mod, "make_adapter", lambda s: broker)
+    monkeypatch.setattr(sys, "argv", ["check_connection.py", "--attach-only", "--order-check", "eurusd"])
+    assert mod.main() == 0
+    assert broker.sent == []  # order_check only, never order_send
+    out = capsys.readouterr().out
+    assert "order_check (nothing is sent): BUY 0.01 EURUSDm" in out and "order_check OK" in out
+    assert "loss per lot" in out and "fallbacks" in out
+
+
+def test_init_env_writes_compose_project_name(init_env):
+    run, tmp = init_env
+    v = run()
+    assert v["COMPOSE_PROJECT_NAME"] == "trading_bot"  # the database volume stays trading_bot_pgdata after a move
+
+
+def test_liveness_exit_codes():
+    from bot.liveness import check, terminate
+
+    bus = Bus(fakeredis.FakeRedis(decode_responses=True))
+    running = {42}
+    alive = running.__contains__
+    assert check(bus, 180, now=1000.0, alive=alive)[0] == 2  # no heartbeat yet
+    bus.r.set("bot:heartbeat", '{"ts": 990.0, "pid": 42, "mode": "watch"}')
+    assert check(bus, 180, now=1000.0, alive=alive) == (0, "alive: heartbeat 10s ago from pid 42, mode watch", 42)
+    assert check(bus, 180, now=1400.0, alive=alive)[0] == 1  # stale and the process is still there: hung
+    assert check(bus, 180, now=1400.0, alive=alive)[2] == 42
+    running.clear()
+    assert check(bus, 180, now=1400.0, alive=alive)[0] == 2  # stale but the pid is gone: a bot restarting, never act
+
+    class Broken:
+        def heartbeat(self):
+            raise ConnectionError("redis down")
+
+    assert check(Broken(), 180)[0] == 2
+
+    sent, present = [], {42}
+
+    def kill(pid, sig):
+        sent.append(sig)
+        if len(sent) == 2:  # only SIGKILL makes it go away in this scenario
+            present.discard(pid)
+
+    out = terminate(42, grace_s=1.0, kill=kill, sleep=lambda s: None, alive=present.__contains__)
+    assert "killed" in out and [int(x) for x in sent] == [15, 9]
+    sent.clear()
+    present.add(7)
+    assert "terminated" in terminate(7, grace_s=1.0, kill=lambda p, s: (sent.append(s), present.discard(p)),
+                                     sleep=lambda s: None, alive=present.__contains__)
+    assert [int(x) for x in sent] == [15]
+
+
+def test_windows_scripts_exist_and_reference_what_they_need():
+    for name in ("start", "stop", "status"):
+        text = (ROOT / "scripts" / "windows" / f"{name}.ps1").read_text()
+        assert "bot.main" in text or name == "status"
+    start = (ROOT / "scripts" / "windows" / "start.ps1").read_text()
+    assert "init_env.py --bridge native" in start and "docker compose" in start and "TradingBot" in start
+    doc = (ROOT / "docs" / "vps-windows.md").read_text()
+    assert "MT5_BRIDGE=native" in doc and "not been executed on a" in doc and "ALLOW_LIVE=false" in doc

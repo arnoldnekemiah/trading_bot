@@ -23,9 +23,10 @@ class PaperTracker:
         self.client, self.repo, self.bus = client, repo, bus
         self._checked: dict[int, datetime] = {}
 
-    def open(self, signal: Signal, tick: Tick, spread_pts: float) -> int:
+    def open(self, signal: Signal, tick: Tick, spread_pts: float, risk_version: int | None = None) -> int:
         trade_id = self.repo.open_trade(
             kind="paper", signal_id=signal.id, strategy=signal.strategy, config_version=signal.config_version,
+            risk_config_version=risk_version,
             symbol=signal.symbol, side=signal.side.value, magic=0, position_ticket=None, volume=0.0,
             open_time=tick.time, open_price=signal.entry, requested_price=signal.entry, sl=signal.sl, tp=signal.tp,
             initial_sl=signal.sl, expires_at=signal.expires_at, spread_at_entry=spread_pts, slippage_points=0.0)

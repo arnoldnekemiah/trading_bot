@@ -199,3 +199,99 @@ def test_order_block_plan_lists_the_fresh_zone_until_it_is_touched(spec):
     assert sig is not None and sig.side is Side.BUY and "1.2696-1.2707" in sig.reason
     after = ob.active_zones(x, len(bars) - 1, "GBPUSD", cfg)
     assert not [z for z in after if z["side"] == "buy" and z["low"] == pytest.approx(1.2696)]  # no longer fresh
+
+
+def test_zone_exit_uses_configured_rollover(spec):
+    bars = bullish_ob_bars(1.2704, 1.2709)  # last bar opens 10:00, closes 10:15 UTC
+    cfg = zone_cfg("order_block", exit={"max_hold_minutes": 900, "rollover_utc": "22:00"})
+    s = OrderBlock().evaluate(MarketData("GBPUSD", bars, tick(bars), spec), cfg).signal
+    assert s is not None and s.expires_at == DAY + timedelta(hours=21, minutes=55)  # 5 min before 22:00
+    s = OrderBlock().evaluate(MarketData("GBPUSD", bars, tick(bars), spec),
+                              zone_cfg("order_block", exit={"max_hold_minutes": 900})).signal
+    assert s.expires_at == DAY + timedelta(hours=20, minutes=55)  # default rollover 21:00
+
+
+def test_stop_size_filter(spec):
+    bars = bullish_ob_bars(1.2704, 1.2709)
+    data = MarketData("GBPUSD", bars, tick(bars), spec)
+    assert OrderBlock().evaluate(data, zone_cfg("order_block")).signal is not None
+    d = OrderBlock().evaluate(data, zone_cfg("order_block", exit={"min_stop_atr": 3.0}))
+    assert d.signal is None and d.reason.startswith("stop too tight")
+    d = OrderBlock().evaluate(data, zone_cfg("order_block", exit={"max_stop_atr": 0.5}))
+    assert d.signal is None and d.reason.startswith("stop too wide")
+    ob, cfg = OrderBlock(), zone_cfg("order_block", exit={"min_stop_atr": 3.0})
+    x = ob.context(bars, ob.prepare(bars, cfg, "GBPUSD"))
+    (z,) = [z for z in ob.active_zones(x, len(bars) - 2, "GBPUSD", cfg) if z["side"] == "buy"]
+    assert z["stop_atr"] > 0 and z["stop_ok"] is False  # the plan shows why the zone would not trade
+
+
+def test_breakout_first_close_uses_previous_bars_own_buffer(spec):
+    """A close that qualified under its own buffer was the breakout; a later bar with a jumped ATR must not
+    re-arm it (the old code compared the previous close with the CURRENT bar's buffer)."""
+    base = breakout_bars(1.2723)  # 07:00 bar closes 3 pips above the range high (~1.2720)
+    nxt = pd.DataFrame([[1.2723, 1.2745, 1.2720, 1.2740, 1, 10]], columns=base.columns,
+                       index=[base.index[-1] + TF])  # 07:15 bar
+    bars = pd.concat([base, nxt])
+    strat, cfg = SessionBreakout(), br_cfg(buffer_atr=0.2)
+    x = strat.context(bars, strat.prepare(bars, cfg, "GBPUSD"))
+    a0, a1 = x["index"].searchsorted(pd.Timestamp(DAY)), x["index"].searchsorted(pd.Timestamp(DAY + timedelta(hours=7)))
+    rh = float(x["h"][a0:a1].max())
+    x["atr"] = x["atr"].copy()
+    x["atr"][-2] = (1.2723 - rh) / 0.2 * 0.5  # at 07:00 the buffer was half the overshoot: 07:00 qualified
+    x["atr"][-1] = x["atr"][-2] * 10  # at 07:15 the ATR jumps: the current-bar buffer now covers the 07:00 close
+    at_0700 = strat.evaluate_at(x, len(bars) - 2, "GBPUSD", spec, tick(base), cfg)
+    assert at_0700.signal is not None and at_0700.signal.side is Side.BUY
+    at_0715 = strat.evaluate_at(x, len(bars) - 1, "GBPUSD", spec, tick(bars), cfg)
+    assert at_0715.signal is None and at_0715.reason == "no breakout"
+
+
+def test_session_tz_shifts_window_with_dst():
+    cfg = zone_cfg("order_block", session={"start_utc": "08:00", "end_utc": "12:00", "tz": "Europe/London"})
+    ob = OrderBlock()
+    summer = datetime(2026, 7, 15, 7, 0, tzinfo=UTC)  # closes 07:15 UTC = 08:15 BST: inside
+    winter = datetime(2026, 1, 15, 7, 0, tzinfo=UTC)  # closes 07:15 UTC = 07:15 GMT: outside
+    assert ob.wants(summer, cfg, "GBPUSD") and not ob.wants(winter, cfg, "GBPUSD")
+    assert ob.wants(datetime(2026, 1, 15, 8, 0, tzinfo=UTC), cfg, "GBPUSD")
+    idx = pd.DatetimeIndex([summer, winter, datetime(2026, 1, 15, 8, 0, tzinfo=UTC)])
+    assert ob.wanted_mask(idx, cfg, "GBPUSD").tolist() == [ob.wants(t.to_pydatetime(), cfg, "GBPUSD") for t in idx]
+    utc_cfg = zone_cfg("order_block", session={"start_utc": "08:00", "end_utc": "12:00"})
+    assert not ob.wants(summer, utc_cfg, "GBPUSD")
+
+
+def test_breakout_tz_anchors_range_and_exit_to_local_day(spec):
+    day = datetime(2026, 7, 15, tzinfo=UTC)  # BST: London = UTC+1
+    idx = pd.date_range(day - timedelta(days=1), day + timedelta(hours=7), freq="15min", tz="UTC")
+    n = len(idx)
+    rng = np.random.default_rng(1)
+    close = 1.2710 + rng.uniform(-0.0008, 0.0008, n)
+    open_ = np.concatenate([[1.2710], close[:-1]])
+    bars = pd.DataFrame({"open": open_, "high": np.maximum(open_, close) + 0.0002,
+                         "low": np.minimum(open_, close) - 0.0002, "close": close, "tick_volume": 1, "spread": 10},
+                        index=idx)
+    bars.iloc[-1] = [close[-2], 1.2741, close[-2] - 0.0001, 1.2740, 1, 10]  # opens 07:00 UTC, closes 08:15 BST
+    cfg = br_cfg(tz="Europe/London", range_end_utc="08:00", entry_end_utc="11:00")
+    d = SessionBreakout().evaluate(MarketData("GBPUSD", bars, tick(bars), spec), cfg)
+    assert d.signal is not None, d.reason
+    assert d.signal.expires_at == day + timedelta(hours=15)  # 16:00 BST
+    local_day = (bars.index >= day - timedelta(hours=1)) & (bars.index < day + timedelta(hours=7))  # 00:00-08:00 BST
+    rng_bars = bars[local_day]
+    assert d.signal.sl == pytest.approx((rng_bars["high"].max() + rng_bars["low"].min()) / 2, abs=1e-5)
+    assert not SessionBreakout().wants(day + timedelta(hours=7), br_cfg(range_end_utc="08:00"), "GBPUSD")  # UTC: 07:15
+
+
+def test_truncated_history_matches_full_history_decision(spec):
+    rows = flat(400)
+    rows += [(1.2700, 1.2712, 1.2698, 1.2710), (1.2710, 1.2714, 1.2704, 1.2706)]
+    rows += flat(4, 1.2705, 0.0003)
+    rows += [(1.2706, 1.2707, 1.2696, 1.2698), (1.2698, 1.2752, 1.2697, 1.2750)]
+    rows += [(1.2750, 1.2760, 1.2738, 1.2745), (1.2745, 1.2748, 1.2725, 1.2730), (1.2730, 1.2735, 1.2715, 1.2720)]
+    rows += [(1.2720, 1.2722, 1.2704, 1.2709)]
+    bars = frame(rows, DAY + timedelta(hours=10))
+    ob, cfg, t = OrderBlock(), zone_cfg("order_block"), tick(bars)
+    full = ob.evaluate_at(ob.context(bars, ob.prepare(bars, cfg, "GBPUSD")), len(bars) - 1, "GBPUSD", spec, t, cfg)
+    n = ob.history_bars(cfg, "GBPUSD")
+    assert n < len(bars)
+    live = ob.evaluate(MarketData("GBPUSD", bars.iloc[-n:], t, spec), cfg)
+    assert full.signal is not None and live.signal is not None
+    for k in ("side", "entry", "sl", "tp", "expires_at", "reason"):
+        assert getattr(full.signal, k) == getattr(live.signal, k), k

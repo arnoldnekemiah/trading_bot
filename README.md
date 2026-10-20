@@ -20,7 +20,7 @@ MT5 for Mac (Wine) ── Windows Python 3.11 + MetaTrader5 ── rpyc 127.0.0.
 
 | Piece | State |
 |---|---|
-| Windows Python 3.11.9 + MetaTrader5 + rpyc 6.0.2 in MT5's Wine (`C:\Python311`) | installed, bridge verified against the demo account |
+| Windows Python 3.11.9 + MetaTrader5 5.0.6231 + rpyc 6.0.2 in MT5's Wine (`C:\Python311`) | installed; the bridge helper's calling convention is tested against this MetaTrader5 version (`bridge/install_windows_python.sh` pins it) |
 | `.env` | created: bridge `mt5linux`, demo login + server, generated DB password, JWT secret and dashboard password (`OWNER_PASSWORD`) |
 | Docker: Postgres 5433, Redis 6380, API 8000, dashboard 8501 | running (`restart: unless-stopped`) |
 | Exness history 2023-01 → 2026-10 (M1 + M5, 4 symbols) | exported to `research/data/` |
@@ -43,7 +43,16 @@ MT5 for Mac (Wine) ── Windows Python 3.11 + MetaTrader5 ── rpyc 127.0.0.
 scripts/start.sh
 ```
 
-Then open http://127.0.0.1:8501, log in as `owner`, and switch to **Watch** (paper signals).
+4. **PRD Phase 2 gate** (once, after any bridge change): the read-only order check, then the smoke trade that opens
+   and closes 0.01 lots on the demo account:
+
+```bash
+.venv/bin/python scripts/check_connection.py --attach-only --order-check EURUSD
+.venv/bin/python scripts/smoke_trade.py --symbol EURUSD
+```
+
+Then open http://127.0.0.1:8501, log in as `owner`, and switch to **Watch** (paper signals). The **Signals** page
+shows every signal with what the bot did with it and why; **Errors & modes** shows every fall-back to Off.
 
 **Research verdict (read before leaving Watch):** on Exness Standard-account data 2023-01 → 2026-10, the baseline
 quiet-range engine loses money in-sample, walk-forward out-of-sample and in the untouched 12-month holdout for all four
@@ -68,10 +77,14 @@ scripts/start.sh
 ```
 
 - `start.sh`: Docker services, opens MT5, starts the bridge + bot under `ops/supervise.sh` (auto-restart).
-- `status.sh`: Docker, MT5, bridge, bot heartbeat/mode/equity, supervisor and launchd agents.
+- `status.sh`: Docker, MT5, bridge, bot heartbeat/mode/equity and MT5 link state, database (schema, last mode
+  change, last signal, last error), supervisor and launchd agents.
 - `stop.sh`: switches the bot to Off and stops it and the bridge (`--all` also stops Docker). Open positions keep their
   broker-side SL/TP.
-- Logs: `logs/bot.jsonl` (structured, daily rotation), `logs/bot.err.log`, `logs/bridge.out.log`.
+- Logs: `logs/bot.jsonl` (structured, INFO, daily rotation, gzipped; `LOG_FILE_LEVEL=DEBUG` in `.env` logs every
+  MT5 call), `logs/bot.err.log`, `logs/bridge.out.log`, `logs/supervise.log` (restarts and liveness checks).
+- A lost MT5 link keeps your mode for `connection_grace_seconds` (risk config, 60 s) before falling back to Off;
+  the supervisor restarts a bot whose heartbeat is older than 3 minutes (`bot/liveness.py`).
 - Telegram (@neketrader_bot, only your chat is obeyed):
   - `/stop` - stop trading now (mode Off; open trades keep their broker-side SL/TP); `/stop close` - stop and close
     every bot position;
@@ -111,6 +124,18 @@ privacy protection hides from launchd jobs ("Operation not permitted" in `logs/b
 
 Only one of the supervisor and the launchd agents should run; `scripts/stop.sh` stops both.
 
+Moving the project folder keeps the database because `COMPOSE_PROJECT_NAME=trading_bot` in `.env` fixes the volume
+name (`trading_bot_pgdata`): run `scripts/stop.sh --all`, make sure `.env` has that key (`scripts/start.sh` adds it),
+move the folder, recreate `.venv` (`pip install -e '.[bridge,api,dashboard,telegram,research,dev]'`), then
+`scripts/start.sh` (and `ops/launchd/install.sh install all` if you want launchd).
+
+## Windows VPS (PRD Phase 9 preparation)
+
+The same code runs on a Windows VPS with `MT5_BRIDGE=native` (in-process MetaTrader5, no Wine bridge):
+[docs/vps-windows.md](docs/vps-windows.md) is the runbook and `scripts/windows/*.ps1` the start/stop/status
+scripts. They were written on this Mac and not yet run on Windows; the Phase 2 checks (connection, read-only order
+check, owner-run smoke trade) must be repeated there before any trading mode.
+
 ## Study book: Neketrader guide to Forex
 
 `docs/Neketrader-guide-to-Forex.pdf` (about 175 pages, 43 chapters) is a self-contained course for an independent
@@ -130,6 +155,13 @@ Read-only connection check (balance, symbol names, specs):
 
 ```bash
 .venv/bin/python scripts/check_connection.py
+```
+
+Read-only order check (the terminal validates a minimum-size request and reports margin; nothing is sent). This is
+the only trade-family call a Claude session may run; `--attach-only` never logs in, it attaches to the terminal:
+
+```bash
+.venv/bin/python scripts/check_connection.py --attach-only --order-check EURUSD
 ```
 
 PRD Phase 2 gate, run by you: opens and closes one minimum-size **demo** trade, then watches reconnects while you quit
@@ -161,10 +193,17 @@ Engines compared by the lab (all share the live bot's sizing, risk guards and ex
 - The export is read-only. MT5's "Max bars in chart" (100,000 by default) caps how far back the terminal serves
   history; raise it in Tools → Options → Charts for multi-year exports.
 - `run_research` backtests every grid combination (`research/grids.py`), walk-forward tests each engine (12 m train /
-  3 m test), chooses the engine per symbol on out-of-sample results only, checks the untouched last 12 months once,
-  runs Monte Carlo and spread stress, and writes the PDF. `--write-config` enables the chosen engine per symbol in
-  `config/strategies/*.yaml` and sets max spreads in `config/risk.yaml`; `--save-db` also saves them as new config
-  versions and tells the running bot to reload.
+  3 m test), chooses the engine per symbol on out-of-sample results only, checks the last 12 months (holdout) as
+  validation, runs Monte Carlo and spread stress, and writes the PDF. Every backtest is cached in
+  `research/reports/lab_results.parquet`; `--from-results <file>` re-runs the analysis from the cache in seconds, so
+  decide on writing after reading the PDF. `--write-config` enables ONLY the symbols that pass (the other engines get
+  `symbols: []`), writes their per-symbol overrides and max spreads (never the limits, which are yours); `--save-db`
+  saves them as new config versions (your dashboard-edited limits survive), one FR-23 baseline run per live engine,
+  and tells the running bot to reload. `--quick` is a plumbing check (2 combinations) that touches nothing.
+  `research/holdout_looks.json` counts how often each holdout has been evaluated: after the first look it is
+  validation, not out-of-sample.
+- Enabling symbols by hand: `scripts/enable_strategy.py order_block XAUUSD --from-yaml --max-spread XAUUSD=300`
+  (a newly enabled symbol needs a max spread, your value; `--from-yaml` copies the lab's overrides).
 - News: the live bot uses Forex Factory's weekly calendar and archives every week it fetches to
   `research/data/news/forexfactory.csv`, which future backtests can use.
 - `research.run_backtest --synthetic --risk-pct 1.0` is a plumbing check on synthetic data (numbers mean nothing).
@@ -200,11 +239,12 @@ setup.
 | `bot/engine.py`, `bot/main.py` | The loop: commands, heartbeat (FR-7), fallbacks, strategies, management |
 | `bot/bus.py` | Redis keys, commands, acks, events (FR-15) |
 | `bot/alerts.py` | Telegram process + heartbeat watchdog (FR-24) |
+| `bot/liveness.py` | Heartbeat check used by `ops/supervise.sh` to restart a hung bot |
 | `db/` | SQLAlchemy models, Alembic migrations, repository (FR-14) |
 | `api/` | FastAPI: JWT login, REST, WebSocket, audit (FR-16 to FR-18) |
-| `dashboard/` | Streamlit: Live, Analytics, Journal, Settings, Backtest vs live (FR-19 to FR-23) |
+| `dashboard/` | Streamlit: Live, Analytics, Journal, Signals, Errors & modes, Settings, Backtest vs live (FR-19 to FR-23) |
 | `research/` | Export, window ranking, event-driven backtester, walk-forward, Monte Carlo, stress, `run_research` |
-| `scripts/` | `start/stop/status.sh`, `init_env.py`, `check_connection.py`, `smoke_trade.py` |
+| `scripts/` | `start/stop/status.sh`, `init_env.py`, `check_connection.py` (`--order-check`), `smoke_trade.py`, `enable_strategy.py`, `windows/*.ps1` |
 | `bridge/`, `ops/` | Wine bridge install/start; `supervise.sh`; launchd agents and their wrappers |
 
 The EA file bridge (`bridge/ea/README.md`) is a documented fallback only; the rpyc bridge works on this Mac.

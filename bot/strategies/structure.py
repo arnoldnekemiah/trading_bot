@@ -4,6 +4,7 @@ uses bars <= t (swing points count only once confirmed, k bars after the swing).
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,15 @@ from bot.config import parse_hhmm
 def minutes(hhmm: str) -> int:
     h, m = parse_hhmm(hhmm)
     return h * 60 + m
+
+
+def clock_minutes(ts: datetime | pd.DatetimeIndex, tz: str | None = None) -> int | np.ndarray:
+    """Minute of day on the clock of `tz` (UTC when None) for one aware datetime or a whole DatetimeIndex."""
+    if isinstance(ts, pd.DatetimeIndex):
+        idx = ts if tz is None else ts.tz_convert(tz)
+        return np.asarray(idx.hour * 60 + idx.minute)
+    t = ts if tz is None else ts.astimezone(ZoneInfo(tz))
+    return t.hour * 60 + t.minute
 
 
 def in_window(minute_of_day: np.ndarray | int, start: str, end: str) -> np.ndarray | bool:

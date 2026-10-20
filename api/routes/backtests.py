@@ -35,6 +35,13 @@ def compare_run(run_id: int, request: Request, kind: str = "live", config_versio
     if run is None:
         raise HTTPException(404, "backtest run not found")
     df = r.trades_frame(kind=kind, status="closed", start=since, limit=100_000)
+    if len(df):  # compare like with like: only the engine(s) and symbols the run backtested
+        strategies = [s for s in (run.strategy or "").split("+") if s and s != "none"]
+        symbols = (run.symbols or {}).get("symbols") or []
+        if strategies and "strategy" in df:
+            df = df[df["strategy"].isin(strategies)]
+        if symbols:
+            df = df[df["symbol"].isin(symbols)]
     if config_version is not None and len(df):
         df = df[df["config_version"] == config_version]
     starting = r.first_equity_since(since or datetime(1970, 1, 1, tzinfo=UTC)) if kind == "live" else None
