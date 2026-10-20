@@ -22,11 +22,13 @@ from bot.bus import EVENT_CHANNEL, HEARTBEAT_KEY, STATE_KEY, Bus, Command, Comma
 
 MODE_COMMANDS = {"off": "off", "watch": "watch", "approve": "approve", "auto": "auto"}
 # Every command HELP advertises must be registered here (tests check it): a missing entry is silently ignored.
-TELEGRAM_COMMANDS = ["status", "plan", "stop", "off", "watch", "approve", "auto", "closeall", "report", "help",
-                     "start"]
+TELEGRAM_COMMANDS = ["status", "plan", "trade", "stop", "off", "watch", "approve", "auto", "closeall", "report",
+                     "help", "start"]
 BLOCKED_ALERT_WINDOW_S = 900  # the same symbol/reason is reported at most once per 15 minutes
 HELP = ("/status - mode, equity, positions\n"
         "/plan - zones the bot is watching, with entry, SL, TP and size\n"
+        "/trade SYMBOL buy|sell [stop points] - one test trade through the bot's own pipeline (Approve: Yes/No "
+        "first; Auto: sent at once; Off/Watch: refused); 1R target, closes after 30 min\n"
         "/stop - stop trading now (mode Off; open trades keep their SL/TP)\n"
         "/stop close - stop and close every bot position\n"
         "/off /watch /approve /auto - change mode\n"
@@ -47,6 +49,20 @@ def parse_command(text: str, actor: str = "owner") -> Command | None:
         return Command(CommandType.CLOSE_ALL, {}, actor=actor, source="telegram")
     if word == "plan":
         return Command(CommandType.PLAN, {}, actor=actor, source="telegram")
+    if word == "trade":
+        args = text.strip().split()[1:]
+        if len(args) < 2 or args[1].lower() not in ("buy", "sell"):
+            return None  # usage is in HELP
+        points = None
+        if len(args) > 2:
+            try:
+                points = float(args[2])
+            except ValueError:
+                return None
+            if points <= 0:
+                return None
+        return Command(CommandType.MANUAL_TRADE, {"symbol": args[0].upper(), "side": args[1].lower(),
+                                                  "stop_points": points}, actor=actor, source="telegram")
     if word == "stop":
         args = [a.lower() for a in text.strip().split()[1:]]
         close = any(a in ("close", "all", "closeall") for a in args)

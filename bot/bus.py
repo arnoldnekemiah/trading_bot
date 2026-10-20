@@ -41,6 +41,7 @@ class CommandType(StrEnum):
     SET_SWITCH = "set_switch"  # args: strategy, symbol (optional), enabled
     RELOAD_CONFIG = "reload_config"
     PLAN = "plan"  # publish the trade plan (zones being watched) as a PLAN event
+    MANUAL_TRADE = "manual_trade"  # args: symbol, side, stop_points (optional): one owner-triggered test trade
     PING = "ping"
 
 

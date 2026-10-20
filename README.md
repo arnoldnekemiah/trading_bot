@@ -101,7 +101,20 @@ scripts/status.sh
    no signal yet (the XAUUSD engine produced about one trade a month in the holdout), spread above the cap, already
    traded that symbol today, news blackout, weekend rule, Algo Trading off, a risk setting missing.
 
-8. **Stop or pause**: `/stop` (mode Off, open trades keep their broker-side SL/TP), `/stop close` (also closes every
+8. **Test the whole path on demand** with one owner-triggered trade through the bot's own pipeline (risk checks,
+   sizing, SL/TP, journal, Telegram messages, reconciliation, a 30-minute time exit), on a symbol whose market is
+   open and that has a max spread in the risk config:
+
+```
+/trade EURUSD buy
+/trade BTCJPY sell 50000
+```
+
+   In Approve the request arrives with Yes/No like any signal; in Auto it is sent at once; Off and Watch refuse it.
+   The stop is the given number of points, else 0.25% of the price (at least 300 points and 3 spreads); the target
+   is 1R. The journal records it under the strategy `manual`.
+
+9. **Stop or pause**: `/stop` (mode Off, open trades keep their broker-side SL/TP), `/stop close` (also closes every
    bot position), `/closeall`, or `scripts/stop.sh`. A restart always comes back in Off.
 
 Keep the Mac on, on power and awake during the trading window (the bot holds a `caffeinate -dis` assertion while it
@@ -145,6 +158,8 @@ scripts/start.sh
   - `/status`, `/off /watch /approve /auto`, `/closeall`, `/report [days]` (performance PDF, default 7 days);
   - `/plan` - the trade plan: fresh order-block / supply-demand zones with planned entry, SL, TP and lots (chart
     attached). It is also sent on every switch to Watch/Approve/Auto, and a "new zone" message when one forms;
+  - `/trade SYMBOL buy|sell [stop points]` - one test trade through the bot's pipeline (Approve: Yes/No first;
+    Auto: sent at once; Off/Watch: refused);
   - approvals arrive with Yes/No buttons; alerts when the bot heartbeat goes stale.
 
 ## Performance reports (PDF)

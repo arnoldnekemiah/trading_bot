@@ -611,3 +611,58 @@ def test_news_calendar_follows_the_active_risk_config(env, risk_cfg_complete):
     assert fake.refreshed >= 1  # fetched between candles, not at signal time
     env.complete_risk(news={**risk_cfg_complete.news.model_dump(), "enabled": False})
     assert env.engine.news is None
+
+
+def test_manual_trade_in_auto_goes_through_the_whole_pipeline(env):
+    from bot.engine import MANUAL_MAGIC, MANUAL_STRATEGY
+
+    env.complete_risk()
+    assert not env.engine.handle_command(cmd("manual_trade", symbol="EURUSD", side="buy")).ok  # Off refuses
+    assert env.engine.handle_command(cmd("set_mode", mode="watch")).ok
+    ack = env.engine.handle_command(cmd("manual_trade", symbol="EURUSD", side="buy"))
+    assert not ack.ok and "mode is watch" in ack.message and env.broker.sent == []
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    ack = env.engine.handle_command(cmd("manual_trade", symbol="eurusd", side="buy", stop_points=200))
+    assert ack.ok and "filled" in ack.message, ack.message
+    (req,) = [r for r in env.broker.sent if r.action is OrderAction.OPEN]
+    assert req.magic == MANUAL_MAGIC and req.sl and req.tp
+    assert req.sl == pytest.approx(req.price - 200 * 0.00001, abs=1e-5)  # the owner's stop distance
+    assert req.tp == pytest.approx(req.price + 200 * 0.00001, abs=1e-5)  # 1R target
+    (trade,) = env.repo.open_trades("live")
+    assert trade.strategy == MANUAL_STRATEGY and trade.volume == req.volume and trade.risk_config_version == 2
+    (sig,) = [s for s in env.repo.signals() if s.strategy == MANUAL_STRATEGY]
+    assert sig.status == "filled" and "manual test trade" in sig.reason
+    for _ in range(8):  # time exit after 30 minutes (5-minute ticks); the reconciler must accept the manual magic
+        env.tick()
+        if not env.repo.open_trades("live"):
+            break
+    assert env.repo.open_trades("live") == [] and env.engine.modes.mode is Mode.AUTO
+    t = env.repo.get_trade(trade.id)
+    assert t.status == "closed" and t.close_reason in ("time", "sl", "tp")
+
+
+def test_manual_trade_in_approve_waits_for_yes(env):
+    from bot.engine import MANUAL_MAGIC
+
+    env.complete_risk()
+    assert env.engine.handle_command(cmd("set_mode", mode="approve")).ok
+    ack = env.engine.handle_command(cmd("manual_trade", symbol="EURUSD", side="sell"))
+    assert ack.ok and "pending" in ack.message
+    (pending,) = env.bus.pending_approvals()
+    assert pending["strategy"] == "manual" and pending["side"] == "sell" and env.broker.sent == []
+    assert env.engine.handle_command(cmd("approve", signal_id=pending["signal_id"])).ok
+    (req,) = [r for r in env.broker.sent if r.action is OrderAction.OPEN]
+    assert req.magic == MANUAL_MAGIC and req.side is Side.SELL and req.sl > req.price > req.tp
+
+
+def test_manual_trade_obeys_the_risk_guards(env, risk_cfg_complete):
+    data = risk_cfg_complete.model_dump()
+    data["symbols"]["GBPUSD"]["max_spread_points"] = None  # no cap for GBPUSD
+    env.repo.save_config("risk", data, "owner")
+    env.engine.load_configs()
+    env.engine.handle_command(cmd("set_switch", strategy="quiet_range", symbol="GBPUSD", enabled=False))
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    ack = env.engine.handle_command(cmd("manual_trade", symbol="GBPUSD", side="buy"))
+    assert not ack.ok and "max_spread_points" in ack.message and env.broker.sent == []
+    ack = env.engine.handle_command(cmd("manual_trade", symbol="NOPE", side="buy"))
+    assert not ack.ok and "NOPE" in ack.message

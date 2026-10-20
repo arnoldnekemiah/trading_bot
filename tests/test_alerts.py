@@ -121,3 +121,16 @@ def test_blocked_signal_alert_only_in_approve_auto_and_throttled():
     assert svc._dupe("text two", key="blocked:XAUUSD:spread", window_s=900) is True  # same key inside the window
     assert svc._dupe("text one", key="blocked:GBPUSD:spread", window_s=900) is False
     assert svc._dupe("plain") is False and svc._dupe("plain") is True  # exact-text dedupe still works
+
+
+def test_trade_command_parsing():
+    c = parse_command("/trade eurusd BUY", actor="telegram:arnold")
+    assert c.type is CommandType.MANUAL_TRADE and c.source == "telegram"
+    assert c.args == {"symbol": "EURUSD", "side": "buy", "stop_points": None}
+    assert parse_command("/trade BTCJPY sell 50000").args["stop_points"] == 50000.0
+    assert parse_command("/trade EURUSD") is None  # usage -> HELP
+    assert parse_command("/trade EURUSD long") is None
+    assert parse_command("/trade EURUSD buy abc") is None and parse_command("/trade EURUSD buy -5") is None
+    from bot.alerts import HELP, TELEGRAM_COMMANDS
+
+    assert "trade" in TELEGRAM_COMMANDS and "/trade SYMBOL buy|sell" in HELP

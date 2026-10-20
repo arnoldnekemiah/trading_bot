@@ -7,6 +7,7 @@ expire approvals -> equity snapshot -> publish state.
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from collections.abc import Callable
@@ -50,6 +51,13 @@ from bot.risk import (
     spread_points,
 )
 from bot.strategies import STRATEGIES, MarketData, Strategy
+
+# Owner-triggered test trade (Telegram /trade): a Signal like any other, so it passes the same risk checks, sizing,
+# SL/TP rules, approval flow, journal, Telegram messages and reconciliation as a strategy signal.
+MANUAL_STRATEGY = "manual"
+MANUAL_MAGIC = 260199
+MANUAL_STOP_PCT = 0.25  # stop distance as % of price when the owner gives no points (clears spreads and noise)
+MANUAL_HOLD_MINUTES = 30  # time exit, so a test never lingers
 
 
 @dataclass
@@ -105,7 +113,7 @@ class Engine:
         for name in self.strategies:
             _, data = self.repo.seed_config(name, load_strategy_config(name, self.settings.config_dir).model_dump())
             self.strat_cfgs[name] = validate_config(name, data)  # type: ignore[assignment]
-        self.reconciler.magics = {c.magic for c in self.strat_cfgs.values()}
+        self.reconciler.magics = {c.magic for c in self.strat_cfgs.values()} | {MANUAL_MAGIC}
         self.news = self._news_source if self.risk_cfg.news.enabled else None  # the active (DB) risk config decides
         if hasattr(self.news, "use_feed"):
             self.news.use_feed = self.risk_cfg.news.feed
@@ -120,7 +128,11 @@ class Engine:
 
     @property
     def magics(self) -> dict[int, str]:
-        return {c.magic: n for n, c in self.strat_cfgs.items()}
+        return {**{c.magic: n for n, c in self.strat_cfgs.items()}, MANUAL_MAGIC: MANUAL_STRATEGY}
+
+    def _magic_for(self, strategy: str) -> int:
+        cfg = self.strat_cfgs.get(strategy)
+        return cfg.magic if cfg is not None else MANUAL_MAGIC
 
     def enabled_symbols(self) -> list[str]:
         out = []
@@ -379,12 +391,14 @@ class Engine:
                 if decision.signal is not None:
                     self.handle_signal(decision.signal, cfg, bars)
 
-    def handle_signal(self, signal: Signal, cfg: StrategyConfig, bars: pd.DataFrame | None = None) -> None:
+    def handle_signal(self, signal: Signal, cfg: StrategyConfig | None = None,
+                      bars: pd.DataFrame | None = None) -> None:
         mode = self.modes.mode
         now = self.now()
         spec, tick = self.client.spec(signal.symbol), self.client.tick(signal.symbol)
         self.repo.add_signal(signal, mode.value, "new")
-        chart = chart_from_bars(bars, cfg.timeframe) if bars is not None and len(bars) else None
+        chart = chart_from_bars(bars, cfg.timeframe if cfg else signal.timeframe) if bars is not None and len(bars) \
+            else None
         if chart is not None:  # shown with the approval request and the "trade opened" message
             self._charts[signal.id] = chart
             while len(self._charts) > 50:
@@ -429,7 +443,46 @@ class Engine:
                                                                 "risk": decision.reason, "expires_in": ttl,
                                                                 "chart": chart})
             return
-        self.execute(signal, decision.volume, cfg.magic, actor="bot")
+        self.execute(signal, decision.volume, self._magic_for(signal.strategy), actor="bot")
+
+    # ------------------------------------------------------------------ owner-triggered test trade
+
+    def manual_signal(self, symbol: str, side: Side, stop_points: float | None, actor: str) -> Signal:
+        """A minimum-fuss signal at the current price: stop `stop_points` away, else max(300 points,
+        2 x stops_level + 50, 3 x spread, MANUAL_STOP_PCT of price); target 1R; time exit MANUAL_HOLD_MINUTES."""
+        spec, tick = self.client.spec(symbol), self.client.tick(symbol)
+        entry = tick.price_for(side)
+        spread_pts = (tick.ask - tick.bid) / spec.point
+        pts = stop_points or max(300, spec.stops_level * 2 + 50, math.ceil(3 * spread_pts),
+                                 math.ceil(entry * MANUAL_STOP_PCT / 100 / spec.point))
+        dist = pts * spec.point
+        now = self.now()
+        sl, tp = spec.round_price(entry - side.sign * dist), spec.round_price(entry + side.sign * dist)
+        why = f"manual test trade by {actor}: {pts:g}-point stop, 1R target, {MANUAL_HOLD_MINUTES} min time exit"
+        return Signal(MANUAL_STRATEGY, symbol, side, spec.round_price(entry), sl, tp, why, now,
+                      now + timedelta(minutes=MANUAL_HOLD_MINUTES), 0, created_at=tick.time)
+
+    def manual_trade(self, symbol: str, side: str, stop_points: float | None, actor: str) -> tuple[bool, str]:
+        """Telegram /trade: one test trade through the normal pipeline. Approve mode asks Yes/No, Auto sends it;
+        Off and Watch refuse (the owner's mode decides whether orders may be placed at all)."""
+        if not self.client.connected:
+            return False, "MT5 not connected"
+        if not self.modes.places_orders:
+            return False, f"mode is {self.modes.mode.value}: switch to Approve (asks Yes/No) or Auto first"
+        symbol = symbol.upper()
+        try:
+            sig = self.manual_signal(symbol, Side(side.lower()), stop_points, actor)
+        except (ValueError, KeyError, AdapterError) as e:
+            return False, f"cannot build a {side} on {symbol}: {e}"
+        self.handle_signal(sig)
+        row = self.repo.get_signal(sig.id)
+        status, why = (row.status, row.status_reason or "") if row else ("?", "")
+        head = f"{sig.side.value.upper()} {symbol} @ {sig.entry} sl {sig.sl} tp {sig.tp}: {status}"
+        if status == "pending":
+            return True, head + " (answer the Yes/No message)"
+        if status == "filled":
+            return True, head + f" ({why}); it closes at SL, TP or after {MANUAL_HOLD_MINUTES} min"
+        return False, head + (f" ({why})" if why else "")
 
     def _signal_blocked(self, signal: Signal, event: dict, reason: str) -> None:
         """A signal the bot refused in Approve/Auto: DB status, WARNING log and an event the owner can see."""
@@ -645,8 +698,7 @@ class Engine:
                 self.modes.force_off(decision.reason)
             return False, decision.reason
         self.repo.set_signal_status(signal_id, "approved", decided_by=actor)
-        magic = self.strat_cfgs[signal.strategy].magic
-        ok = self.execute(live, decision.volume, magic, actor)
+        ok = self.execute(live, decision.volume, self._magic_for(signal.strategy), actor)
         self.bus.publish_event(EventType.APPROVAL_RESOLVED,
                                {"signal_id": signal_id, "result": "sent" if ok else "failed", "by": actor})
         return ok, "order sent" if ok else "order failed (see errors)"
@@ -732,6 +784,9 @@ class Engine:
                 return True, "no zone engine (order block / supply-demand) is enabled"
             n = sum(len(i["zones"]) for i in items)
             return True, f"{n} fresh zone(s) on {len(items)} symbol(s); plan follows"
+        if cmd.type is CommandType.MANUAL_TRADE:
+            return self.manual_trade(str(a.get("symbol", "")), str(a.get("side", "")), a.get("stop_points"),
+                                     cmd.actor)
         if cmd.type is CommandType.PING:
             return True, "pong"
         return False, f"unknown command {cmd.type}"
