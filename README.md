@@ -1,7 +1,7 @@
 # MT5 trading bot (Exness demo, macOS)
 
-A Python bot that runs one quiet-range strategy on forex majors and BTCUSD against an Exness MT5 **demo** account,
-controlled from a Streamlit dashboard and Telegram. Spec: [docs/PRD.md](docs/PRD.md) · research results:
+A Python bot with plug-in strategy engines (the research lab currently enables one: an Asian-range breakout on
+XAUUSD) trading an Exness MT5 **demo** account, controlled from a Streamlit dashboard and Telegram. Spec: [docs/PRD.md](docs/PRD.md) · research results:
 [docs/research-report.md](docs/research-report.md) · rules for Claude Code: [CLAUDE.md](CLAUDE.md).
 
 ```
@@ -24,42 +24,96 @@ MT5 for Mac (Wine) ── Windows Python 3.11 + MetaTrader5 ── rpyc 127.0.0.
 | `.env` | created: bridge `mt5linux`, demo login + server, generated DB password, JWT secret and dashboard password (`OWNER_PASSWORD`) |
 | Docker: Postgres 5433, Redis 6380, API 8000, dashboard 8501 | running (`restart: unless-stopped`) |
 | Exness history 2023-01 → 2026-10 (M1 + M5, 4 symbols) | exported to `research/data/` |
-| Research (windows, walk-forward, holdout, Monte Carlo, stress) | done: **does NOT meet the PRD success criteria** (see below); best parameters in `config/strategies/quiet_range.yaml` for Watch-mode comparison |
-| Risk limits (your choice) | 0.5% per trade, 2% daily loss, 10% max drawdown, 1 trade per symbol, 4 total; per-symbol max spreads from the research |
-| Bridge + bot | running under `ops/supervise.sh` (restarts either if it exits); bot in **Off**, connected to the demo account |
+| Research (4 engines x 4 symbols, walk-forward, holdout, Monte Carlo, stress; 2026-10-20) | done: only `session_breakout` on XAUUSD holds up out of sample and is enabled; every other engine is off (verdict below) |
+| Risk limits (your choice) | 0.5% per trade, 2% daily loss, 10% max drawdown, 1 trade per symbol, 4 total; max spreads XAUUSD 300, GBPUSD 18, EURUSD 15, USDJPY 17, BTCUSD 7704 points; 60 s connection grace |
+| Bridge + bot | running under `ops/supervise.sh` (restarts either if it exits, restarts a hung bot); the bot boots in **Off** |
 
 ## What is left for you
 
-1. **Credentials in `.env`** (lines marked `<-- FILL IN`):
-   - `MT5_PASSWORD`: your demo trading password (optional while MT5 stays logged in: the bot attaches to the
-     terminal's session and only uses the password if the terminal is on another account).
-   - `OWNER_PASSWORD`: already generated; change it if you like (it is your dashboard login, user `owner`).
-   - Telegram (optional): create a bot with @BotFather, put its token in `TELEGRAM_TOKEN`, send the bot any
-     message, then run `.venv/bin/python -m bot.alerts --find-chat-id` (writes `TELEGRAM_CHAT_ID`).
-2. **In MT5**, click the **Algo Trading** button (green). Without it the bot refuses Approve/Auto.
-3. Start or restart everything:
+- **Credentials in `.env`** (lines marked `<-- FILL IN`): `MT5_PASSWORD` (optional while MT5 stays logged in: the bot
+  attaches to the terminal's session), `OWNER_PASSWORD` (dashboard login, user `owner`), and Telegram
+  (`TELEGRAM_TOKEN` from @BotFather, then `.venv/bin/python -m bot.alerts --find-chat-id` writes `TELEGRAM_CHAT_ID`).
+- The steps below: prove the order path once, run Watch, then Approve, then Auto.
+
+## Run the bot and let it trade
+
+The bot only ever trades signals from an engine that is enabled for a symbol, inside that engine's session, and
+only in Approve or Auto. There is no "trade now" command: you choose the mode, the engine chooses the trades, and
+every order carries SL and TP at the broker.
+
+1. **Start everything** (Docker services, MT5, bridge, bot) and check it:
 
 ```bash
 scripts/start.sh
+scripts/status.sh
 ```
 
-4. **PRD Phase 2 gate** (once, after any bridge change): the read-only order check, then the smoke trade that opens
-   and closes 0.01 lots on the demo account:
+   `status.sh` must show MT5 running, the bridge listening, the bot online with MT5 connected, `postgres: ok` and no
+   `risk settings missing`. The bot always boots in **Off**.
+
+2. **In MT5**: logged in to the demo account, **Algo Trading** button green. Without it the bot refuses Approve/Auto.
+
+3. **Prove the order path once** (and again after any bridge or MetaTrader5 change): the read-only order check, then
+   the smoke trade that opens and closes 0.01 lots on the demo account. Run it with the bot in Off (the bot reports
+   the smoke position as "manual"), on a symbol whose market is open (forex: Sunday 22:00 to Friday 21:00 UTC;
+   crypto symbols all week):
 
 ```bash
 .venv/bin/python scripts/check_connection.py --attach-only --order-check EURUSD
 .venv/bin/python scripts/smoke_trade.py --symbol EURUSD
 ```
 
-Then open http://127.0.0.1:8501, log in as `owner`, and switch to **Watch** (paper signals). The **Signals** page
-shows every signal with what the bot did with it and why; **Errors & modes** shows every fall-back to Off.
+   Expect `order_check OK`, then `open: OrderOutcome(ok=True, retcode=10009 ...)`, `close: ...ok=True` and
+   `Smoke trade OK`.
 
-**Research verdict (read before leaving Watch):** on Exness Standard-account data 2023-01 → 2026-10, the baseline
-quiet-range engine loses money in-sample, walk-forward out-of-sample and in the untouched 12-month holdout for all four
-symbols (holdout portfolio profit factor 0.38; best in-sample R profit factor per symbol 0.56-0.82 across 256
-parameter sets). The PRD gate for Phase 5 is therefore not met: keep the bot in Watch to compare paper signals with the
-backtest, and treat Approve/Auto as unproven. Ideas worth testing next are in the report (different windows, a
-Raw/Zero account with tighter spreads, trend/breakout engine). Full details:
+4. **Know what is enabled and when it trades.** After the 2026-10-20 lab only `session_breakout` on **XAUUSD** is
+   enabled: the Asian range until 08:00 London time, an entry on the first close beyond it until 09:00 London, an ATR
+   stop, a 1.5R target, a time exit at 16:00 London, at most one trade per symbol per day. Every other engine has
+   `symbols: []`. The dashboard **Settings** page shows the active config versions. To enable or disable a symbol by
+   hand (your decision; `--from-yaml` copies the lab's parameters from `config/strategies/<engine>.yaml`):
+
+```bash
+.venv/bin/python scripts/enable_strategy.py session_breakout XAUUSD --from-yaml --max-spread XAUUSD=300
+.venv/bin/python scripts/enable_strategy.py order_block --off
+```
+
+   A newly enabled symbol needs a max spread (points) in the risk config or the bot refuses Approve/Auto; the
+   research report suggests one per symbol. The running bot reloads the new version at once.
+
+5. **Choose the mode** on the dashboard Live page (http://127.0.0.1:8501, user `owner`) or in Telegram:
+   - `/watch`: analyses every closed candle and records paper trades, sends no orders. Run this first for a few
+     sessions and compare on the **Backtest vs live** page.
+   - `/approve`: every signal arrives on Telegram and the Live page with Yes/No buttons and a 5-minute window
+     (`approval_timeout_seconds`). On Yes the bot re-checks the price (`max_entry_drift_r`), sizes the order at the
+     price of now with the signal's SL/TP, and sends it.
+   - `/auto`: signals are sent without asking, within the risk limits.
+   On every switch, config reload and reconnect the bot re-checks Algo Trading and the risk settings and falls back
+   to Off, with the reason, when they lapse.
+
+6. **Sizing and limits** live in `config/risk.yaml`; the active version is the one in the database (edit it on
+   Settings, every save is a new version). Lots come from 0.5% of equity over the SL distance; 2% daily loss and 10%
+   drawdown force Off; max 1 open trade per symbol and 4 in total; per-symbol max spread; news blackout 30 minutes
+   around high-impact events; forex weekend rule; no crypto entries held over rollover.
+
+7. **When "nothing trades"**, read the dashboard **Signals** page (every signal with its status and reason: paper,
+   blocked, pending, expired, failed, filled), **Errors & modes** (every fall-back to Off with its reason) or
+   `scripts/status.sh` (last signal, last error, last mode change). The usual reasons: outside the engine's session,
+   no signal yet (the XAUUSD engine produced about one trade a month in the holdout), spread above the cap, already
+   traded that symbol today, news blackout, weekend rule, Algo Trading off, a risk setting missing.
+
+8. **Stop or pause**: `/stop` (mode Off, open trades keep their broker-side SL/TP), `/stop close` (also closes every
+   bot position), `/closeall`, or `scripts/stop.sh`. A restart always comes back in Off.
+
+Keep the Mac on, on power and awake during the trading window (the bot holds a `caffeinate -dis` assertion while it
+runs) and MT5 open and logged in. A lost MT5 link keeps your mode for 60 s (`connection_grace_seconds`), then the bot
+falls back to Off and tells you.
+
+**Research verdict (2026-10-20 lab, 4,160 backtests):** on Exness Standard-account data 2023-01 → 2026-10, only
+XAUUSD holds up out of sample, with the session-breakout engine on the London clock (walk-forward 109 trades,
+profit factor 1.10, +5.8R; holdout 12 trades, +10.4R), and the PRD criteria pass on it alone. GBPUSD, EURUSD and
+USDJPY are negative out of sample with every engine and are off; the quiet-range baseline loses everywhere. The
+evidence is thin (three of six walk-forward folds negative, twelve holdout trades): treat it as a forward-test
+configuration, run Watch first and compare on the Backtest vs live page. Full details:
 [docs/research-report.md](docs/research-report.md).
 
 ## Everyday commands
@@ -107,8 +161,8 @@ session and weekday, the trade list, and (for live reports) the paper trades fro
 
 Keep in mind (macOS):
 
-- MT5 must be open and logged in, and the Mac on and on power, during the trading windows (see the report; several are
-  around 22:00-23:59 and 03:30-05:30 UTC). The bot holds a `caffeinate -is` assertion while it runs.
+- MT5 must be open and logged in, and the Mac on and on power, during the trading window (XAUUSD: 08:00-16:00
+  London time). The bot holds a `caffeinate -dis` assertion while it runs.
 - Quitting MT5 kills every Wine process, including the bridge; the supervisor restarts the bridge once MT5 is back.
 - Docker Desktop should start at login (Docker Desktop → Settings → General) so the database is there for the bot.
 
