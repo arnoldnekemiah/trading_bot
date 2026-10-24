@@ -8,7 +8,7 @@ import pytest
 from dotenv import dotenv_values
 
 from bot.bus import Bus
-from bot.main import wait_for_services
+from bot.main import head_revision, wait_for_services
 from db.repo import Repo
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +65,9 @@ def test_wait_for_services(tmp_path):
     with repo.engine.begin() as c:
         c.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32))")
         c.exec_driver_sql("INSERT INTO alembic_version VALUES ('0001')")
+    assert wait_for_services(repo, bus, max_wait_s=5, sleep=sleeps.append) is False  # schema behind the code
+    with repo.engine.begin() as c:
+        c.exec_driver_sql(f"UPDATE alembic_version SET version_num = '{head_revision()}'")
     assert wait_for_services(repo, bus, max_wait_s=5, sleep=sleeps.append) is True
 
 

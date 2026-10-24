@@ -239,6 +239,7 @@ class Signal:
     timeframe: str = "M5"
     created_at: datetime = field(default_factory=utcnow)
     id: str = field(default_factory=new_id)
+    published_id: str | None = None  # the central signal an account's executor received it as (multi-account)
 
     @property
     def risk_distance(self) -> float:

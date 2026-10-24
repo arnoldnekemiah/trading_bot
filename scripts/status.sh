@@ -47,7 +47,7 @@ try:
     if not repo.ping():
         print("  postgres: NOT reachable (docker compose up -d)")
     elif not schema_ready(repo):
-        print("  postgres: reachable, schema NOT migrated (the api container runs alembic upgrade head)")
+        print("  postgres: reachable, schema NOT at the latest migration (.venv/bin/alembic upgrade head)")
     else:
         print("  postgres: ok")
         mc = repo.mode_changes(1)

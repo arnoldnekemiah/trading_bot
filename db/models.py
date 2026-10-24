@@ -1,4 +1,7 @@
-"""PostgreSQL schema (FR-14). All timestamps are timezone-aware UTC (NFR-8)."""
+"""PostgreSQL schema (FR-14). All timestamps are timezone-aware UTC (NFR-8).
+
+Multi-account: every per-account row carries `account_id` (account 1 = the owner's own account, also used by the
+single-owner setup). Strategy/risk configs, published signals and backtests are global."""
 
 from __future__ import annotations
 
@@ -37,10 +40,69 @@ class Base(DeclarativeBase):
     type_annotation_map = {datetime: UTCDateTime(), dict: JSONType}
 
 
+class UserRow(Base):
+    """A dashboard/Telegram user. The .env owner login is the bootstrap admin and needs no row."""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    email: Mapped[str] = mapped_column(sa.String(200), unique=True)
+    name: Mapped[str | None] = mapped_column(sa.String(80))
+    password_hash: Mapped[str | None] = mapped_column(sa.Text)  # argon2; None until the invite is accepted
+    role: Mapped[str] = mapped_column(sa.String(10), default="client")  # admin | client
+    status: Mapped[str] = mapped_column(sa.String(10), default="invited", index=True)  # invited | active | suspended
+    access_until: Mapped[datetime | None]  # access ends at this time (None = no end date)
+    telegram_chat_id: Mapped[int | None] = mapped_column(sa.BigInteger, unique=True)
+    link_code: Mapped[str | None] = mapped_column(sa.String(40), unique=True)  # one-time Telegram/invite code
+
+
+class AccountRow(Base):
+    """One MT5 trading account, executed by its own terminal + executor process on a trading node."""
+
+    __tablename__ = "accounts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    user_id: Mapped[int | None] = mapped_column(sa.ForeignKey("users.id"), index=True)  # None = the owner
+    label: Mapped[str] = mapped_column(sa.String(80))
+    broker: Mapped[str] = mapped_column(sa.String(20), default="exness")
+    mt5_login: Mapped[int | None] = mapped_column(sa.BigInteger)
+    mt5_server: Mapped[str | None] = mapped_column(sa.String(80))
+    secret_ref: Mapped[str | None] = mapped_column(sa.String(200))  # where the MT5 password lives (never the value)
+    node: Mapped[str] = mapped_column(sa.String(40), default="local")
+    status: Mapped[str] = mapped_column(sa.String(10), default="pending", index=True)  # pending | active | suspended
+    risk_pct: Mapped[float | None]  # client's risk per trade; capped by the active risk config (None = that value)
+    allow_live: Mapped[bool] = mapped_column(default=False)  # non-demo accounts refused unless set by the admin
+    close_on_suspend: Mapped[bool] = mapped_column(default=False)
+
+
+class PublishedSignalRow(Base):
+    """A signal from the central signal engine; each account's executor turns it into its own SignalRow."""
+
+    __tablename__ = "published_signals"
+
+    id: Mapped[str] = mapped_column(sa.String(16), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
+    strategy: Mapped[str] = mapped_column(sa.String(40))
+    config_version: Mapped[int]
+    symbol: Mapped[str] = mapped_column(sa.String(20), index=True)
+    timeframe: Mapped[str] = mapped_column(sa.String(4))
+    bar_time: Mapped[datetime]
+    side: Mapped[str] = mapped_column(sa.String(4))
+    entry: Mapped[float]
+    sl: Mapped[float]
+    tp: Mapped[float]
+    reason: Mapped[str] = mapped_column(sa.Text)
+    expires_at: Mapped[datetime | None]
+
+
 class SignalRow(Base):
     __tablename__ = "signals"
 
     id: Mapped[str] = mapped_column(sa.String(16), primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(sa.ForeignKey("accounts.id"), index=True)
+    published_id: Mapped[str | None] = mapped_column(sa.String(16), index=True)  # central signal it came from
     created_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
     strategy: Mapped[str] = mapped_column(sa.String(40))
     config_version: Mapped[int]
@@ -65,6 +127,7 @@ class OrderRow(Base):
     __tablename__ = "orders"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(sa.ForeignKey("accounts.id"), index=True)
     created_at: Mapped[datetime] = mapped_column(default=utcnow, index=True)
     signal_id: Mapped[str | None] = mapped_column(sa.ForeignKey("signals.id"), index=True)
     action: Mapped[str] = mapped_column(sa.String(8))  # open | close | modify
@@ -89,6 +152,7 @@ class TradeRow(Base):
     __tablename__ = "trades"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(sa.ForeignKey("accounts.id"), index=True)
     kind: Mapped[str] = mapped_column(sa.String(5), index=True)  # live | paper
     signal_id: Mapped[str | None] = mapped_column(sa.ForeignKey("signals.id"), index=True)
     strategy: Mapped[str] = mapped_column(sa.String(40))
@@ -123,6 +187,7 @@ class EquitySnapshotRow(Base):
     __tablename__ = "equity_snapshots"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(sa.ForeignKey("accounts.id"), index=True)
     time: Mapped[datetime] = mapped_column(default=utcnow, index=True)
     balance: Mapped[float]
     equity: Mapped[float]
@@ -149,6 +214,7 @@ class ModeChangeRow(Base):
     __tablename__ = "mode_changes"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(sa.ForeignKey("accounts.id"), index=True)
     time: Mapped[datetime] = mapped_column(default=utcnow, index=True)
     from_mode: Mapped[str] = mapped_column(sa.String(10))
     to_mode: Mapped[str] = mapped_column(sa.String(10))
@@ -161,6 +227,7 @@ class AuditRow(Base):
     __tablename__ = "audit_log"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(sa.ForeignKey("accounts.id"), index=True)
     time: Mapped[datetime] = mapped_column(default=utcnow, index=True)
     actor: Mapped[str] = mapped_column(sa.String(40))
     source: Mapped[str] = mapped_column(sa.String(20))
@@ -172,6 +239,7 @@ class ErrorRow(Base):
     __tablename__ = "errors"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int | None] = mapped_column(sa.ForeignKey("accounts.id"), index=True)
     time: Mapped[datetime] = mapped_column(default=utcnow, index=True)
     component: Mapped[str] = mapped_column(sa.String(40))
     message: Mapped[str] = mapped_column(sa.Text)

@@ -11,7 +11,11 @@ Product spec and workplan: `docs/PRD.md` (FR-x / NFR-x ids). Setup state and run
 
 ## Architecture rules
 - Only files under `bot/adapters/` import `MetaTrader5` or `rpyc`. Everything else uses `bot/mt5_client.py` and the types in `bot/domain.py`, so tests run on the mock adapter.
-- Only the bot process talks to MT5. API, dashboard and Telegram use Postgres/Redis and send commands on the Redis bus (`bot/bus.py`).
+- Only bot processes talk to MT5 (`ROLE=single` bot, `ROLE=signal` signal engine, `ROLE=executor` executors). API, dashboard
+  and Telegram use Postgres/Redis and send commands on the Redis bus (`bot/bus.py`).
+- Multi-account (PRD FR-25 to FR-31): per-account data goes through `Repo.for_account(n)` / `Bus.for_account(n)`; never
+  read or change another account's rows. The signal engine places no orders and never touches per-account data.
+  Account 1 is the owner's. Claude places no orders on any account, the owner's or a client's.
 - The bot is the only writer of the mode key. Every mode change writes `mode_changes` + `audit_log`.
 - Strategy, sizing, exit resolution and metrics are shared by live and backtest: `bot/strategies/`, `bot/risk.py`, `bot/fills.py`, `bot/analytics/metrics.py`. Do not fork them in `research/`.
 - Timestamps are UTC (tz-aware) everywhere. Config changes create a new version; never overwrite.

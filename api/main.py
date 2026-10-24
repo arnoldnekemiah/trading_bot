@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from api.auth import check_owner_password, create_token, decode_token, owner_login_configured
 from api.deps import audit
 from api.routes import backtests, configs, control, read
-from bot.bus import EVENT_CHANNEL, STATE_KEY, Bus
+from bot.bus import Bus
 from bot.config import Settings, get_settings
 from db.repo import Repo
 
@@ -68,7 +68,8 @@ def create_app(settings: Settings | None = None, repo: Repo | None = None, bus: 
         await websocket.accept()
         r = app.state.aredis_factory()
         ps = r.pubsub()
-        await ps.subscribe(EVENT_CHANNEL)
+        bus: Bus = app.state.bus
+        await ps.subscribe(bus.event_channel)
         last_state = 0.0
         try:
             while True:
@@ -77,14 +78,14 @@ def create_app(settings: Settings | None = None, repo: Repo | None = None, bus: 
                     await websocket.send_text(msg["data"])
                 if time.time() - last_state >= 2:
                     last_state = time.time()
-                    raw = await r.get(STATE_KEY)
+                    raw = await r.get(bus.state_key)
                     payload = {"type": "state_full", "data": json.loads(raw) if raw else None}
                     await websocket.send_text(json.dumps(payload))
                 await asyncio.sleep(0)
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:
-            await ps.unsubscribe(EVENT_CHANNEL)
+            await ps.unsubscribe(bus.event_channel)
             await r.aclose()
 
     return app

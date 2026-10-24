@@ -33,6 +33,12 @@ class Settings(BaseSettings):
     mt5_server_utc_offset_hours: float | None = None  # None = detect from tick times
     allow_live: bool = False
 
+    # multi-account: single = today's one-owner bot (strategies + execution on account 1); signal = the central
+    # signal engine (publishes, never trades); executor = one client account trading the published signals
+    role: Literal["single", "signal", "executor"] = "single"
+    account_id: int = 1
+    feed_max_age_s: float = 90.0  # an executor ignores published signals older than this (price has moved on)
+
     database_url: str = "postgresql+psycopg://bot:change-me@localhost:5433/trading"
     redis_url: str = "redis://localhost:6380/0"
 

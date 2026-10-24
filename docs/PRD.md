@@ -184,6 +184,29 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 - FR-24 Trade opened/closed, approval requests, mode changes, limit breaches, errors, daily summary; accepts the control
   commands listed under Bot control.
 
+**Multi-account product (hosted for clients; plan approved 2026-10-24)**
+
+- FR-25 Per-account data: every signal, order, trade, equity snapshot, mode change, audit and error row carries
+  `account_id`; `Repo.for_account(n)` and `Bus.for_account(n)` scope reads, writes, keys and channels to one account.
+  Account 1 is the owner's and keeps the original `bot:` Redis names, so the single-owner setup (`ROLE=single`) is
+  unchanged.
+- FR-26 Central signal engine (`ROLE=signal`): runs the enabled strategies on the owner's data terminal and publishes
+  each signal once (Redis stream `signals:published` + `published_signals` table). Off publishes nothing, Watch
+  publishes; it has no trading modes, places no orders and never touches per-account data.
+- FR-27 Executors (`ROLE=executor`, one process and one MT5 terminal per account): read the feed with their own cursor
+  (no replays; signals older than `FEED_MAX_AGE_S` skipped), trade each signal in the account's own mode (Approve asks
+  Yes/No, Auto sends), sized by the account's equity at the client's risk % capped by the owner's risk config. Only
+  `active` accounts run; non-demo accounts need both `ALLOW_LIVE` on the node and `allow_live` on the account.
+- FR-28 Access control: users (admin, client) with invite, activate, suspend and `access_until`; a client's token
+  reaches only its own accounts; the `.env` owner login is the bootstrap admin.
+- FR-29 Client experience: client dashboard (connect MT5, mode, risk %, approvals, trades, reports) and Telegram linked
+  per user (one bot, many chats; plans, signals and Yes/No approvals per account). MT5 passwords go to the secret
+  store only, never to the database, logs or API responses.
+- FR-30 Trading node: a node agent starts, stops and restarts one portable MT5 terminal + executor per active account
+  and stops suspended or expired ones (Off first; positions keep broker SL/TP).
+- FR-31 AWS deployment: Linux services box (Postgres, Redis, API, dashboard, Telegram, TLS) and Windows trading
+  node(s); MT5 passwords in Secrets Manager; backups and heartbeat monitoring.
+
 ## Non-functional requirements
 
 The bot must fail safe: any failure leaves it in Off with positions protected by their broker-side SL and TP.
@@ -232,8 +255,10 @@ virtual machine and no hosting cost; a Windows VPS arrives only with real money 
 9. **VPS and small live account** — move to a Windows VPS (or Exness's free VPS if eligible); the bot switches from the
    Mac bridge to the native `MetaTrader5` package by changing one setting in `.env`; go live at minimum size.
    Gate: live results consistent with demo.
-10. **Product track (only if selling)** — MQL5 EA port (reusing the Phase 2 fallback EA if built), licence keys, set
-    files, verified Myfxbook accounts, legal review.
+10. **Product track (multi-client, hosted)** — chosen 2026-10-24: one central signal engine, one hosted MT5
+    terminal + executor per client account on an AWS Windows node, admin and client dashboards, Telegram per user,
+    Exness only (FR-25 to FR-31). Testers on demo first; paying or live clients only after legal review (licensing,
+    client terms, broker terms) and a live track record.
 11. **Scale** — Next.js dashboard, more engines and symbols, portfolio-level risk.
 
 Fallback if neither bridge works reliably: the Parallels Windows VM setup (Pro edition for Docker), with no change to

@@ -1,7 +1,13 @@
-"""Database access shared by the bot, API and research. Returns ORM rows (detached, readable) or dicts."""
+"""Database access shared by the bot, API and research. Returns ORM rows (detached, readable) or dicts.
+
+`Repo(url)` sees every account (admin views, research, the central signal engine). `repo.for_account(n)` is a view
+on the same connection pool that stamps every per-account write with `account_id = n` and filters every
+per-account read to it, so one account's executor or client can never read or change another account's rows.
+Strategy/risk configs, published signals and backtests are global."""
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
@@ -14,6 +20,7 @@ from sqlalchemy.pool import StaticPool
 
 from bot.domain import Signal, utcnow
 from db.models import (
+    AccountRow,
     AuditRow,
     BacktestRunRow,
     BacktestTradeRow,
@@ -22,6 +29,7 @@ from db.models import (
     ErrorRow,
     ModeChangeRow,
     OrderRow,
+    PublishedSignalRow,
     SignalRow,
     StrategyConfigRow,
     TradeRow,
@@ -39,7 +47,8 @@ def row_to_dict(row: Any, exclude: tuple[str, ...] = (), iso: bool = True) -> di
 
 
 class Repo:
-    def __init__(self, url: str):
+    def __init__(self, url: str, account_id: int | None = None):
+        self.account_id = account_id
         if url in ("sqlite://", "sqlite:///:memory:"):  # tests: one shared in-memory connection
             self.engine = sa.create_engine(url, connect_args={"check_same_thread": False}, poolclass=StaticPool)
         elif url.startswith("sqlite"):
@@ -47,6 +56,21 @@ class Repo:
         else:
             self.engine = sa.create_engine(url, pool_pre_ping=True)
         self._Session = sessionmaker(self.engine, expire_on_commit=False)
+
+    def for_account(self, account_id: int | None) -> Repo:
+        """A view scoped to one account (None = all accounts), sharing this repo's engine and pool."""
+        view = copy.copy(self)
+        view.account_id = account_id
+        return view
+
+    def _scope(self, q, model):
+        return q if self.account_id is None else q.where(model.account_id == self.account_id)
+
+    def _mine(self, row):
+        """The row if this view may see it, else None."""
+        if row is None or self.account_id is None or row.account_id == self.account_id:
+            return row
+        return None
 
     def create_all(self) -> None:
         """Tests/dev only; production uses Alembic (alembic upgrade head)."""
@@ -69,7 +93,8 @@ class Repo:
 
     def add_signal(self, sig: Signal, mode: str, status: str, reason: str | None = None) -> None:
         with self.session() as s:
-            s.add(SignalRow(id=sig.id, created_at=sig.created_at, strategy=sig.strategy,
+            s.add(SignalRow(id=sig.id, account_id=self.account_id, published_id=sig.published_id,
+                            created_at=sig.created_at, strategy=sig.strategy,
                             config_version=sig.config_version, symbol=sig.symbol, timeframe=sig.timeframe,
                             bar_time=sig.bar_time, side=sig.side.value, entry=sig.entry, sl=sig.sl, tp=sig.tp,
                             reason=sig.reason, expires_at=sig.expires_at, mode=mode, status=status,
@@ -78,7 +103,7 @@ class Repo:
     def set_signal_status(self, signal_id: str, status: str, reason: str | None = None,
                           decided_by: str | None = None) -> None:
         with self.session() as s:
-            row = s.get(SignalRow, signal_id)
+            row = self._mine(s.get(SignalRow, signal_id))
             if row is None:
                 return
             row.status = status
@@ -89,10 +114,10 @@ class Repo:
 
     def get_signal(self, signal_id: str) -> SignalRow | None:
         with self.session() as s:
-            return s.get(SignalRow, signal_id)
+            return self._mine(s.get(SignalRow, signal_id))
 
     def signals(self, limit: int = 200, status: str | None = None, symbol: str | None = None) -> list[SignalRow]:
-        q = sa.select(SignalRow).order_by(SignalRow.created_at.desc()).limit(limit)
+        q = self._scope(sa.select(SignalRow).order_by(SignalRow.created_at.desc()).limit(limit), SignalRow)
         if status:
             q = q.where(SignalRow.status == status)
         if symbol:
@@ -104,13 +129,13 @@ class Repo:
 
     def add_order(self, **fields: Any) -> int:
         with self.session() as s:
-            row = OrderRow(**fields)
+            row = OrderRow(**{"account_id": self.account_id, **fields})
             s.add(row)
             s.flush()
             return row.id
 
     def orders(self, signal_id: str | None = None, limit: int = 200) -> list[OrderRow]:
-        q = sa.select(OrderRow).order_by(OrderRow.id.desc()).limit(limit)
+        q = self._scope(sa.select(OrderRow).order_by(OrderRow.id.desc()).limit(limit), OrderRow)
         if signal_id:
             q = q.where(OrderRow.signal_id == signal_id)
         with self.session() as s:
@@ -118,14 +143,16 @@ class Repo:
 
     def open_trade(self, **fields: Any) -> int:
         with self.session() as s:
-            row = TradeRow(status="open", **fields)
+            row = TradeRow(status="open", **{"account_id": self.account_id, **fields})
             s.add(row)
             s.flush()
             return row.id
 
     def update_trade(self, trade_id: int, **fields: Any) -> None:
         with self.session() as s:
-            row = s.get(TradeRow, trade_id)
+            row = self._mine(s.get(TradeRow, trade_id))
+            if row is None:
+                return
             for k, v in fields.items():
                 setattr(row, k, v)
 
@@ -138,17 +165,17 @@ class Repo:
 
     def get_trade(self, trade_id: int) -> TradeRow | None:
         with self.session() as s:
-            return s.get(TradeRow, trade_id)
+            return self._mine(s.get(TradeRow, trade_id))
 
     def open_trades(self, kind: str = "live") -> list[TradeRow]:
-        q = sa.select(TradeRow).where(TradeRow.kind == kind, TradeRow.status == "open")
+        q = self._scope(sa.select(TradeRow).where(TradeRow.kind == kind, TradeRow.status == "open"), TradeRow)
         with self.session() as s:
             return list(s.scalars(q))
 
     def trades(self, kind: str | None = None, symbol: str | None = None, status: str | None = None,
                start: datetime | None = None, end: datetime | None = None, limit: int = 1000,
                strategy: str | None = None) -> list[TradeRow]:
-        q = sa.select(TradeRow).order_by(TradeRow.open_time.desc()).limit(limit)
+        q = self._scope(sa.select(TradeRow).order_by(TradeRow.open_time.desc()).limit(limit), TradeRow)
         if kind:
             q = q.where(TradeRow.kind == kind)
         if strategy:
@@ -165,8 +192,8 @@ class Repo:
             return list(s.scalars(q))
 
     def count_trades_since(self, symbol: str, since: datetime, kinds: tuple[str, ...] = ("live",)) -> int:
-        q = sa.select(sa.func.count(TradeRow.id)).where(TradeRow.symbol == symbol, TradeRow.open_time >= since,
-                                                         TradeRow.kind.in_(kinds))
+        q = self._scope(sa.select(sa.func.count(TradeRow.id)).where(
+            TradeRow.symbol == symbol, TradeRow.open_time >= since, TradeRow.kind.in_(kinds)), TradeRow)
         with self.session() as s:
             return s.scalar(q) or 0
 
@@ -179,11 +206,13 @@ class Repo:
     def add_equity(self, *, balance: float, equity: float, margin: float, free_margin: float, open_positions: int,
                    mode: str, time: datetime | None = None) -> None:
         with self.session() as s:
-            s.add(EquitySnapshotRow(time=time or utcnow(), balance=balance, equity=equity, margin=margin,
-                                    free_margin=free_margin, open_positions=open_positions, mode=mode))
+            s.add(EquitySnapshotRow(account_id=self.account_id, time=time or utcnow(), balance=balance,
+                                    equity=equity, margin=margin, free_margin=free_margin,
+                                    open_positions=open_positions, mode=mode))
 
     def equity(self, start: datetime | None = None, end: datetime | None = None, limit: int = 20000) -> pd.DataFrame:
-        q = sa.select(EquitySnapshotRow).order_by(EquitySnapshotRow.time.desc()).limit(limit)
+        q = self._scope(sa.select(EquitySnapshotRow).order_by(EquitySnapshotRow.time.desc()).limit(limit),
+                        EquitySnapshotRow)
         if start:
             q = q.where(EquitySnapshotRow.time >= start)
         if end:
@@ -193,14 +222,14 @@ class Repo:
         return pd.DataFrame([row_to_dict(r) for r in reversed(rows)])
 
     def first_equity_since(self, since: datetime) -> float | None:
-        q = (sa.select(EquitySnapshotRow.equity).where(EquitySnapshotRow.time >= since)
-             .order_by(EquitySnapshotRow.time).limit(1))
+        q = self._scope(sa.select(EquitySnapshotRow.equity).where(EquitySnapshotRow.time >= since)
+                        .order_by(EquitySnapshotRow.time).limit(1), EquitySnapshotRow)
         with self.session() as s:
             return s.scalar(q)
 
     def peak_equity(self, since: datetime | None = None) -> float | None:
         """Highest recorded equity, optionally only since `since` (the owner's drawdown_peak_since)."""
-        q = sa.select(sa.func.max(EquitySnapshotRow.equity))
+        q = self._scope(sa.select(sa.func.max(EquitySnapshotRow.equity)), EquitySnapshotRow)
         if since is not None:
             q = q.where(EquitySnapshotRow.time >= since)
         with self.session() as s:
@@ -246,18 +275,20 @@ class Repo:
 
     def add_mode_change(self, from_mode: str, to_mode: str, actor: str, source: str, reason: str | None) -> None:
         with self.session() as s:
-            s.add(ModeChangeRow(from_mode=from_mode, to_mode=to_mode, actor=actor, source=source, reason=reason))
+            s.add(ModeChangeRow(account_id=self.account_id, from_mode=from_mode, to_mode=to_mode, actor=actor,
+                                source=source, reason=reason))
 
     def mode_changes(self, limit: int = 100) -> list[ModeChangeRow]:
         with self.session() as s:
-            return list(s.scalars(sa.select(ModeChangeRow).order_by(ModeChangeRow.id.desc()).limit(limit)))
+            return list(s.scalars(self._scope(sa.select(ModeChangeRow).order_by(ModeChangeRow.id.desc())
+                                              .limit(limit), ModeChangeRow)))
 
     def audit(self, actor: str, source: str, action: str, details: dict | None = None) -> None:
         with self.session() as s:
-            s.add(AuditRow(actor=actor, source=source, action=action, details=details))
+            s.add(AuditRow(account_id=self.account_id, actor=actor, source=source, action=action, details=details))
 
     def audit_log(self, limit: int = 200, action: str | None = None) -> list[AuditRow]:
-        q = sa.select(AuditRow).order_by(AuditRow.id.desc()).limit(limit)
+        q = self._scope(sa.select(AuditRow).order_by(AuditRow.id.desc()).limit(limit), AuditRow)
         if action:
             q = q.where(AuditRow.action == action)
         with self.session() as s:
@@ -265,11 +296,74 @@ class Repo:
 
     def add_error(self, component: str, message: str, details: dict | None = None) -> None:
         with self.session() as s:
-            s.add(ErrorRow(component=component, message=message[:4000], details=details))
+            s.add(ErrorRow(account_id=self.account_id, component=component, message=message[:4000], details=details))
 
     def errors(self, limit: int = 100) -> list[ErrorRow]:
         with self.session() as s:
-            return list(s.scalars(sa.select(ErrorRow).order_by(ErrorRow.id.desc()).limit(limit)))
+            return list(s.scalars(self._scope(sa.select(ErrorRow).order_by(ErrorRow.id.desc()).limit(limit),
+                                              ErrorRow)))
+
+    # ------------------------------------------------------------------ published signals (central feed, global)
+
+    def add_published_signal(self, sig: Signal) -> None:
+        with self.session() as s:
+            s.add(PublishedSignalRow(id=sig.id, created_at=sig.created_at, strategy=sig.strategy,
+                                     config_version=sig.config_version, symbol=sig.symbol, timeframe=sig.timeframe,
+                                     bar_time=sig.bar_time, side=sig.side.value, entry=sig.entry, sl=sig.sl,
+                                     tp=sig.tp, reason=sig.reason, expires_at=sig.expires_at))
+
+    def published_signals(self, limit: int = 200, since: datetime | None = None) -> list[PublishedSignalRow]:
+        q = sa.select(PublishedSignalRow).order_by(PublishedSignalRow.created_at.desc()).limit(limit)
+        if since:
+            q = q.where(PublishedSignalRow.created_at >= since)
+        with self.session() as s:
+            return list(s.scalars(q))
+
+    # ------------------------------------------------------------------ accounts (global; admin + node agent)
+
+    def add_account(self, label: str, **fields: Any) -> int:
+        with self.session() as s:
+            row = AccountRow(label=label, **fields)
+            s.add(row)
+            s.flush()
+            return row.id
+
+    def get_account(self, account_id: int) -> AccountRow | None:
+        with self.session() as s:
+            return s.get(AccountRow, account_id)
+
+    def accounts(self, status: str | None = None, node: str | None = None,
+                 user_id: int | None = None) -> list[AccountRow]:
+        q = sa.select(AccountRow).order_by(AccountRow.id)
+        if status:
+            q = q.where(AccountRow.status == status)
+        if node:
+            q = q.where(AccountRow.node == node)
+        if user_id is not None:
+            q = q.where(AccountRow.user_id == user_id)
+        with self.session() as s:
+            return list(s.scalars(q))
+
+    def update_account(self, account_id: int, **fields: Any) -> None:
+        with self.session() as s:
+            row = s.get(AccountRow, account_id)
+            if row is None:
+                raise KeyError(f"account {account_id} not found")
+            for k, v in fields.items():
+                setattr(row, k, v)
+
+    def ensure_account(self, account_id: int, label: str = "owner") -> AccountRow:
+        """The account row, created (active, node local) if missing: the single-owner setup and tests."""
+        with self.session() as s:
+            row = s.get(AccountRow, account_id)
+            if row is None:
+                row = AccountRow(id=account_id, label=label, status="active")
+                s.add(row)
+                s.flush()
+                if self.engine.dialect.name == "postgresql":  # an explicit id does not advance the sequence
+                    s.execute(sa.text("SELECT setval(pg_get_serial_sequence('accounts', 'id'), "
+                                      "(SELECT MAX(id) FROM accounts))"))
+            return row
 
     # ------------------------------------------------------------------ backtests (FR-23)
 

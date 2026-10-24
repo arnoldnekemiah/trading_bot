@@ -205,6 +205,26 @@ The same code runs on a Windows VPS with `MT5_BRIDGE=native` (in-process MetaTra
 scripts. They were written on this Mac and not yet run on Windows; the Phase 2 checks (connection, read-only order
 check, owner-run smoke trade) must be repeated there before any trading mode.
 
+## Multi-client product (in progress, PRD FR-25 to FR-31)
+
+The bot is being turned into a hosted product: one central **signal engine** publishes signals, and each client's
+MT5 account runs its own **executor** (own terminal, mode, size and limits) on an AWS Windows node; the owner
+controls access from an admin dashboard. Plan: `docs/PRD.md` (Phase 10).
+
+Done (phase A, tested on the mock adapter): per-account database rows and Redis names, the published signal feed,
+the signal engine (`bot/signal_engine.py`) and feed-driven executors (`bot/feed.py`), chosen by `ROLE` in `.env`:
+
+| `ROLE` | Process | Account |
+|---|---|---|
+| `single` (default) | today's bot: strategies + execution | 1 (the owner; unchanged `bot:` Redis names) |
+| `signal` | central signal engine: Watch publishes, Off stops; never trades | none |
+| `executor` | trades published signals in its own mode | `ACCOUNT_ID` (must be `active`) |
+
+The schema moved to migration 0003 (accounts, users, published signals; existing history belongs to account 1). The
+API container applies it on start; on this Mac you can also run `.venv/bin/alembic upgrade head`. The bot waits until
+the schema is at the newest migration. Next: users and access control, client dashboard and Telegram per user
+(phase B), the Windows node agent (C), AWS deployment (D).
+
 ## Study book: Neketrader guide to Forex
 
 `docs/Neketrader-guide-to-Forex.pdf` (about 175 pages, 43 chapters) is a self-contained course for an independent

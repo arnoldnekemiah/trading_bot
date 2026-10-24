@@ -32,6 +32,7 @@ from bot.config import (
     validate_config,
 )
 from bot.domain import Mode, Position, Side, Signal
+from bot.feed import SignalFeed
 from bot.indicators import atr
 from bot.market import CandleTracker, closed_bars
 from bot.modes import ModeController
@@ -77,8 +78,9 @@ def _zone_key(z: dict) -> tuple:
 class Engine:
     def __init__(self, settings: Settings, client: MT5Client, repo, bus: Bus, *, news: NewsCalendar | None = None,
                  strategies: dict[str, Strategy] | None = None, wall: Callable[[], float] = time.time,
-                 order_sleep: Callable[[float], None] = time.sleep):
+                 order_sleep: Callable[[float], None] = time.sleep, feed: SignalFeed | None = None):
         self.settings, self.client, self.repo, self.bus = settings, client, repo, bus
+        self.feed = feed  # executor: trade the central engine's published signals instead of running strategies
         self._news_source = news  # the active risk config decides whether it is used (news.enabled)
         self.news = news
         self.strategies = strategies or STRATEGIES
@@ -109,7 +111,7 @@ class Engine:
     def load_configs(self) -> None:
         """Active versions from the DB; seeded from repo YAML the first time (versioned, never overwritten)."""
         _, risk = self.repo.seed_config("risk", load_risk_config(self.settings.config_dir).model_dump())
-        self.risk_cfg = validate_config("risk", risk)  # type: ignore[assignment]
+        self.risk_cfg = self._account_risk(validate_config("risk", risk))  # type: ignore[arg-type]
         for name in self.strategies:
             _, data = self.repo.seed_config(name, load_strategy_config(name, self.settings.config_dir).model_dump())
             self.strat_cfgs[name] = validate_config(name, data)  # type: ignore[assignment]
@@ -125,6 +127,17 @@ class Engine:
                     if roll != self.risk_cfg.rollover_utc:
                         self._error("config", f"{name} {sym}: exit.rollover_utc {roll} differs from the risk "
                                               f"config's rollover_utc {self.risk_cfg.rollover_utc}")
+
+    def _account_risk(self, cfg: RiskConfig) -> RiskConfig:
+        """An account's own risk per trade (set by its client), never above the active risk config's value, which
+        is the ceiling the owner set. Accounts without one use the ceiling itself."""
+        get = getattr(self.repo, "get_account", None)
+        acct = get(self.settings.account_id) if get else None
+        ceiling = cfg.limits.risk_per_trade_pct
+        if acct is None or acct.risk_pct is None or ceiling is None:
+            return cfg
+        pct = min(float(acct.risk_pct), float(ceiling))
+        return cfg.model_copy(update={"limits": cfg.limits.model_copy(update={"risk_per_trade_pct": pct})})
 
     @property
     def magics(self) -> dict[int, str]:
@@ -148,6 +161,8 @@ class Engine:
             self.repo.set_signal_status(sid, "expired", "bot restarted before an answer")
         self.load_configs()
         self._ps = self.bus.subscribe_commands()
+        if self.feed is not None:
+            self.feed.start()
         if self.client.connect(attempts=connect_attempts):
             self._on_connected("Bot started (mode Off)")
         self.paper_resume()
@@ -253,7 +268,7 @@ class Engine:
         self.refresh_account(now)
         self.check_limits()
         self.check_spreads(now)
-        self.run_strategies(now)
+        self.collect_signals(now)
         self.paper.update(now)
         self.manage_positions(now)
         self.reconcile(now)
@@ -368,6 +383,25 @@ class Engine:
                     self._spread_breach.clear()
 
     # ------------------------------------------------------------------ strategies
+
+    def collect_signals(self, now: datetime) -> None:
+        """Signals from the local strategies (single-owner bot) or the central feed (executor)."""
+        if self.feed is None:
+            self.run_strategies(now)
+            return
+        try:
+            signals = self.feed.poll(now)  # read even in Off: the cursor advances, nothing old is replayed later
+        except Exception as e:
+            logger.error("signal feed read failed: {}", e)
+            return
+        for sig in signals:
+            if not self.modes.trading:
+                continue
+            if not self.bus.is_enabled(sig.strategy, sig.symbol):
+                logger.info("published signal {} {} {} skipped: switched off for this account", sig.published_id,
+                            sig.strategy, sig.symbol)
+                continue
+            self.handle_signal(sig, self.strat_cfgs.get(sig.strategy))
 
     def run_strategies(self, now: datetime) -> None:
         for name, cfg in self.strat_cfgs.items():
@@ -670,7 +704,7 @@ class Engine:
         signal = Signal(strategy=row.strategy, symbol=row.symbol, side=Side(row.side), entry=row.entry, sl=row.sl,
                         tp=row.tp, reason=row.reason, bar_time=row.bar_time, expires_at=row.expires_at,
                         config_version=row.config_version, timeframe=row.timeframe, created_at=row.created_at,
-                        id=row.id)
+                        id=row.id, published_id=row.published_id)
         # re-validate against the market NOW (price, spread, limits) before sending
         now = self.now()
         spec, tick = self.client.spec(signal.symbol), self.client.tick(signal.symbol)
@@ -743,7 +777,7 @@ class Engine:
         a = cmd.args
         if cmd.type is CommandType.SET_MODE:
             ok, msg = self.modes.request(Mode(a["mode"]), cmd.actor, cmd.source, a.get("reason"))
-            if ok and self.modes.trading and self.client.connected:
+            if ok and self.modes.trading and self.client.connected and self.feed is None:
                 try:  # show the owner what the bot is now watching for
                     self.publish_plan("mode")
                 except Exception as e:
@@ -777,6 +811,8 @@ class Engine:
             problem = self._recheck_preconditions("config reload")
             return True, msg + (f"; fell back to Off: {problem}" if problem else "")
         if cmd.type is CommandType.PLAN:
+            if self.feed is not None:
+                return False, "trade plans come from the signal engine"
             if not self.client.connected:
                 return False, "MT5 not connected"
             items = self.publish_plan("requested")

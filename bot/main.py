@@ -2,11 +2,17 @@
 
 Started by launchd at login it may come up before Docker: it waits for Postgres (with the schema migrated)
 and Redis instead of crash-looping.
+
+`ROLE` (.env) picks the process:
+- single (default): today's one-owner bot, strategies and execution on account 1;
+- signal: the central signal engine; publishes signals for every account, never trades;
+- executor: one account (`ACCOUNT_ID`) trading the published signals in its own mode, size and limits.
 """
 
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import sqlalchemy as sa
 from loguru import logger
@@ -15,16 +21,32 @@ from bot.adapters import make_adapter
 from bot.bus import Bus
 from bot.config import get_settings, load_risk_config
 from bot.engine import Engine
+from bot.feed import SignalFeed
 from bot.logging_setup import setup_logging
 from bot.mt5_client import MT5Client
 from bot.news import LiveCalendar
+from bot.signal_engine import SignalEngine
 from db.repo import Repo
+
+MIGRATIONS = Path(__file__).resolve().parents[1] / "db" / "migrations"
+
+
+def head_revision() -> str:
+    """The newest migration in db/migrations (what the code expects the schema to be at)."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config()
+    cfg.set_main_option("script_location", str(MIGRATIONS))
+    return ScriptDirectory.from_config(cfg).get_current_head()
 
 
 def schema_ready(repo: Repo) -> bool:
+    """The schema is migrated to the newest revision. An older schema (the API container that runs the migrations
+    was not rebuilt) would make every per-account query fail, so the bot waits instead of crash-looping."""
     try:
         with repo.engine.connect() as c:
-            return c.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() is not None
+            return c.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() == head_revision()
     except Exception:
         return False
 
@@ -38,25 +60,54 @@ def wait_for_services(repo: Repo, bus: Bus, max_wait_s: float = 1800, sleep=time
             return True
         if waited >= max_wait_s:
             return False
-        logger.warning("waiting for {}{} (docker compose up -d?)", "" if db_ok else "Postgres+schema ",
+        logger.warning("waiting for {}{} (docker compose up -d? .venv/bin/alembic upgrade head?)",
+                       "" if db_ok else "Postgres+schema ",
                        "" if redis_ok else "Redis")
         sleep(delay)
         waited += delay
         delay = min(delay * 2, 60)
 
 
+def executor_account(repo: Repo, account_id: int):
+    """The account an executor may run, or SystemExit: it must exist and be active (the admin activates it)."""
+    acct = repo.get_account(account_id)
+    if acct is None:
+        raise SystemExit(f"account {account_id} does not exist")
+    if acct.status != "active":
+        raise SystemExit(f"account {account_id} is {acct.status}, not active: nothing to run")
+    return acct
+
+
+def build_engine(settings, repo: Repo, bus: Bus, news) -> Engine:
+    """The engine for this process's ROLE (see the module docstring)."""
+    if settings.role == "signal":
+        client = MT5Client(make_adapter(settings), allow_live=settings.allow_live)
+        return SignalEngine(settings, client, repo, bus.central(), news=news)
+    scoped = repo.for_account(settings.account_id)
+    allow_live = settings.allow_live
+    feed = None
+    if settings.role == "executor":
+        acct = executor_account(repo, settings.account_id)
+        allow_live = settings.allow_live and acct.allow_live  # both the node and the admin must allow it
+        feed = SignalFeed(bus.for_account(settings.account_id), settings.feed_max_age_s)
+    else:
+        repo.ensure_account(settings.account_id)
+    client = MT5Client(make_adapter(settings), allow_live=allow_live)
+    return Engine(settings, client, scoped, bus.for_account(settings.account_id), news=news, feed=feed)
+
+
 def main() -> None:
     settings = get_settings()
-    setup_logging("bot", settings.log_dir, file_level=settings.log_file_level)
+    setup_logging("bot" if settings.role == "single" else f"{settings.role}_{settings.account_id}",
+                  settings.log_dir, file_level=settings.log_file_level)
     repo = Repo(settings.database_url)
     bus = Bus.from_url(settings.redis_url)
     if not wait_for_services(repo, bus):
         raise SystemExit("Postgres/Redis not available: start them with `docker compose up -d`")
-    client = MT5Client(make_adapter(settings), allow_live=settings.allow_live)
     news_cfg = load_risk_config(settings.config_dir).news  # the engine applies the ACTIVE (DB) risk config's switch
     archive = settings.config_dir.parent / "research" / "data" / "news" / "forexfactory.csv"
     news = LiveCalendar(settings.config_dir / "news.csv", use_feed=news_cfg.feed, archive_path=archive)
-    Engine(settings, client, repo, bus, news=news).run_forever()
+    build_engine(settings, repo, bus, news).run_forever()
 
 
 if __name__ == "__main__":

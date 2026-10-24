@@ -1,0 +1,286 @@
+"""Multi-account core: account-scoped repo and bus, the published signal feed, the central signal engine and
+executors that trade one published signal in their own mode and size."""
+
+from datetime import timedelta
+
+import fakeredis
+import pytest
+
+from bot.adapters.mock import MockAdapter
+from bot.bus import FEED_STREAM, Bus, Command, CommandType
+from bot.domain import Mode, Side, Signal
+from bot.engine import Engine
+from bot.feed import SignalFeed, signal_from_payload, signal_payload
+from bot.main import build_engine, executor_account
+from bot.mt5_client import MT5Client
+from bot.signal_engine import SignalEngine
+from db.repo import Repo
+
+
+def cmd(type_, **args):
+    return Command(CommandType(type_), args, actor="owner", source="test")
+
+
+def make_signal(client, symbol="EURUSD", side=Side.BUY, dist=0.0020, **kw) -> Signal:
+    t = client.tick(symbol)
+    entry = round(t.price_for(side), 5)
+    return Signal("quiet_range", symbol, side, entry, round(entry - side.sign * dist, 5),
+                  round(entry + side.sign * dist, 5), "test signal", t.time, t.time + timedelta(minutes=60), 1,
+                  timeframe="M5", created_at=t.time, **kw)
+
+
+@pytest.fixture
+def repo():
+    r = Repo("sqlite://")
+    r.create_all()
+    r.ensure_account(1)
+    return r
+
+
+@pytest.fixture
+def redis_():
+    return fakeredis.FakeRedis(decode_responses=True)
+
+
+# ------------------------------------------------------------------ repo isolation
+
+
+def test_account_views_only_see_their_own_rows(repo, client):
+    a2 = repo.add_account("client two", status="active")
+    one, two = repo.for_account(1), repo.for_account(a2)
+    s1, s2 = make_signal(client), make_signal(client, side=Side.SELL)
+    one.add_signal(s1, "auto", "new")
+    two.add_signal(s2, "approve", "new")
+    t1 = one.open_trade(kind="live", strategy="quiet_range", config_version=1, symbol="EURUSD", side="buy",
+                        magic=1, volume=0.1, open_time=s1.created_at, open_price=s1.entry, sl=s1.sl, tp=s1.tp,
+                        initial_sl=s1.sl)
+    two.add_equity(balance=5000, equity=5100, margin=0, free_margin=5100, open_positions=0, mode="approve")
+    one.add_equity(balance=9000, equity=9000, margin=0, free_margin=9000, open_positions=1, mode="auto")
+    for r in (one, two):
+        r.audit("owner", "test", "ping")
+        r.add_error("test", "boom")
+        r.add_mode_change("off", "watch", "owner", "test", None)
+
+    assert [s.id for s in one.signals()] == [s1.id] and [s.id for s in two.signals()] == [s2.id]
+    assert {s.id for s in repo.signals()} == {s1.id, s2.id}  # the unscoped repo sees every account
+    assert two.get_signal(s1.id) is None and two.get_trade(t1) is None
+    assert two.trades() == [] and len(one.open_trades("live")) == 1
+    assert two.count_trades_since("EURUSD", s1.created_at - timedelta(days=1)) == 0
+    assert one.peak_equity() == 9000 and two.peak_equity() == 5100
+    assert len(one.audit_log()) == len(two.errors()) == len(one.mode_changes()) == 1
+    assert set(two.equity()["account_id"]) == {a2}
+
+    two.set_signal_status(s1.id, "rejected")  # another account's row: silently untouched
+    two.update_trade(t1, sl=1.0)
+    assert one.get_signal(s1.id).status == "new" and one.get_trade(t1).sl == s1.sl
+
+
+def test_executor_needs_an_active_account(repo):
+    a = repo.add_account("pending client")
+    with pytest.raises(SystemExit, match="pending"):
+        executor_account(repo, a)
+    with pytest.raises(SystemExit, match="does not exist"):
+        executor_account(repo, 99)
+    repo.update_account(a, status="active")
+    assert executor_account(repo, a).id == a
+
+
+# ------------------------------------------------------------------ bus namespaces + feed
+
+
+def test_bus_namespaces_keep_accounts_apart(redis_):
+    owner, seven, central = Bus(redis_).for_account(1), Bus(redis_).for_account(7), Bus(redis_).central()
+    assert owner.mode_key == "bot:mode" and seven.mode_key == "acct:7:mode" and central.mode_key == "central:mode"
+    seven.write_mode(Mode.AUTO)
+    seven.set_switch("quiet_range", "EURUSD", False)
+    seven.put_approval("abc", {"symbol": "EURUSD"}, 60)
+    assert owner.read_mode() is Mode.OFF and seven.read_mode() is Mode.AUTO
+    assert owner.is_enabled("quiet_range", "EURUSD") and not seven.is_enabled("quiet_range", "EURUSD")
+    assert owner.pending_approvals() == [] and len(seven.pending_approvals()) == 1
+
+
+def test_feed_gives_each_account_its_own_copy_once(redis_, client):
+    central = Bus(redis_).central()
+    a, b = SignalFeed(Bus(redis_).for_account(2)), SignalFeed(Bus(redis_).for_account(3))
+    now = client.server_time()
+    assert a.poll(now) == [] and b.poll(now) == []  # cursors start at the end of the stream
+    sig = make_signal(client)
+    central.publish_signal(signal_payload(sig))
+    (ga,), (gb,) = a.poll(now), b.poll(now)
+    assert ga.published_id == gb.published_id == sig.id
+    assert len({ga.id, gb.id, sig.id}) == 3  # each account gets its own signal id
+    assert (ga.entry, ga.sl, ga.tp, ga.side, ga.expires_at) == (sig.entry, sig.sl, sig.tp, sig.side, sig.expires_at)
+    assert a.poll(now) == [] and SignalFeed(Bus(redis_).for_account(2)).poll(now) == []  # cursor persisted
+    late = SignalFeed(Bus(redis_).for_account(4))
+    assert late.poll(now) == []  # an executor created later never replays old signals
+
+
+def test_feed_skips_stale_signals(redis_, client):
+    feed = SignalFeed(Bus(redis_).for_account(2), max_age_s=90)
+    now = client.server_time()
+    feed.poll(now)
+    Bus(redis_).central().publish_signal(signal_payload(make_signal(client)))
+    assert feed.poll(now + timedelta(seconds=120)) == []
+
+
+def test_payload_round_trip(client):
+    sig = make_signal(client)
+    back = signal_from_payload(signal_payload(sig))
+    assert back.published_id == sig.id and back.created_at == sig.created_at and back.bar_time == sig.bar_time
+
+
+# ------------------------------------------------------------------ account risk ceiling
+
+
+@pytest.mark.parametrize(("client_pct", "expected"), [(0.25, 0.25), (5.0, 1.0), (None, 1.0)])
+def test_account_risk_is_capped_by_the_owner_ceiling(repo, redis_, settings, client, risk_cfg_complete,
+                                                     client_pct, expected):
+    a = repo.add_account("client", status="active", risk_pct=client_pct)
+    repo.save_config("risk", risk_cfg_complete.model_dump(), "owner")  # ceiling 1.0 % per trade
+    eng = Engine(settings.model_copy(update={"account_id": a}), client, repo.for_account(a),
+                 Bus(redis_).for_account(a))
+    eng.load_configs()
+    assert eng.risk_cfg.limits.risk_per_trade_pct == expected
+
+
+# ------------------------------------------------------------------ central engine + executors, end to end
+
+
+class Fixed:
+    """A strategy that emits one EURUSD buy on the first closed candle it is asked about."""
+
+    name = "quiet_range"
+
+    def __init__(self):
+        self.fired = 0
+
+    def history_bars(self, config, symbol):
+        return 50
+
+    def wants(self, bar_open, config, symbol):
+        return symbol == "EURUSD"
+
+    def evaluate(self, data, config):
+        from bot.strategies.base import Decision
+
+        if self.fired:
+            return Decision(None, "already fired")
+        self.fired += 1
+        t = data.tick
+        sig = Signal("quiet_range", "EURUSD", Side.BUY, round(t.ask, 5), round(t.ask - 0.002, 5),
+                     round(t.ask + 0.002, 5), "test", data.bars.index[-1].to_pydatetime(),
+                     t.time + timedelta(minutes=60), config.version, created_at=t.time)
+        return Decision(sig, sig.reason)
+
+
+@pytest.fixture
+def world(repo, redis_, settings, clock, risk_cfg_complete):
+    repo.save_config("risk", risk_cfg_complete.model_dump(), "owner")
+    a2 = repo.add_account("client", status="active")
+    data_broker = MockAdapter(clock, history_days=25, forward_days=5)
+    central = SignalEngine(settings.model_copy(update={"role": "signal"}), MT5Client(data_broker, sleep=lambda s: 0),
+                           repo, Bus(redis_).central(), strategies={"quiet_range": Fixed()}, order_sleep=lambda s: 0)
+    brokers, execs = {}, {}
+    for acct, balance in ((1, 10_000.0), (a2, 40_000.0)):
+        brokers[acct] = MockAdapter(clock, history_days=25, forward_days=5, balance=balance)
+        execs[acct] = Engine(settings.model_copy(update={"role": "executor", "account_id": acct}),
+                             MT5Client(brokers[acct], sleep=lambda s: 0), repo.for_account(acct),
+                             Bus(redis_).for_account(acct), feed=SignalFeed(Bus(redis_).for_account(acct)),
+                             order_sleep=lambda s: 0)
+    for e in (central, *execs.values()):
+        e.boot(connect_attempts=1)
+
+    def step(minutes=5):
+        clock.advance(minutes * 60)
+        for e in (central, *execs.values()):
+            e.t.state = 0.0
+            e.step()
+
+    return {"repo": repo, "central": central, "execs": execs, "brokers": brokers, "data": data_broker, "a2": a2,
+            "step": step}
+
+
+def test_signal_engine_publishes_but_never_trades(world, redis_):
+    central = world["central"]
+    assert not central.handle_command(cmd("set_mode", mode="auto")).ok  # it has no trading modes
+    assert not central.handle_command(cmd("close_all")).ok
+    assert central.handle_command(cmd("set_mode", mode="watch")).ok
+    world["step"]()
+    (pub,) = world["repo"].published_signals()
+    assert pub.symbol == "EURUSD" and redis_.xlen(FEED_STREAM) == 1
+    assert world["data"].sent == []  # nothing sent from the data terminal, ever
+    assert world["repo"].signals() == []  # no per-account rows: those belong to executors
+
+
+def test_one_published_signal_is_traded_per_account(world):
+    execs, repo, a2 = world["execs"], world["repo"], world["a2"]
+    world["central"].handle_command(cmd("set_mode", mode="watch"))
+    assert execs[1].handle_command(cmd("set_mode", mode="auto")).ok
+    assert execs[a2].handle_command(cmd("set_mode", mode="approve")).ok
+    world["step"]()  # the central engine publishes on this candle ...
+    world["step"](0)  # ... and the executors pick it up on their next loop
+
+    (pub,) = repo.published_signals()
+    (auto_sig,) = repo.for_account(1).signals()
+    (appr_sig,) = repo.for_account(a2).signals()
+    assert auto_sig.published_id == appr_sig.published_id == pub.id
+    assert auto_sig.status == "filled" and appr_sig.status == "pending"
+    assert len(world["brokers"][1].sent) == 1 and world["brokers"][a2].sent == []
+
+    ok, msg = execs[a2].approve(appr_sig.id, actor="client")
+    assert ok, msg
+    (t1,) = repo.for_account(1).trades(kind="live")
+    (t2,) = repo.for_account(a2).trades(kind="live")
+    assert t2.volume == pytest.approx(4 * t1.volume, rel=0.15)  # sized by each account's own equity
+    for b in world["brokers"].values():
+        (req,) = b.sent
+        assert req.sl and req.tp  # every order carries SL and TP
+
+
+def test_executor_in_off_drops_signals_for_good(world):
+    execs, a2 = world["execs"], world["a2"]
+    world["central"].handle_command(cmd("set_mode", mode="watch"))
+    world["step"]()
+    world["step"](0)
+    assert world["repo"].for_account(a2).signals() == []
+    execs[a2].handle_command(cmd("set_mode", mode="auto"))
+    world["step"](0)
+    assert world["repo"].for_account(a2).signals() == [] and world["brokers"][a2].sent == []
+
+
+def test_executor_respects_its_own_switches(world):
+    execs, a2 = world["execs"], world["a2"]
+    execs[a2].bus.set_switch("quiet_range", "EURUSD", False)
+    world["central"].handle_command(cmd("set_mode", mode="watch"))
+    execs[a2].handle_command(cmd("set_mode", mode="auto"))
+    world["step"]()
+    world["step"](0)
+    assert world["repo"].for_account(a2).signals() == [] and world["brokers"][a2].sent == []
+
+
+def test_executor_plan_command_points_to_the_signal_engine(world):
+    ack = world["execs"][world["a2"]].handle_command(cmd("plan"))
+    assert not ack.ok and "signal engine" in ack.message
+
+
+def test_build_engine_by_role(repo, redis_, settings, monkeypatch):
+    import bot.main as main_mod
+
+    monkeypatch.setattr(main_mod, "make_adapter", lambda s: MockAdapter(_clock()))
+    bus = Bus(redis_)
+    single = build_engine(settings, repo, bus, None)
+    assert type(single) is Engine and single.feed is None and single.repo.account_id == 1
+    assert single.bus.namespace == "bot"
+    a = repo.add_account("c", status="active")
+    ex = build_engine(settings.model_copy(update={"role": "executor", "account_id": a}), repo, bus, None)
+    assert ex.feed is not None and ex.repo.account_id == a and ex.bus.namespace == f"acct:{a}"
+    assert ex.client.allow_live is False
+    sig = build_engine(settings.model_copy(update={"role": "signal"}), repo, bus, None)
+    assert isinstance(sig, SignalEngine) and sig.bus.namespace == "central"
+
+
+def _clock():
+    from bot.adapters.mock import ManualClock
+    from tests.conftest import T0
+
+    return ManualClock(T0)

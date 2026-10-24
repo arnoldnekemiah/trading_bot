@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 
 from loguru import logger
 
-from bot.bus import EVENT_CHANNEL, HEARTBEAT_KEY, STATE_KEY, Bus, Command, CommandType, EventType
+from bot.bus import HEARTBEAT_KEY, STATE_KEY, Bus, Command, CommandType, EventType
 
 MODE_COMMANDS = {"off": "off", "watch": "watch", "approve": "approve", "auto": "auto"}
 # Every command HELP advertises must be registered here (tests check it): a missing entry is silently ignored.
@@ -352,7 +352,7 @@ class TelegramService:
             try:
                 r = aioredis.from_url(self.settings.redis_url, decode_responses=True)
                 ps = r.pubsub(ignore_subscribe_messages=True)
-                await ps.subscribe(EVENT_CHANNEL)
+                await ps.subscribe(self.bus.event_channel)
                 logger.info("relaying bot events to Telegram")
                 while True:
                     msg = await ps.get_message(timeout=1.0)

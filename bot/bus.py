@@ -6,6 +6,10 @@
 
 Commands are fire-and-forget pub/sub on purpose: a command sent while the bot is down is lost, so a
 restarted bot can never pick up a stale "auto" and must boot in Off.
+
+Multi-account: every key and channel lives in a namespace. Account 1 (the owner, and the single-owner setup) keeps
+the original `bot:` names; account n uses `acct:n:`; the central signal engine uses `central:`. Published signals go
+to one global stream (`signals:published`) that each account's executor reads with its own cursor.
 """
 
 from __future__ import annotations
@@ -21,6 +25,12 @@ import redis
 
 from bot.domain import Mode
 
+OWNER_ACCOUNT = 1
+CENTRAL_NS = "central"
+FEED_STREAM = "signals:published"
+FEED_MAXLEN = 10_000
+
+# the owner namespace's names (kept for scripts and tests that address account 1 directly)
 MODE_KEY = "bot:mode"
 HEARTBEAT_KEY = "bot:heartbeat"
 STATE_KEY = "bot:state"
@@ -93,13 +103,31 @@ def switch_key(strategy: str, symbol: str | None = None) -> str:
     return f"{strategy}:{symbol}" if symbol else strategy
 
 
+def namespace_for(account_id: int | None) -> str:
+    """Key prefix of an account: `bot` for the owner's account 1 (unchanged single-owner names), else `acct:n`."""
+    return "bot" if account_id in (None, OWNER_ACCOUNT) else f"acct:{account_id}"
+
+
 class Bus:
-    def __init__(self, r: redis.Redis):
+    def __init__(self, r: redis.Redis, namespace: str = "bot"):
         self.r = r
+        self.namespace = ns = namespace
+        self.mode_key, self.heartbeat_key, self.state_key = f"{ns}:mode", f"{ns}:heartbeat", f"{ns}:state"
+        self.switches_key, self.approval_prefix, self.approvals_index = (f"{ns}:switches", f"{ns}:approval:",
+                                                                         f"{ns}:approvals")
+        self.cmd_channel, self.ack_channel, self.event_channel = (f"{ns}:commands", f"{ns}:acks", f"{ns}:events")
+        self.feed_cursor_key = f"{ns}:feed_cursor"
 
     @classmethod
-    def from_url(cls, url: str) -> Bus:
-        return cls(redis.Redis.from_url(url, decode_responses=True))
+    def from_url(cls, url: str, account_id: int | None = OWNER_ACCOUNT, namespace: str | None = None) -> Bus:
+        return cls(redis.Redis.from_url(url, decode_responses=True), namespace or namespace_for(account_id))
+
+    def for_account(self, account_id: int | None) -> Bus:
+        """The same Redis connection, addressed to another account's keys and channels."""
+        return Bus(self.r, namespace_for(account_id))
+
+    def central(self) -> Bus:
+        return Bus(self.r, CENTRAL_NS)
 
     def ping(self) -> bool:
         try:
@@ -110,10 +138,10 @@ class Bus:
     # ------------------------------------------------------------------ heartbeat / mode / state
 
     def beat(self, **payload: Any) -> None:
-        self.r.set(HEARTBEAT_KEY, json.dumps({"ts": time.time(), **payload}))
+        self.r.set(self.heartbeat_key, json.dumps({"ts": time.time(), **payload}))
 
     def heartbeat(self) -> dict | None:
-        raw = self.r.get(HEARTBEAT_KEY)
+        raw = self.r.get(self.heartbeat_key)
         return json.loads(raw) if raw else None
 
     def heartbeat_age(self, now: float | None = None) -> float | None:
@@ -125,26 +153,26 @@ class Bus:
         return age is not None and age <= stale_s
 
     def write_mode(self, mode: Mode) -> None:
-        self.r.set(MODE_KEY, mode.value)
+        self.r.set(self.mode_key, mode.value)
 
     def read_mode(self) -> Mode:
-        raw = self.r.get(MODE_KEY)
+        raw = self.r.get(self.mode_key)
         return Mode(raw) if raw else Mode.OFF
 
     def write_state(self, state: dict) -> None:
-        self.r.set(STATE_KEY, json.dumps(state, default=str))
+        self.r.set(self.state_key, json.dumps(state, default=str))
 
     def read_state(self) -> dict | None:
-        raw = self.r.get(STATE_KEY)
+        raw = self.r.get(self.state_key)
         return json.loads(raw) if raw else None
 
     # ------------------------------------------------------------------ switches (FR: per-strategy/symbol)
 
     def switches(self) -> dict[str, bool]:
-        return {k: v == "1" for k, v in self.r.hgetall(SWITCHES_KEY).items()}
+        return {k: v == "1" for k, v in self.r.hgetall(self.switches_key).items()}
 
     def set_switch(self, strategy: str, symbol: str | None, enabled: bool) -> None:
-        self.r.hset(SWITCHES_KEY, switch_key(strategy, symbol), "1" if enabled else "0")
+        self.r.hset(self.switches_key, switch_key(strategy, symbol), "1" if enabled else "0")
 
     def is_enabled(self, strategy: str, symbol: str) -> bool:
         sw = self.switches()
@@ -154,49 +182,50 @@ class Bus:
 
     def put_approval(self, signal_id: str, payload: dict, ttl_s: int) -> None:
         expires = time.time() + ttl_s
-        self.r.set(APPROVAL_PREFIX + signal_id, json.dumps({**payload, "expires_ts": expires}, default=str), ex=ttl_s)
-        self.r.zadd(APPROVALS_INDEX, {signal_id: expires})
+        self.r.set(self.approval_prefix + signal_id, json.dumps({**payload, "expires_ts": expires}, default=str),
+                   ex=ttl_s)
+        self.r.zadd(self.approvals_index, {signal_id: expires})
 
     def take_approval(self, signal_id: str) -> dict | None:
         """Atomically claim a pending approval (so dashboard + Telegram can't both approve)."""
-        raw = self.r.getdel(APPROVAL_PREFIX + signal_id)
-        self.r.zrem(APPROVALS_INDEX, signal_id)
+        raw = self.r.getdel(self.approval_prefix + signal_id)
+        self.r.zrem(self.approvals_index, signal_id)
         return json.loads(raw) if raw else None
 
     def pending_approvals(self) -> list[dict]:
         """Approvals still inside their window. Expired ids are left in the index for expired_approval_ids(),
         the only remover, so the bot can mark their signals expired whoever polls first."""
         out = []
-        for sid in self.r.zrangebyscore(APPROVALS_INDEX, time.time(), "+inf"):
-            raw = self.r.get(APPROVAL_PREFIX + sid)
+        for sid in self.r.zrangebyscore(self.approvals_index, time.time(), "+inf"):
+            raw = self.r.get(self.approval_prefix + sid)
             if raw:
                 out.append(json.loads(raw))
         return out
 
     def clear_approvals(self) -> list[str]:
         """Drop every pending approval (bot start-up: approvals from a previous session must never execute)."""
-        ids = list(self.r.zrange(APPROVALS_INDEX, 0, -1))
+        ids = list(self.r.zrange(self.approvals_index, 0, -1))
         for sid in ids:
-            self.r.delete(APPROVAL_PREFIX + sid)
-        self.r.delete(APPROVALS_INDEX)
+            self.r.delete(self.approval_prefix + sid)
+        self.r.delete(self.approvals_index)
         return ids
 
     def expired_approval_ids(self) -> list[str]:
         """Signal ids whose approval window has passed (caller marks them expired)."""
-        ids = self.r.zrangebyscore(APPROVALS_INDEX, 0, time.time())
+        ids = self.r.zrangebyscore(self.approvals_index, 0, time.time())
         if ids:
-            self.r.zrem(APPROVALS_INDEX, *ids)
+            self.r.zrem(self.approvals_index, *ids)
         return list(ids)
 
     # ------------------------------------------------------------------ events / commands
 
     def publish_event(self, type_: EventType, data: dict | None = None) -> None:
-        self.r.publish(EVENT_CHANNEL, json.dumps({"type": type_.value, "ts": time.time(), "data": data or {}},
+        self.r.publish(self.event_channel, json.dumps({"type": type_.value, "ts": time.time(), "data": data or {}},
                                                  default=str))
 
     def subscribe_commands(self) -> redis.client.PubSub:
         ps = self.r.pubsub(ignore_subscribe_messages=True)
-        ps.subscribe(CMD_CHANNEL)
+        ps.subscribe(self.cmd_channel)
         return ps
 
     @staticmethod
@@ -214,14 +243,14 @@ class Bus:
         return out
 
     def ack(self, ack: Ack) -> None:
-        self.r.publish(ACK_CHANNEL, json.dumps(asdict(ack), default=str))
+        self.r.publish(self.ack_channel, json.dumps(asdict(ack), default=str))
 
     def send_command(self, cmd: Command, timeout: float = 5.0) -> Ack | None:
         """Publish a command and wait for the bot's ack (None on timeout)."""
         ps = self.r.pubsub(ignore_subscribe_messages=True)
-        ps.subscribe(ACK_CHANNEL)
+        ps.subscribe(self.ack_channel)
         try:
-            self.r.publish(CMD_CHANNEL, cmd.to_json())
+            self.r.publish(self.cmd_channel, cmd.to_json())
             deadline = time.time() + timeout
             while time.time() < deadline:
                 msg = ps.get_message(timeout=0.1)
@@ -232,3 +261,34 @@ class Bus:
             return None
         finally:
             ps.close()
+
+    # ------------------------------------------------------------------ published signal feed (multi-account)
+
+    def publish_signal(self, payload: dict) -> str:
+        """Append a central signal to the global feed; returns its stream id."""
+        return self.r.xadd(FEED_STREAM, {"data": json.dumps(payload, default=str)}, maxlen=FEED_MAXLEN,
+                           approximate=True)
+
+    def feed_cursor(self) -> str:
+        """This namespace's last-read feed id. First use starts at the current end, so a new executor never
+        replays signals published before it existed."""
+        cur = self.r.get(self.feed_cursor_key)
+        if cur:
+            return cur
+        last = self.r.xrevrange(FEED_STREAM, count=1)
+        cur = last[0][0] if last else "0-0"
+        self.r.set(self.feed_cursor_key, cur)
+        return cur
+
+    def read_feed(self, count: int = 50) -> list[tuple[str, dict]]:
+        """Signals published after this namespace's cursor, oldest first; advances the cursor."""
+        res = self.r.xread({FEED_STREAM: self.feed_cursor()}, count=count)
+        out = []
+        for _stream, entries in res or []:
+            for entry_id, fields in entries:
+                try:
+                    out.append((entry_id, json.loads(fields["data"])))
+                except (KeyError, ValueError):
+                    continue
+                self.r.set(self.feed_cursor_key, entry_id)
+        return out
