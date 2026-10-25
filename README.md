@@ -198,6 +198,13 @@ name (`trading_bot_pgdata`): run `scripts/stop.sh --all`, make sure `.env` has t
 move the folder, recreate `.venv` (`pip install -e '.[bridge,api,dashboard,telegram,research,dev]'`), then
 `scripts/start.sh` (and `ops/launchd/install.sh install all` if you want launchd).
 
+## Deploy to Contabo (always-on hosting)
+
+[docs/deploy-contabo.md](docs/deploy-contabo.md) is the step-by-step guide: a Linux services server (Postgres,
+Redis, API, dashboard over HTTPS, Telegram, nightly backups) and a Windows trading node (MT5 + the bot), joined by a
+WireGuard tunnel. The files are in `deploy/contabo/` (`linux/setup.sh`, `linux/services.sh`, `windows/setup-node.ps1`,
+`mac/export-db.sh` to move this Mac's database). Never run the Mac bot and the Contabo bot on the same MT5 account.
+
 ## Windows VPS (PRD Phase 9 preparation)
 
 The same code runs on a Windows VPS with `MT5_BRIDGE=native` (in-process MetaTrader5, no Wine bridge):

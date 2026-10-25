@@ -19,11 +19,13 @@ import sys
 import time
 from collections.abc import Callable
 
-from bot.bus import Bus
+from bot.bus import CENTRAL_NS, Bus
 from bot.config import get_settings
 
 
 def process_alive(pid: int) -> bool:
+    if os.name == "nt":  # os.kill(pid, 0) would send CTRL_C_EVENT (= 0) on Windows, not test the pid
+        return _windows_process_alive(pid)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -31,6 +33,21 @@ def process_alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def _windows_process_alive(pid: int) -> bool:
+    import ctypes
+
+    process_query_limited_information, still_active = 0x1000, 259
+    k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    handle = k32.OpenProcess(process_query_limited_information, False, pid)
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        return bool(k32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == still_active
+    finally:
+        k32.CloseHandle(handle)
 
 
 def check(bus: Bus, max_age: float, now: float | None = None,
@@ -60,7 +77,7 @@ def terminate(pid: int, grace_s: float = 20.0, kill: Callable[[int, int], None] 
             return f"pid {pid} terminated"
         sleep(0.5)
     if alive(pid):
-        kill(pid, signal.SIGKILL)
+        kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))  # Windows: SIGTERM is already TerminateProcess
         return f"pid {pid} killed (did not stop within {grace_s:.0f}s)"
     return f"pid {pid} terminated"
 
@@ -71,7 +88,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kill", action="store_true", help="on a stale heartbeat, terminate that pid")
     ap.add_argument("--verbose", action="store_true", help="also print when the bot is alive")
     args = ap.parse_args(argv)
-    code, msg, pid = check(Bus.from_url(get_settings().redis_url), args.max_age)
+    s = get_settings()
+    bus = Bus.from_url(s.redis_url, account_id=s.account_id, namespace=CENTRAL_NS if s.role == "signal" else None)
+    code, msg, pid = check(bus, args.max_age)
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     if code != 0 or args.verbose:
         print(f"{stamp} liveness: {msg}", flush=True)

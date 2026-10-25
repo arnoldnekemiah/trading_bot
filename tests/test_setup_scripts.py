@@ -218,3 +218,81 @@ def test_windows_scripts_exist_and_reference_what_they_need():
     assert "init_env.py --bridge native" in start and "docker compose" in start and "TradingBot" in start
     doc = (ROOT / "docs" / "vps-windows.md").read_text()
     assert "MT5_BRIDGE=native" in doc and "not been executed on a" in doc and "ALLOW_LIVE=false" in doc
+
+
+def test_liveness_never_signals_a_pid_on_windows(monkeypatch):
+    """os.kill(pid, 0) sends CTRL_C_EVENT on Windows: the Windows branch must use the process API instead."""
+    import bot.liveness as lv
+
+    calls = []
+    monkeypatch.setattr(lv.os, "name", "nt")
+    monkeypatch.setattr(lv, "_windows_process_alive", lambda pid: calls.append(pid) or True)
+    monkeypatch.setattr(lv.os, "kill", lambda *a: pytest.fail("os.kill used to probe a pid on Windows"))
+    assert lv.process_alive(42) is True and calls == [42]
+
+
+def test_liveness_kill_falls_back_without_sigkill(monkeypatch):
+    import signal as real_signal
+
+    import bot.liveness as lv
+
+    class NoKill:
+        SIGTERM = real_signal.SIGTERM
+
+    monkeypatch.setattr(lv, "signal", NoKill)
+    sent = []
+    msg = lv.terminate(7, grace_s=0.5, kill=lambda pid, sig: sent.append(sig), sleep=lambda s: None,
+                       alive=lambda pid: True)
+    assert sent == [real_signal.SIGTERM, real_signal.SIGTERM] and "killed" in msg
+
+
+def test_liveness_reads_the_heartbeat_of_its_role(monkeypatch):
+    import bot.liveness as lv
+
+    r = fakeredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(lv.Bus, "from_url", classmethod(lambda cls, url, account_id=1, namespace=None:
+                                                        Bus(r, namespace or ("bot" if account_id == 1
+                                                                             else f"acct:{account_id}"))))
+    seen = []
+    monkeypatch.setattr(lv, "check", lambda bus, max_age: seen.append(bus.namespace) or (2, "x", None))
+    for role, acct, ns in (("single", 1, "bot"), ("executor", 5, "acct:5"), ("signal", 1, "central")):
+        monkeypatch.setattr(lv, "get_settings", lambda role=role, acct=acct: type(
+            "S", (), {"redis_url": "redis://x", "role": role, "account_id": acct})())
+        lv.main([])
+        assert seen[-1] == ns
+
+
+def test_init_env_for_a_trading_node_with_remote_services(init_env, monkeypatch):
+    run, tmp = init_env
+    monkeypatch.setenv("TB_POSTGRES_PASSWORD", "a" * 48)
+    monkeypatch.setenv("TB_REDIS_PASSWORD", "b" * 48)
+    v = run("--bridge", "native", "--remote-services", "10.8.0.1", "--role", "single", "--account-id", "1",
+            "--mt5-path", r"C:\Program Files\MetaTrader 5\terminal64.exe")
+    assert v["DATABASE_URL"] == f"postgresql+psycopg://bot:{'a' * 48}@10.8.0.1:5432/trading"
+    assert v["REDIS_URL"] == f"redis://:{'b' * 48}@10.8.0.1:6379/0"
+    assert v["POSTGRES_PASSWORD"] == ""  # no local database on a node
+    assert v["MT5_BRIDGE"] == "native" and v["ROLE"] == "single" and v["ACCOUNT_ID"] == "1"
+    assert v["MT5_PATH"].endswith("terminal64.exe")
+    monkeypatch.delenv("TB_POSTGRES_PASSWORD")  # a second run keeps the URLs and asks for nothing
+    monkeypatch.delenv("TB_REDIS_PASSWORD")
+    assert run("--remote-services", "10.8.0.1")["DATABASE_URL"] == v["DATABASE_URL"]
+
+
+def test_init_env_refuses_passwords_that_break_urls(init_env, monkeypatch):
+    run, tmp = init_env
+    monkeypatch.setenv("TB_POSTGRES_PASSWORD", "pa@ss/word")
+    with pytest.raises(SystemExit, match="breaks a connection URL"):
+        run("--remote-services", "10.8.0.1")
+
+
+def test_init_env_node_keeps_its_remote_database_on_later_runs(init_env, monkeypatch):
+    run, tmp = init_env
+    monkeypatch.setenv("TB_POSTGRES_PASSWORD", "c" * 48)
+    monkeypatch.setenv("TB_REDIS_PASSWORD", "d" * 48)
+    v = run("--remote-services", "10.8.0.1")
+    monkeypatch.delenv("TB_POSTGRES_PASSWORD")
+    monkeypatch.delenv("TB_REDIS_PASSWORD")
+    v2 = run()  # update.ps1 runs it without flags: no local database URL may replace the remote one
+    assert v2["SERVICES_HOST"] == "10.8.0.1"
+    assert v2["DATABASE_URL"] == v["DATABASE_URL"] and v2["REDIS_URL"] == v["REDIS_URL"]
+    assert v2["POSTGRES_PASSWORD"] == ""

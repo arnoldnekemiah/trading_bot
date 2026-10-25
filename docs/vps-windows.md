@@ -1,5 +1,9 @@
 # Running the bot on a Windows VPS (PRD Phase 9 preparation)
 
+> For Contabo (or any host with a separate Linux server for the database and dashboard), follow
+> [deploy-contabo.md](deploy-contabo.md) instead: it uses the `deploy/contabo/` scripts and a WireGuard tunnel, with no
+> Docker on the Windows node. This page covers a single Windows VPS that runs everything itself.
+
 The bot was built and tested on a Mac through the Wine rpyc bridge (`MT5_BRIDGE=mt5linux`). On Windows the same
 code talks to the MetaTrader5 package in-process (`MT5_BRIDGE=native`): `bot/adapters/mt5_api.py` has both
 backends and they share `bot/adapters/_mt5_helper.py`, so the calling convention that was fixed for

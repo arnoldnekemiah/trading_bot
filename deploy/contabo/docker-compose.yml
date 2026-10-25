@@ -1,0 +1,116 @@
+# Services server (Linux VPS on Contabo): Postgres, Redis, API, dashboard, Telegram and Caddy (HTTPS).
+# Guide: docs/deploy-contabo.md. Run through deploy/contabo/linux/services.sh (it adds the telegram profile when a
+# token is set):   deploy/contabo/linux/services.sh up
+#
+# Exposure:
+# - only Caddy publishes ports on the public address (80 for the certificate challenge, 443 for the dashboard);
+# - Postgres and Redis publish ONLY on the WireGuard address (WG_SERVER_IP), so the Windows trading node reaches them
+#   through the tunnel and nothing else can (Docker would bypass ufw for ports published on the public address);
+# - the API and the dashboard publish nothing: Caddy reaches the dashboard on the Docker network, the dashboard
+#   reaches the API the same way.
+name: trading_bot
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql+psycopg://bot:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in deploy/contabo/.env}@postgres:5432/trading
+  REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in deploy/contabo/.env}@redis:6379/0
+  JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in deploy/contabo/.env}
+  OWNER_USERNAME: ${OWNER_USERNAME:-owner}
+  OWNER_PASSWORD: ${OWNER_PASSWORD:-}
+  OWNER_PASSWORD_HASH: ${OWNER_PASSWORD_HASH:-}
+  TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
+  TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+  DISPLAY_TZ: ${DISPLAY_TZ:-Africa/Kampala}
+  LOG_DIR: /app/logs
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "20m", max-file: "5"}
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: bot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: trading
+    ports: ["${WG_SERVER_IP:-10.8.0.1}:5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bot -d trading"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    logging: *logging
+
+  redis:
+    image: redis:7
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    ports: ["${WG_SERVER_IP:-10.8.0.1}:6379:6379"]
+    volumes: ["redisdata:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    logging: *logging
+
+  api:
+    build: {context: ../.., dockerfile: docker/Dockerfile}
+    command: ["sh", "-c", "alembic upgrade head && uvicorn --factory api.main:create_app --host 0.0.0.0 --port 8000"]
+    environment: *app-env
+    volumes: ["../../config:/app/config:ro"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+    logging: *logging
+
+  dashboard:
+    build: {context: ../.., dockerfile: docker/Dockerfile}
+    command: ["streamlit", "run", "dashboard/app.py", "--server.address=0.0.0.0", "--server.port=8501",
+              "--browser.gatherUsageStats=false", "--server.headless=true"]
+    environment:
+      API_URL: http://api:8000
+      DISPLAY_TZ: ${DISPLAY_TZ:-Africa/Kampala}
+    depends_on: [api]
+    restart: unless-stopped
+    logging: *logging
+
+  telegram:
+    build: {context: ../.., dockerfile: docker/Dockerfile}
+    command: ["python", "-m", "bot.alerts"]
+    environment: *app-env
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+    logging: *logging
+    # Started only with the telegram profile (services.sh adds it when TELEGRAM_TOKEN is set). Only ONE Telegram
+    # service may poll a bot token: stop the Mac's telegram container before starting this one.
+    profiles: ["telegram"]
+
+  caddy:
+    image: caddy:2
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in deploy/contabo/.env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in deploy/contabo/.env}
+      BASIC_AUTH_USER: ${BASIC_AUTH_USER:?set BASIC_AUTH_USER in deploy/contabo/.env}
+      BASIC_AUTH_HASH: ${BASIC_AUTH_HASH:?run deploy/contabo/linux/services.sh hash-password}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [dashboard]
+    restart: unless-stopped
+    logging: *logging
+
+volumes:
+  pgdata:
+  redisdata:
+  caddy_data:
+  caddy_config:

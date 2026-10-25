@@ -1,0 +1,25 @@
+# HTTPS for the dashboard (Let's Encrypt certificate for DOMAIN, renewed automatically).
+# Basic auth is an extra lock in front of the dashboard's own login while it is owner-only; it goes away when client
+# logins arrive (PRD FR-28). The API is not published: the dashboard reaches it on the Docker network.
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	basic_auth {
+		{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	# Streamlit (its websocket upgrades are proxied automatically)
+	reverse_proxy dashboard:8501
+}
