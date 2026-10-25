@@ -1,4 +1,4 @@
-# order_block: written by research/run_research.py (2026-10-20), data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16.
+# order_block: written by research/run_research.py (2026-10-25), data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16.
 # Not chosen for any symbol (off). Verdict: meets the PRD criteria - see docs/research-report.pdf
 # GBPUSD not enabled: walk-forward OOS PF(R) 0.898 (-2.29R), holdout 3.74R
 name: order_block

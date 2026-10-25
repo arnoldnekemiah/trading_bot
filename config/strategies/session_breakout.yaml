@@ -1,7 +1,5 @@
-# session_breakout: written by research/run_research.py (2026-10-20), data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16.
+# session_breakout: written by research/run_research.py (2026-10-25), data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16.
 # Enabled for XAUUSD Verdict: meets the PRD criteria - see docs/research-report.pdf
-# EURUSD not enabled: walk-forward OOS PF(R) 0.894 (-11.54R), holdout 4.95R
-# USDJPY not enabled: walk-forward OOS PF(R) 0.932 (-2.64R), holdout -3.9R
 name: session_breakout
 version: 1
 magic: 260104

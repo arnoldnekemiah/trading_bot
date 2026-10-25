@@ -6,6 +6,7 @@ Reference material to keep next to the chart: a glossary, the essential formulas
 
 | Term | Meaning |
 |---|---|
+| Acceptance / reaction | Candles closing beyond a level / a wick that touches a level and turns away |
 | Ask | The price at which you can buy |
 | ATR | Average True Range: the average size of recent candles; a ruler for stops, buffers and impulses |
 | Base | A pause of 1-3 small candles before a strong move (supply and demand) |
@@ -27,6 +28,7 @@ Reference material to keep next to the chart: a glossary, the essential formulas
 | Expectancy | Average result per trade, usually in R |
 | Fair value gap (FVG) | A three-candle gap where price traded only one way; price often returns to it |
 | Fresh zone | A zone price has not returned to since it formed |
+| High-volume cluster | The busy price rows next to the point of control, traded as one zone |
 | Holdout | Data kept aside and tested only once, at the end |
 | Impulse | A large candle showing strong one-sided pressure; at least 1.5 ATR in this book |
 | Leg-out | The strong move away from a base |
@@ -41,6 +43,7 @@ Reference material to keep next to the chart: a glossary, the essential formulas
 | Overfitting | Settings that fit past noise rather than a real edge |
 | Pending order | An order that waits for a price: buy/sell limit, buy/sell stop, stop-limit |
 | Pip / point | Traditional unit of movement (0.0001; 0.01 for yen pairs) / smallest quoted step |
+| Point of control (POC) | The price with the most traded volume in a session's volume profile |
 | Position / swing / day trading, scalping | Styles holding for weeks-months / days-weeks / hours / minutes |
 | Profit factor | Total won ÷ total lost |
 | Pullback | A move against the trend that does not break its structure |
@@ -56,6 +59,9 @@ Reference material to keep next to the chart: a glossary, the essential formulas
 | Support / resistance | Price zones where buying / selling has repeatedly appeared |
 | Swap | Overnight financing charged or paid at rollover |
 | Swing high / low | A local peak / trough; 3 candles on each side in this book |
+| Tick volume | The number of price changes at the broker; forex's stand-in for traded volume |
+| Value area (VAH / VAL) | The prices holding 70% of a session's volume; its high and its low |
+| Volume profile | Traded volume shown at each price instead of over time |
 | Walk-forward | Repeatedly choosing settings on one period and testing them on the next |
 
 ##* Appendix B: Formula sheet
@@ -140,6 +146,14 @@ Reference material to keep next to the chart: a glossary, the essential formulas
 - First return within 24 hours; entry candle on the right side of the 200 EMA.
 - Stop 0.2 ATR beyond the distal line; target 2R; time exit as for order blocks.
 - Remember: this version lost money in testing; use it only after testing your own stricter rules.
+:::
+
+:::checklist Volume profile (M15)
+- Profile of the previous UTC day (fixed range): POC, high-volume cluster, VAH and VAL at 70%.
+- POC bounce: previous close outside the value area; first return into the cluster; close back out with a wick ≥ 40% of the candle; stop 0.2 ATR beyond the cluster; 2R.
+- Value-area reversal: previous close inside; first close outside and ≥ 0.5 ATR beyond the edge; first close back inside; stop beyond the extreme; target the other edge (≥ 1R).
+- Breakout: first close beyond the edge on ≥ 1.5× average tick volume; no close back inside; retest within 0.3 ATR; first close beyond the post-break extreme; stop beyond the retest; 2R.
+- Trigger closes 07:00-17:00 UTC; one trade per day; time exit 8 hours / before rollover.
 :::
 
 ##* Appendix E: Trading plan template
@@ -381,53 +395,60 @@ Reference material to keep next to the chart: a glossary, the essential formulas
 2. It uses the whole base of small candles before the move instead of the single last opposite candle, and does not require a break of structure.
 3. For example: higher-timeframe trend agreement, a leg-out of at least 2 ATR, and the zone in discount (premium for supply). Test them by hand on at least 50 trades, then forward-test on demo.
 
-### Chapter 33. Trade management
+### Chapter 33. Strategy 6: Volume profile
+
+1. The price with the most traded volume in the previous session. Price rarely turns at an exact price; the busy rows around the POC act together as the barrier, so the whole cluster is traded as a zone.
+2. Yes: the previous close was inside, price closed below VAL, got 0.0025 below it (more than 0.5 × 0.0012 = 0.0006), then closed back inside. Stop = 1.0975 − 0.2 × 0.0012 = **1.09726**; target = VAH **1.1060**. Risk 1.1004 − 1.09726 = 0.00314, reward 0.0056 = 1.8R, more than 1R: allowed.
+3. Many first breaks fall straight back into the value area. A pullback that holds the edge, followed by a new high, shows the market accepted the higher prices; it also gives a nearby stop.
+4. The count of price changes at one broker, because forex has no central exchange reporting traded contracts. It follows real activity only approximately, so a filter such as "1.5 times the average volume" is less reliable than on an exchange.
+
+### Chapter 34. Trade management
 
 1. Better entry price and no need to watch; but it fills on moves that slice straight through the zone.
 2. Many strategies earn their edge from a minority of large winners; taking profit early shrinks them.
 3. Your own rules, for example: market entry at the trigger close, fixed 2R target, no stop moves, close before 20:30 UTC.
 
-### Chapter 34. Testing a strategy yourself
+### Chapter 35. Testing a strategy yourself
 
 1. Seeing the future makes you take the trades that worked and skip the ones that failed, so the test flatters the strategy.
 2. Settings that fit past noise; walk-forward testing judges settings only on data they were not chosen on.
 3. 20 trades is too few to judge. Continue the test to 50-100 trades, check the results over time, then forward-test on demo.
 4. Looking more than once lets it influence your choices, so it stops being unseen data.
 
-### Chapter 35. Your trading plan
+### Chapter 36. Your trading plan
 
 1. Your own plan.
 2. You control your process completely; results over a few weeks are mostly luck.
 3. The risk rules, the management rules, the news and weekend rules and the trading hours.
 
-### Chapters 36 to 38. Psychology, consistency and the journal
+### Chapters 37 to 39. Psychology, consistency and the journal
 
-Mostly your own answers. Chapter 36, question 3: writing the checklist and numbers forces a calm decision and makes impulsive, oversized trades obvious. Chapter 37, question 1: for example "take every valid setup and only valid setups" and "risk exactly 0.5% per trade"; question 2: read from the streak table; question 3: variance and normal losing streaks. Chapter 38, question 1: date and time, instrument and direction, entry, stop and target, result in R, rules followed; question 2: a win outside the rules rewards a habit that will lose money over time.
+Mostly your own answers. Chapter 37, question 3: writing the checklist and numbers forces a calm decision and makes impulsive, oversized trades obvious. Chapter 38, question 1: for example "take every valid setup and only valid setups" and "risk exactly 0.5% per trade"; question 2: read from the streak table; question 3: variance and normal losing streaks. Chapter 39, question 1: date and time, instrument and direction, entry, stop and target, result in R, rules followed; question 2: a win outside the rules rewards a habit that will lose money over time.
 
-### Chapter 39. Brokers and platforms
+### Chapter 40. Brokers and platforms
 
 1. On the regulator's own register, because a broker's website can claim licences it does not hold or for a different entity.
 2. When the commission plus the raw spread is less than the standard spread on the instruments and hours you trade.
 3. Less slippage on demo, and weaker emotions without real money.
 
-### Chapter 40. Orders and trading costs
+### Chapter 41. Orders and trading costs
 
 1. A buy stop at 4,170.
 2. So it still works if your computer, power or internet fails.
 3. Swap, because the trade is closed before the rollover; it still pays the spread.
 
-### Chapter 41. Avoiding scams
+### Chapter 42. Avoiding scams
 
 1. For example: guaranteed returns, fixed monthly percentages, winners-only screenshots, pressure to act or recruit, requests for passwords.
 2. Are you licensed (and where can I check)? Can I see every trade for a year, including losses? Why sell signals if they make 30% a month?
 3. They target people who are already desperate and charge upfront fees for recoveries that never happen.
 
-### Chapter 42. A complete trading day
+### Chapter 43. A complete trading day
 
 1. Prepare (calendar, account, top-down analysis, written plan, alerts); wait; mark the setup when it forms; at the trigger, run the checklist, size and place the order with stop and target; do not interfere; review in the journal.
 2. The smallest position, 0.01 lot, would risk the stop distance × 100 ounces × 0.01, which is more than $10 (1% of $1,000).
 3. Record it exactly the same way and check that every rule was followed. If it was, change nothing: losses are a normal part of the strategy's results.
 
-### Chapter 43. The 90-day path
+### Chapter 44. The 90-day path
 
 Your own plan. The day-90 review should report at least: number of trades, expectancy in R, maximum drawdown and rule compliance. Before going live: at least 90 days and 30-40 demo trades, complete rule compliance, results consistent with your tests, and money you can afford to lose.

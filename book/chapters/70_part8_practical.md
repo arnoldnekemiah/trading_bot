@@ -47,7 +47,7 @@ MetaTrader 5 is the platform used throughout this book: it offers more order typ
 
 ### Demo versus live
 
-A demo account uses virtual money with real prices. It is the right place to learn the platform, test rules and build a track record. It differs from live trading in two ways: execution can be slightly kinder (less slippage), and there is no real money at stake, so emotions are weaker. That is why the step from demo to live should be small (Chapter 34).
+A demo account uses virtual money with real prices. It is the right place to learn the platform, test rules and build a track record. It differs from live trading in two ways: execution can be slightly kinder (less slippage), and there is no real money at stake, so emotions are weaker. That is why the step from demo to live should be small (Chapter 35).
 
 :::takeaways
 - Check the exact entity and its licence on the regulator's own register.
@@ -142,7 +142,7 @@ Costs are certain; profits are not. A strategy's edge has to be larger than its 
 | Screenshots of winning trades only | Anyone can screenshot winners; ask for every trade |
 | Pressure to act fast or to recruit others | A hallmark of fraud |
 | Requests for your password, or to deposit with "their" broker | Never share login credentials |
-| A perfect backtest with no live record | Overfitting at best (Chapter 34), fraud at worst |
+| A perfect backtest with no live record | Overfitting at best (Chapter 35), fraud at worst |
 
 :::note A checklist before you pay or share anything
 - Is the firm or person licensed? Check the regulator's own register (in Uganda, the Capital Markets Authority).

@@ -236,7 +236,8 @@ def test_empty_portfolio_pieces_handle_no_trades():
     assert news_day_split(empty, [date(2026, 1, 2)], 10_000.0)["news_days"] == {"trades": 0}
 
 
-@pytest.mark.parametrize("name", ["order_block", "supply_demand", "session_breakout", "quiet_range"])
+@pytest.mark.parametrize("name", ["order_block", "supply_demand", "session_breakout", "quiet_range",
+                                  "volume_profile"])
 def test_timeframes_match_the_shipped_configs(name):
     assert load_strategy_config(name, FIXTURE_CONFIG).timeframe == TIMEFRAMES[name]
 
@@ -244,6 +245,28 @@ def test_timeframes_match_the_shipped_configs(name):
 def test_grid_sizes():
     assert len(combos("order_block")) == 432 and len(combos("supply_demand")) == 288
     assert len(combos("session_breakout")) == 288
+    assert len(combos("volume_profile")) == 192
+    assert {tuple(p["setups"]) for p in combos("volume_profile")} >= {("va_reversal",), ("breakout",)}
     assert len(combos("quiet_range", [[{"window_start_utc": "22:00"}, {"window_start_utc": "03:00"}]])) == 32
     assert any(p.get("tz") == "Europe/London" for p in combos("session_breakout"))
     assert any("exit.min_stop_atr" not in p for p in combos("order_block"))  # today's behaviour stays in the grid
+
+
+
+def test_volume_profile_configs_carry_the_rollover_and_entry_window():
+    from research.run_research import final_config, trading_window
+
+    cfg = final_config("volume_profile", "XAUUSD", {"exit.rr": 3.0, "session.end_utc": "12:00"}, "22:00",
+                       config_dir=FIXTURE_CONFIG)
+    p = cfg.params_for("XAUUSD")
+    assert p.exit.rollover_utc == "22:00" and p.exit.rr == 3.0
+    assert trading_window("volume_profile", p) == ("07:00", "12:00", None)
+
+
+def test_lab_data_cut_keeps_bars_up_to_the_end_time():
+    from research.run_research import cut
+
+    idx = pd.date_range("2026-10-15 20:00", periods=6, freq="h", tz="UTC")
+    df = pd.DataFrame({"close": range(6)}, index=idx)
+    assert cut(df, None) is df
+    assert list(cut(df, "2026-10-15T22:00:00+00:00")["close"]) == [0, 1, 2]

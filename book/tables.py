@@ -4,6 +4,7 @@ config and the project's own functions (sizing, strategy rules, backtester), nev
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 
 import numpy as np
@@ -203,22 +204,39 @@ def ob_rules(data: BookData, arg: str):
                   "for gold on out-of-sample data."), None
 
 
+STRATEGY_NAMES = {"order_block": "order blocks", "supply_demand": "supply and demand",
+                  "session_breakout": "Asian-range breakout", "volume_profile": "volume profile",
+                  "quiet_range": "quiet-hours range"}
+
+
+def strategy_name(key: str) -> str:
+    return STRATEGY_NAMES.get(key, key.replace("_", " "))
+
+
 @tab_("lab_results")
 def lab_results(data: BookData, arg: str):
+    """arg = comma-separated strategies to show (default: order blocks and supply/demand)."""
     lab = data.lab_summary()
-    rows = [["Strategy", "Instrument", "Out-of-sample trades", "Profit factor (R)", "Total R", "Holdout trades",
+    rows = [["Strategy", "Instrument", "Trades out of sample", "Profit factor (R)", "Total R", "Holdout trades",
              "Holdout total R", "Chosen"]]
     if not len(lab):
         rows.append(["(not available in this build)"] + [""] * 7)
         return rows, "Walk-forward results."
+    shown = [x for x in (arg or "order_block,supply_demand").split(",") if x]
+    tested = len(lab["strategy"].unique())
+    backtests = int(lab["combos"].sum()) if "combos" in lab else 0
+    lab = lab[lab["strategy"].isin(shown)]
+    lab = lab.assign(_o=lab["strategy"].map(shown.index)).sort_values(["symbol", "_o"])
     for _, r in lab.iterrows():
-        rows.append([r["strategy"].replace("_", " "), short(r["symbol"]), f"{int(r.get('oos_trades', 0) or 0)}",
+        rows.append([strategy_name(r["strategy"]), short(r["symbol"]), f"{int(r.get('oos_trades', 0) or 0)}",
                      f"{float(r.get('oos_pf_r', float('nan'))):.2f}", f"{float(r.get('oos_sum_r', 0)):+.1f}",
                      f"{int(r.get('holdout_trades', 0) or 0)}", f"{float(r.get('holdout_sum_r', 0)):+.1f}",
                      "yes" if r.get("chosen") in (True, "True") else ""])
-    return rows, ("Order blocks against supply and demand in a walk-forward test on Exness data (720 backtests, "
-                  "Standard-account costs). Profit factor = winning R / losing R; above 1 means the winners "
-                  "outweighed the losers.")
+    names = " and ".join(strategy_name(x) for x in shown)
+    return rows, (f"Walk-forward results for {names} on Exness data, part of one test of {tested} strategies "
+                  f"({backtests:,} backtests, Standard-account costs): {', '.join(strategy_name(x) for x in TESTED)}. "
+                  f"Profit factor = winning R / losing R; above 1 means the winners outweighed the losers. Chosen = "
+                  f"the best (or least bad) out-of-sample result on that instrument among the {tested}.")
 
 
 @tab_("ob_stats")
@@ -377,6 +395,7 @@ def cheat_sheet(data: BookData, arg: str):
 # =========================================================================== styles and strategies (Parts IV-V)
 
 FOREX4 = ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD"]
+TESTED = ["session_breakout", "order_block", "supply_demand", "volume_profile", "quiet_range"]
 TF_PIPS = ["M1", "M5", "M15", "H1", "H4", "D1"]
 
 
@@ -494,3 +513,58 @@ def day_trade_table(data: BookData, arg: str):
                        f"{pd.Timestamp(t['close_time']):%H:%M} UTC"), ("Result", f"{t['r_multiple']:+.2f}R")]
     rows += [[a, str(b)] for a, b in lines]
     return rows, "The trade, step by step, with the position size for two account sizes."
+
+
+VP_SETUP_NAMES = {"breakout": "Breakout", "va_reversal": "VA reversal", "poc_bounce": "POC bounce"}
+
+
+@tab_("vp_setups")
+def vp_setups(data: BookData, arg: str):
+    """The textbook volume-profile test split by setup."""
+    rows = [["Instrument"] + [f"{name} {k}" for name in VP_SETUP_NAMES.values() for k in ("trades", "avg R")]]
+    for sym in FOREX4:
+        t = data.backtest("volume_profile", sym)
+        setup = t["signal_reason"].str.extract(r"volume profile (\w+)")[0] if len(t) else pd.Series(dtype=str)
+        cells = [short(sym)]
+        for key in VP_SETUP_NAMES:
+            r = t.loc[setup == key, "r_multiple"] if len(t) else pd.Series(dtype=float)
+            cells += [str(len(r)), f"{r.mean():+.2f}" if len(r) else "-"]
+        rows.append(cells)
+    return rows, ("The same test split by setup: number of trades and average result per trade (R). With one trade "
+                  "per instrument per day, a setup that triggers early in the day takes the place of later ones.")
+
+
+def _vp_settings(params: dict) -> str:
+    setups = ", ".join(VP_SETUP_NAMES[x] for x in params.get("setups", list(VP_SETUP_NAMES)))
+    window = "London+NY profile" if params.get("profile_start_utc") == "07:00" else "UTC-day profile"
+    session = f"entries {params.get('session.start_utc', '07:00')}-{params.get('session.end_utc', '17:00')}"
+    extras = [f"{params.get('exit.rr', 2.0):g}R"]
+    if params.get("poc_trend") == "sequence":
+        extras.append("POC sequence")
+    if params.get("breakout_volume_mult", 1.5):
+        extras.append("volume filter")
+    return f"{setups}; {window}; {session}; " + ", ".join(extras)
+
+
+@tab_("vp_lab")
+def vp_lab(data: BookData, arg: str):
+    """Walk-forward results of the volume-profile settings against the other strategies, per instrument."""
+    lab = data.lab_summary()
+    rows = [["Instrument", "Trades out of sample", "Profit factor (R)", "Total R", "Holdout R",
+             "Settings the test chose", "Best strategy overall"]]
+    vp = lab[lab["strategy"] == "volume_profile"] if len(lab) else lab
+    if not len(vp):
+        rows.append(["(not available in this build)"] + [""] * 6)
+        return rows, "Walk-forward results of the volume-profile settings."
+    for _, r in vp.sort_values("symbol").iterrows():
+        best = lab[(lab["symbol"] == r["symbol"]) & lab["chosen"].isin([True, "True"])]
+        rows.append([short(r["symbol"]), f"{int(r.get('oos_trades', 0) or 0)}",
+                     f"{float(r.get('oos_pf_r', float('nan'))):.2f}", f"{float(r.get('oos_sum_r', 0)):+.1f}",
+                     f"{float(r.get('holdout_sum_r', 0)):+.1f}", _vp_settings(json.loads(r["params"])),
+                     strategy_name(best["strategy"].iat[0]) if len(best) else "none"])
+    n = int(vp["combos"].iat[0]) if "combos" in vp else 0
+    return rows, (f"Volume profile in the walk-forward test: {n} combinations of setups, profile session, filters, "
+                  f"target and hours per instrument; each 12-month training slice picked the best, which was then "
+                  f"traded on the next 3 months. The last 12 months were kept aside and checked once. Best strategy "
+                  f"overall = the best (or least bad) out-of-sample result among the strategies tested: "
+                  f"{', '.join(strategy_name(x) for x in TESTED)}.")

@@ -1,6 +1,7 @@
 from bot.strategies.base import Decision, MarketData, Strategy
 from bot.strategies.quiet_range import QuietRange
 from bot.strategies.session_breakout import SessionBreakout
+from bot.strategies.volume_profile import VolumeProfile
 from bot.strategies.zones import OrderBlock, SupplyDemand
 
 STRATEGIES: dict[str, Strategy] = {
@@ -8,7 +9,9 @@ STRATEGIES: dict[str, Strategy] = {
     "order_block": OrderBlock(),
     "supply_demand": SupplyDemand(),
     "session_breakout": SessionBreakout(),
+    "volume_profile": VolumeProfile(),
 }
 
 __all__ = ["STRATEGIES", "Decision", "MarketData", "OrderBlock", "QuietRange", "SessionBreakout", "Strategy",
-           "SupplyDemand"]
+           "SupplyDemand",
+           "VolumeProfile"]

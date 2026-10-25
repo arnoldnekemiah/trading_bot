@@ -38,6 +38,21 @@ def short(sym: str) -> str:
     return SHORT.get(sym, LABEL.get(sym, sym))
 
 
+@cache
+def code_fingerprint(strategy: str) -> str:
+    """Short hash of the strategy's source module and the backtester: a cached test is only reused for the same
+    code."""
+    import inspect
+
+    from book.strategies import TEACHING
+    from bot.strategies import STRATEGIES
+    from research.backtest import engine as backtest_engine
+
+    obj = TEACHING.get(strategy) or STRATEGIES[strategy]
+    src = inspect.getsource(inspect.getmodule(type(obj))) + inspect.getsource(backtest_engine)
+    return hashlib.md5(src.encode()).hexdigest()[:6]
+
+
 class BookData:
     def __init__(self, synthetic: bool = False, data_dir: Path = DATA_DIR, reports_dir: Path = REPORTS_DIR,
                  config_dir: Path | None = None, cache_dir: Path | None = None, synthetic_days: int = 150):
@@ -138,14 +153,21 @@ class BookData:
         from research.run_research import nested
 
         base = load_strategy_config(strategy, self.config_dir) if self.config_dir else load_strategy_config(strategy)
-        defaults = deep_merge(deep_merge(base.defaults, base.overrides.get(sym, {})), nested(params or {}))
+        # the YAML defaults are the textbook settings; per-symbol overrides (settings chosen by a walk-forward test)
+        # are never mixed in: a chosen setting is always passed explicitly as `params`
+        defaults = deep_merge(base.defaults, nested(params or {}))
         return StrategyConfig(name=strategy, version=0, magic=1, timeframe=timeframe or base.timeframe,
                               symbols=[sym], defaults=defaults)
 
     def backtest(self, strategy: str, sym: str, params: dict | None = None, risk_pct: float = 0.5) -> pd.DataFrame:
         """Trades of one strategy/symbol over the whole history (same engine and costs as the lab). Cached."""
-        digest = hashlib.md5(json.dumps(params or {}, sort_keys=True).encode()).hexdigest()[:8]
-        key = f"{strategy}_{sym}_{digest}"
+        from book.strategies import TEACHING
+
+        # the key covers the settings actually tested and the code: a changed YAML default or engine never
+        # reuses an old result
+        settings = params or {} if strategy in TEACHING else self.strategy_config(strategy, sym, params).model_dump()
+        digest = hashlib.md5(json.dumps(settings, sort_keys=True, default=str).encode()).hexdigest()[:8]
+        key = f"{strategy}_{sym}_{digest}_{code_fingerprint(strategy)}"
         end = self.m1(sym).index[-1]
         path = self.cache_dir / f"{'syn_' if self.synthetic else ''}{key}_{end:%Y%m%d}.csv"
         if path.exists():
@@ -154,7 +176,7 @@ class BookData:
                 if c in t:
                     t[c] = pd.to_datetime(t[c], utc=True)
             return t
-        from book.strategies import TEACHING, TeachingConfig
+        from book.strategies import TeachingConfig
         from bot.strategies import STRATEGIES
         from research.backtest.engine import Backtester, SymbolData, research_risk_config
         from research.run_research import WARMUP_DAYS, costs_for

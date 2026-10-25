@@ -46,15 +46,14 @@ import yaml
 
 from bot.analytics.metrics import summarize
 from bot.config import (
-    PARAMS_BY_STRATEGY,
     PROJECT_ROOT,
     RiskConfig,
     StrategyConfig,
-    ZoneParams,
     deep_merge,
     load_risk_config,
     load_strategy_config,
     parse_hhmm,
+    uses_trade_exit,
 )
 from bot.reporting.pdf import PdfReport, add_performance, line_figure
 from bot.strategies import STRATEGIES
@@ -137,7 +136,7 @@ def final_config(strategy: str, symbol: str, params: dict, rollover_utc: str, co
     """The one place that turns a grid point into a config: the YAML defaults + the dotted params; zone engines
     get the risk config's rollover in exit.rollover_utc so the config states what was tested."""
     defaults = deep_merge(load_strategy_config(strategy, config_dir).defaults, nested(params))
-    if PARAMS_BY_STRATEGY[strategy] is ZoneParams:
+    if uses_trade_exit(strategy):
         defaults.setdefault("exit", {})["rollover_utc"] = rollover_utc
     return StrategyConfig(name=strategy, version=0, magic=1, timeframe=timeframe or TIMEFRAMES[strategy],
                           symbols=[symbol], defaults=defaults)
@@ -256,19 +255,24 @@ def holdout_note(holdout_start: datetime, looks: int, others: dict[str, int]) ->
 # --------------------------------------------------------------------------- worker
 
 
-def _load(symbol: str, tf: str) -> tuple[SymbolData, object]:
-    key = (symbol, tf)
+def cut(df: pd.DataFrame, end: str | None) -> pd.DataFrame:
+    """Bars up to `end` (ISO time, inclusive); all of them when None."""
+    return df if end is None else df[df.index <= pd.Timestamp(end)]
+
+
+def _load(symbol: str, tf: str, end: str | None = None) -> tuple[SymbolData, object]:
+    key = (symbol, tf, end)
     if key not in _DATA:
-        m1 = load_bars(symbol, "M1")
-        bars = load_bars(symbol, "M5") if tf == "M5" else resample(m1, 900 if tf == "M15" else 3600)
+        m1 = cut(load_bars(symbol, "M1"), end)
+        bars = cut(load_bars(symbol, "M5"), end) if tf == "M5" else resample(m1, 900 if tf == "M15" else 3600)
         _DATA[key] = (SymbolData(bars, m1), load_spec(symbol))
     return _DATA[key]
 
 
 def run_combo(task: tuple) -> tuple[str, str, str, list[dict]]:
-    strategy, symbol, params, risk_data, rollover = task
+    strategy, symbol, params, risk_data, rollover, *rest = task
     tf = TIMEFRAMES[strategy]
-    data, spec = _load(symbol, tf)
+    data, spec = _load(symbol, tf, rest[0] if rest else None)
     cfg = final_config(strategy, symbol, params, rollover, timeframe=tf)
     bt = Backtester(STRATEGIES[strategy], cfg, RiskConfig.model_validate(risk_data), {symbol: spec},
                     costs_for(symbol, rollover), STARTING_EQUITY)
@@ -291,6 +295,13 @@ def main() -> None:
                          "written as research_quick_<ts>.pdf and docs/ is left alone)")
     ap.add_argument("--from-results", metavar="PARQUET", help="skip the grid: analyse this cached lab_results")
     ap.add_argument("--results-out", default=str(RESULTS_CACHE), help="where a fresh grid run caches its trades")
+    ap.add_argument("--data-end", metavar="ISO",
+                    help="use data up to this time only (default: all; with --from-results: the cache's data_end), "
+                         "so a new engine can be tested on exactly the period of an earlier lab run")
+    ap.add_argument("--grid-only", action="store_true",
+                    help="run and cache the backtests, then stop: no analysis, no holdout look, no reports")
+    ap.add_argument("--also-results", metavar="PARQUET", action="append", default=[],
+                    help="with --from-results: merge more cached backtests (e.g. a new engine's grid-only run)")
     args = ap.parse_args()
     owner_risk = load_risk_config()
     risk_pct = owner_risk.limits.risk_per_trade_pct or 0.5
@@ -300,8 +311,20 @@ def main() -> None:
     results: dict[tuple[str, str], dict[str, pd.DataFrame]] = {}
     if args.from_results:
         results = load_results(Path(args.from_results))
-        if load_meta(Path(args.from_results)).get("quick"):
+        meta_in = load_meta(Path(args.from_results))
+        if meta_in.get("quick"):
             args.quick = True  # a plumbing cache: no holdout look, no docs/ overwrite
+        for extra_path in args.also_results:
+            extra_meta = load_meta(Path(extra_path))
+            if extra_meta.get("data_end") and meta_in.get("data_end"):
+                gap = abs(pd.Timestamp(extra_meta["data_end"]) - pd.Timestamp(meta_in["data_end"]))
+                if gap > pd.Timedelta(hours=1):  # minutes apart = the last bar of a re-export; days = another period
+                    raise SystemExit(f"{extra_path} covers data to {extra_meta['data_end']}, {args.from_results} to "
+                                     f"{meta_in['data_end']}: re-run it with --data-end {meta_in['data_end']}")
+                if gap:
+                    print(f"note: {extra_path} ends {gap} from {args.from_results} (last bar of the export)")
+            results.update(load_results(Path(extra_path)))
+        args.data_end = args.data_end or meta_in.get("data_end")
         symbols = sorted({sym for _, sym in results})
         strategies = sorted({strat for strat, _ in results})
         n_tasks = sum(len(r) for r in results.values())
@@ -312,7 +335,7 @@ def main() -> None:
         strategies = [s.strip() for s in args.strategies.split(",")]
     research_risk = research_risk_config(owner_risk, risk_pct, symbols)
 
-    m1 = {s: load_bars(s, "M1") for s in symbols}
+    m1 = {s: cut(load_bars(s, "M1"), args.data_end) for s in symbols}
     specs = {s: load_spec(s) for s in symbols}
     data_end = min(df.index[-1] for df in m1.values()).to_pydatetime()
     data_start = max(df.index[0] for df in m1.values()).to_pydatetime()
@@ -332,7 +355,8 @@ def main() -> None:
             for strat in strategies:
                 grid = combos(strat, extra if strat == "quiet_range" else None)
                 for params in grid[:2] if args.quick else grid:
-                    tasks.append((strat, s, params, research_risk.model_dump(), research_risk.rollover_utc))
+                    tasks.append((strat, s, params, research_risk.model_dump(), research_risk.rollover_utc,
+                                  args.data_end))
         n_tasks = len(tasks)
         print(f"running {n_tasks} backtests on {args.workers} workers...", flush=True)
         for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
@@ -355,6 +379,10 @@ def main() -> None:
             # cache after every symbol: an interrupted run keeps the finished symbols (--from-results)
             print(f"  {s} done ({done}/{n_tasks}); cached in {save_results(results, Path(args.results_out), meta)}",
                   flush=True)
+        if args.grid_only:
+            print(f"grid only: {n_tasks} backtests cached in {args.results_out}; analyse with --from-results "
+                  f"<cache> --also-results {args.results_out}", flush=True)
+            return
     looks, other_looks = bump_holdout_looks(HOLDOUT_LOOKS, holdout_start,
                                             fresh=not args.from_results and not args.quick)
 
@@ -519,7 +547,7 @@ def write_configs(strategies, chosen, chosen_params, trade_syms, max_spread, ver
         data = cfg.model_dump()
         data["symbols"] = mine
         data["overrides"] = {s: nested(chosen_params[(strat, s)]) for s in mine}
-        if PARAMS_BY_STRATEGY[strat] is ZoneParams:
+        if uses_trade_exit(strat):
             data.setdefault("defaults", {}).setdefault("exit", {})["rollover_utc"] = rollover_utc
         head = [f"# {strat}: written by research/run_research.py ({datetime.now(UTC):%Y-%m-%d}), data "
                 f"{data_start:%Y-%m-%d} -> {data_end:%Y-%m-%d}, holdout from {holdout_start:%Y-%m-%d}.",
@@ -584,7 +612,7 @@ def save_baselines(repo, stamp, chosen, chosen_params, trade_syms, versions, hol
     for strat, syms in by_strat.items():
         base = load_strategy_config(strat)
         defaults = dict(base.defaults)
-        if PARAMS_BY_STRATEGY[strat] is ZoneParams:
+        if uses_trade_exit(strat):
             defaults = deep_merge(defaults, {"exit": {"rollover_utc": live_risk.rollover_utc}})
         cfg = StrategyConfig(name=strat, version=versions.get(strat) or 0, magic=base.magic, timeframe=base.timeframe,
                              symbols=syms, defaults=defaults,

@@ -35,7 +35,7 @@ The book has nine parts. Read them in order the first time; each builds on the o
 | III. Technical analysis | Read candles, structure, levels, indicators and several timeframes, and analyse a chart from the top down |
 | IV. Risk management | Size every trade, place stops and targets, and protect your account |
 | V. Trading styles | Choose between scalping, day, swing and position trading and set up the routine that goes with it |
-| VI. Strategies step by step | Trade five complete strategies with exact rules, manage trades, test any strategy yourself and write your trading plan |
+| VI. Strategies step by step | Trade six complete strategies with exact rules, manage trades, test any strategy yourself and write your trading plan |
 | VII. Psychology and consistency | Manage fear and greed, follow your plan and keep a journal |
 | VIII. Practical matters | Choose a broker, use every order type, understand costs and avoid scams |
 | IX. Trading on your own | Run a complete trading day from preparation to review, and follow a 90-day path to trading independently |
@@ -62,6 +62,6 @@ Boxes in the text:
 ### A suggested study path
 
 1. **Weeks 1-4:** read Parts I to IV and do every drill. By the end you can analyse a chart from the top down and size any trade.
-2. **Weeks 5-8:** read Parts V and VI. Choose one style and one strategy, test it by hand on past charts (Chapter 34), then trade it on the demo account.
+2. **Weeks 5-8:** read Parts V and VI. Choose one style and one strategy, test it by hand on past charts (Chapter 35), then trade it on the demo account.
 3. **Weeks 9-12:** read Parts VII to IX. Trade your written plan on demo every day, keep the journal, review every week.
-4. Only after that, and only if your results meet the targets in Chapter 43, consider a small live account.
+4. Only after that, and only if your results meet the targets in Chapter 44, consider a small live account.

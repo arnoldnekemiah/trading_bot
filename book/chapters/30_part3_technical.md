@@ -370,7 +370,7 @@ Use three timeframes, each about four to six times the next:
 :::
 
 :::example A top-down read of gold
-The four-hour chart shows the trend and the nearest major zones. The hourly chart shows whether the latest move is a pullback within that trend. The 15-minute chart is where the setup appears: an impulse, a zone, a return. If the 15-minute setup points against a strong four-hour trend that is about to hit major resistance, the odds are worse than the setup alone suggests, and you pass. Chapter 42 walks through a complete real example.
+The four-hour chart shows the trend and the nearest major zones. The hourly chart shows whether the latest move is a pullback within that trend. The 15-minute chart is where the setup appears: an impulse, a zone, a return. If the 15-minute setup points against a strong four-hour trend that is about to hit major resistance, the odds are worse than the setup alone suggests, and you pass. Chapter 43 walks through a complete real example.
 :::
 
 :::idea

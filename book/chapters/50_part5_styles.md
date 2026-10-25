@@ -105,7 +105,7 @@ If you want to try scalping, do it with rules, not instinct:
 - **Limits:** at most 4 trades per session; stop after 2 losses in a row; risk 0.25-0.5% per trade.
 :::
 
-This method is offered as a structured way to practise scalping. It is not one of the strategies tested in this book, and with typical Standard-account spreads its costs are high. Test it yourself (Chapter 34) before trusting it with money.
+This method is offered as a structured way to practise scalping. It is not one of the strategies tested in this book, and with typical Standard-account spreads its costs are high. Test it yourself (Chapter 35) before trusting it with money.
 
 ### Execution tips
 
@@ -261,7 +261,7 @@ Because setups on higher timeframes are rarer, a swing trader usually watches mo
 
 ### Managing a multi-day trade
 
-- **Partial profits:** close half at 1.5-2R and move the stop to break-even on the rest; let the rest run to the next major level. Test this against a fixed target (Chapter 33).
+- **Partial profits:** close half at 1.5-2R and move the stop to break-even on the rest; let the rest run to the next major level. Test this against a fixed target (Chapter 34).
 - **Trailing behind structure:** once the trade has moved 2R, move the stop below each new higher low on the four-hour chart.
 - **Time stop:** if a swing trade has gone nowhere after 7-10 trading days, close it; the idea did not work.
 

@@ -22,13 +22,12 @@ from bot import retcodes as rc
 from bot.adapters.base import AdapterError
 from bot.bus import Ack, Bus, Command, CommandType, EventType
 from bot.config import (
-    PARAMS_BY_STRATEGY,
     RiskConfig,
     Settings,
     StrategyConfig,
-    ZoneParams,
     load_risk_config,
     load_strategy_config,
+    uses_trade_exit,
     validate_config,
 )
 from bot.domain import Mode, Position, Side, Signal
@@ -121,7 +120,7 @@ class Engine:
             self.news.use_feed = self.risk_cfg.news.feed
         self._peak_equity = 0.0  # re-read with the (possibly new) drawdown_peak_since on the next refresh
         for name, cfg in self.strat_cfgs.items():  # zone time exits must stay ahead of the broker rollover
-            if PARAMS_BY_STRATEGY.get(name) is ZoneParams:
+            if uses_trade_exit(name):
                 for sym in cfg.symbols:
                     roll = cfg.params_for(sym).exit.rollover_utc
                     if roll != self.risk_cfg.rollover_utc:

@@ -118,9 +118,9 @@ Not the result. A good trade is one taken exactly by a tested plan, at the right
 ### Weeks 5-8: one style, one strategy, tested
 
 - Read Parts V and VI.
-- Choose **one style** (Chapter 21) and **one strategy** with a tested fit for your instrument (Chapters 27-32), for example order blocks on gold or the trend pullback on EUR/USD.
-- **Backtest it by hand** (Chapter 34) for at least 50 trades. Calculate expectancy, win rate, drawdown and the longest losing streak.
-- Write version 1 of your trading plan (Chapter 35 and Appendix E).
+- Choose **one style** (Chapter 21) and **one strategy** with a tested fit for your instrument (Chapters 27-33), for example order blocks on gold or the trend pullback on EUR/USD.
+- **Backtest it by hand** (Chapter 35) for at least 50 trades. Calculate expectancy, win rate, drawdown and the longest losing streak.
+- Write version 1 of your trading plan (Chapter 36 and Appendix E).
 - Start trading the plan on your **demo account**, at the risk you would use live.
 - **Target:** a written plan, a manual backtest of 50 or more trades, and your first 10-15 demo trades taken exactly by the plan.
 

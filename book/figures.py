@@ -114,6 +114,8 @@ def plain_reason(reason: str) -> str:
         av = f"{float(av):,.2f}" if float(av) >= 1 else av
         return (f"{name} zone {_num(lo)}-{_num(hi)}, impulse at {when} {hm} UTC, ATR {av}, "
                 f"{trig} trigger, {float(rr):g}R target")
+    for key, label in VP_SETUPS.items():
+        s = s.replace(f"volume profile {key} ", f"{label} ")
     s = re.sub(r"\d+\.\d{3,}", lambda k: _num(k.group(0)), s)
     return re.sub(r"(\d+)\.0R\b", r"\1R", s)
 
@@ -720,9 +722,17 @@ def breakout_example(data: BookData, arg: str):
 
 
 TF_OF = {"trend_pullback": "H1", "range_reversal": "H1", "session_breakout": "M15", "order_block": "M15",
-         "supply_demand": "M15"}
+         "supply_demand": "M15", "volume_profile": "M15"}
 LABEL_OF = {"trend_pullback": "trend-pullback", "range_reversal": "range-reversal",
-            "session_breakout": "Asian-range breakout", "order_block": "order-block", "supply_demand": "supply/demand"}
+            "session_breakout": "Asian-range breakout", "order_block": "order-block", "supply_demand": "supply/demand",
+            "volume_profile": "volume-profile"}
+VP_SETUPS = {"breakout": "value-area breakout", "va_reversal": "value-area reversal", "poc_bounce": "POC bounce"}
+VP_LEVELS = re.compile(r"POC ([\d.]+) \(zone ([\d.]+)-([\d.]+)\), VA ([\d.]+)-([\d.]+)")
+
+
+def vp_setup(reason: str) -> str | None:
+    m = re.search(r"volume profile (\w+)", str(reason))
+    return m.group(1) if m else None
 
 
 def _trade_chart(data: BookData, t: pd.Series, tf: str = "M15", before: int = 45, after: int = 22, title: str = "",
@@ -761,7 +771,19 @@ def _trade_chart(data: BookData, t: pd.Series, tf: str = "M15", before: int = 45
                                    a["high"].max() - a["low"].min(), color=PURPLE, alpha=0.12, lw=0))
             ax.text(xs[min(x0, len(xs) - 1)], a["high"].max(), " Asian range", fontsize=7.3, va="bottom",
                     color=PURPLE)
-    zone = _zone_from_reason(t.get("signal_reason", ""))
+    if strategy == "volume_profile":
+        m = VP_LEVELS.search(str(t.get("signal_reason", "")))
+        if m:
+            poc, zlo, zhi, val, vah = (float(v) for v in m.groups())
+            lo_w, hi_w = float(w["low"].min()), float(w["high"].max())
+            margin = 0.6 * (hi_w - lo_w)
+            ax.add_patch(Rectangle((xs[0] - 0.5, zlo), xs[-1] - xs[0] + 1, zhi - zlo, color=GOLD, alpha=0.14,
+                                   lw=0))
+            for level, lab, col, ls in ((poc, "POC", GOLD, "-"), (vah, "VAH", NAVY, "--"), (val, "VAL", NAVY, "--")):
+                if lo_w - margin <= level <= hi_w + margin:
+                    ax.hlines(level, xs[0], xs[-1], color=col, lw=1.0, ls=ls, alpha=0.9)
+                    ax.text(xs[0], level, f"{lab} ", fontsize=7, color=col, ha="right", va="center")
+    zone = _zone_from_reason(t.get("signal_reason", "")) if strategy != "volume_profile" else None
     if zone:
         m = re.search(r"from (\d\d)-(\d\d) (\d\d):(\d\d)", str(t["signal_reason"]))
         z0 = 0
@@ -792,10 +814,12 @@ def _trade_chart(data: BookData, t: pd.Series, tf: str = "M15", before: int = 45
     return fig
 
 
-def pick_trade(trades: pd.DataFrame, which: str) -> pd.Series | None:
+def pick_trade(trades: pd.DataFrame, which: str, setup: str | None = None) -> pd.Series | None:
     if not len(trades):
         return None
     t = trades.sort_values("open_time")
+    if setup:
+        t = t[t["signal_reason"].map(vp_setup) == setup]
     if which == "win":
         sel = t[t["close_reason"] == "tp"]
     elif which == "loss":
@@ -809,9 +833,10 @@ def pick_trade(trades: pd.DataFrame, which: str) -> pd.Series | None:
 
 @fig_("strategy_trade")
 def strategy_trade(data: BookData, arg: str):
-    """arg = strategy:SYMBOL:win|loss|recent (default settings, whole-history test)."""
-    strategy, sym, which = (arg.split(":") + ["", "", ""])[:3]
-    t = pick_trade(data.backtest(strategy, sym), which or "recent")
+    """arg = strategy:SYMBOL:win|loss|recent[:setup] (default settings, whole-history test; setup = a volume
+    profile setup)."""
+    strategy, sym, which, setup = (arg.split(":") + ["", "", "", ""])[:4]
+    t = pick_trade(data.backtest(strategy, sym), which or "recent", setup or None)
     if t is None:
         fig, ax = _fig(2)
         return fig, f"No {LABEL_OF.get(strategy, strategy)} trades on {short(sym)} in this data."
@@ -819,10 +844,63 @@ def strategy_trade(data: BookData, arg: str):
     fig = _trade_chart(data, t, tf, strategy=strategy, before=60 if tf == "H1" else 45,
                        after=30 if tf == "H1" else 22)
     kind = "winning" if t["r_multiple"] > 0 else "losing"
-    return fig, (f"A real {kind} {LABEL_OF[strategy]} trade on {short(sym)} ({tf} chart), opened "
+    label = VP_SETUPS.get(setup, LABEL_OF[strategy]) if setup else LABEL_OF[strategy]
+    return fig, (f"A real {kind} {label} trade on {short(sym)} ({tf} chart), opened "
                  f"{pd.Timestamp(t['open_time']):%d %b %Y %H:%M} UTC: {plain_reason(t['signal_reason'])}. Result "
                  f"{t['r_multiple']:+.2f}R ({t['close_reason']}). Highlighted: the signal candle; triangle: entry; "
                  f"cross: exit. Taken from the test in this chapter, not chosen for looking good. "
+                 f"{data.source(sym)}")
+
+
+@fig_("volume_profile")
+def volume_profile_fig(data: BookData, arg: str):
+    """arg = SYMBOL: the previous session's profile (tick volume) and its levels carried into the next session,
+    on the day of the latest winning volume-profile trade."""
+    from bot.strategies.volume_profile import volume_profile as vp_calc
+
+    sym = arg or "XAUUSD"
+    spec = data.spec(sym)
+    d = 2 if spec.digits <= 3 else spec.digits
+    bars = data.bars(sym, "M15")
+    t = pick_trade(data.backtest("volume_profile", sym), "win")
+    day = pd.Timestamp(t["open_time"]).floor("D") if t is not None else bars.index[-1].floor("D")
+    prev = day - pd.Timedelta(days=1)
+    while prev > bars.index[0] and ((bars.index >= prev) & (bars.index < prev + pd.Timedelta(days=1))).sum() < 58:
+        prev -= pd.Timedelta(days=1)  # skip weekends and holidays, as the strategy does
+    p_bars = bars[(bars.index >= prev) & (bars.index < prev + pd.Timedelta(days=1))]
+    d_bars = bars[(bars.index >= day) & (bars.index < day + pd.Timedelta(hours=18))]
+    w = pd.concat([p_bars, d_bars])
+    prof = vp_calc(p_bars["high"].to_numpy(float), p_bars["low"].to_numpy(float),
+                   p_bars["tick_volume"].to_numpy(float), 400, 0.70, 0.5)
+    fig, ax = _fig(3.9)
+    xs = candles(ax, w, width=0.6)
+    if prof is not None:
+        n_prev = len(p_bars)
+        centers = prof["bottom"] + (np.arange(len(prof["profile"])) + 0.5) * prof["step"]
+        in_va = (centers >= prof["val"]) & (centers <= prof["vah"])
+        widths = prof["profile"] * (0.55 * n_prev / prof["profile"].max())
+        ax.barh(centers[in_va], widths[in_va], left=xs[0] - 0.5, height=prof["step"], color=NAVY, alpha=0.32, lw=0)
+        ax.barh(centers[~in_va], widths[~in_va], left=xs[0] - 0.5, height=prof["step"], color=MUTED, alpha=0.18,
+                lw=0)
+        ax.add_patch(Rectangle((xs[0] - 0.5, prof["zlo"]), xs[-1] - xs[0] + 1, prof["zhi"] - prof["zlo"],
+                               color=GOLD, alpha=0.16, lw=0))
+        for level, lab, col, ls in ((prof["poc"], "POC", GOLD, "-"), (prof["vah"], "VAH", NAVY, "--"),
+                                    (prof["val"], "VAL", NAVY, "--")):
+            ax.hlines(level, xs[0] - 0.5, xs[-1], color=col, lw=1.3 if lab == "POC" else 1.0, ls=ls)
+            ax.text(xs[-1] + 0.5, level, f" {lab} {level:,.{d}f}", fontsize=7.2, color=col, va="center")
+        ax.axvline(xs[n_prev] - 0.5, color=MUTED, lw=0.9, ls=":")
+        top = float(w["high"].max())
+        ax.text(xs[n_prev // 2], top, "previous session: the profile", fontsize=7.5, ha="center", va="bottom",
+                color=MUTED)
+        ax.text(xs[min(n_prev + len(d_bars) // 2, len(xs) - 1)], top, "next session: its levels", fontsize=7.5,
+                ha="center", va="bottom", color=MUTED)
+    ax.set_xlim(xs[0] - 1, xs[-1] + 14)
+    time_ticks(ax, w.index, 6, "%d %b %H:%M")
+    price_axis(ax, d)
+    ax.set_title(f"{short(sym)}, 15-minute chart: a volume profile and its levels")
+    return fig, (f"The volume profile of {prev:%a %d %b %Y} (UTC day), built from tick volume with 400 price rows: "
+                 f"bars in navy form the value area (70% of the volume), the gold line is the point of control and "
+                 f"the gold band the high-volume cluster around it. The levels are carried into {day:%a %d %b}. "
                  f"{data.source(sym)}")
 
 

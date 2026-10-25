@@ -47,7 +47,7 @@ Rounding **down** means the real risk is always at or below your limit, never ab
 | 2% | The upper limit most professionals accept | about 18% |
 | 5% or more | Gambling: ordinary losing streaks become disasters | about 40% or more |
 
-Ten losses in a row sounds rare, but Chapter 37 shows it is normal over a few hundred trades for many strategies. Choose a risk you could sit through ten times in a row without changing your behaviour.
+Ten losses in a row sounds rare, but Chapter 38 shows it is normal over a few hundred trades for many strategies. Choose a risk you could sit through ten times in a row without changing your behaviour.
 
 ### Why risk a percentage of current equity
 
@@ -133,7 +133,7 @@ A strategy wins 35% of trades at +3R and loses 65% at âˆ’1R. Expectancy = 0.35 Ã
 - **Break-even stop:** moving the stop to the entry price once the trade has gained, for example, 1R. It removes the risk of a loss but also turns some eventual winners into scratch trades.
 - **Trailing stop:** moving the stop behind price by a fixed ATR distance, or behind each new swing, as the trade progresses.
 
-Both change a strategy's statistics, so they must be tested, not added on impulse (Chapter 33 shows the effect of different exits on real trades).
+Both change a strategy's statistics, so they must be tested, not added on impulse (Chapter 34 shows the effect of different exits on real trades).
 
 :::takeaways
 - Stops come from the chart (structure plus an ATR buffer); position size absorbs the distance.
@@ -166,7 +166,7 @@ The simulation below draws 200-trade sequences from the real test results of one
 
 {{table:mc_risk}}
 
-At 0.5% risk the account grows slowly and the worst drawdowns are survivable. At 5% or 10% the same small edge is overwhelmed: ordinary losing streaks cut the account so deeply that the later winners cannot repair it. A strategy with a positive edge can still destroy an account if each trade risks too much.
+With an edge this small, 0.5% risk barely grows the account in 200 trades, but its drawdowns stay survivable. At 2% the median account already ends below where it started, and at 5% or 10% the edge is overwhelmed: ordinary losing streaks cut the account so deeply that the later winners cannot repair it. A strategy with a positive edge can still destroy an account if each trade risks too much.
 
 :::idea
 Risk is not linear. Losing 10% needs an 11% gain to recover; losing 50% needs 100%. High risk per trade makes deep drawdowns likely, and deep drawdowns are very hard to climb out of.
@@ -188,7 +188,7 @@ Every trade pays the spread and carries risk. Taking trades that do not meet the
 | Revenge trading | Doubling up after a loss | Daily loss limit, then stop for the day |
 | Overtrading | Trades outside the plan | Trade only the written setup |
 | Quitting a good strategy too early | Switching after a few losses | Judge on dozens of trades, not a handful |
-| Trading untested ideas | A new strategy every week | Test before trading (Chapter 34) |
+| Trading untested ideas | A new strategy every week | Test before trading (Chapter 35) |
 
 :::takeaways
 - Over-leverage turns a winning strategy into a losing account.
@@ -227,7 +227,7 @@ Per-trade risk is not enough on its own. Add limits for the account as a whole:
 | Open trades per instrument | 1 | One idea per market at a time |
 | Trades on the same currency | 2 | Count EUR/USD and GBP/USD longs as one dollar bet |
 
-Write these numbers into your trading plan (Chapter 35), and follow them mechanically. The moment you most want to break them is exactly the moment they protect you.
+Write these numbers into your trading plan (Chapter 36), and follow them mechanically. The moment you most want to break them is exactly the moment they protect you.
 
 ### Correlation
 

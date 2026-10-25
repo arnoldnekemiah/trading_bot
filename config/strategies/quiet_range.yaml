@@ -1,4 +1,4 @@
-# quiet_range: written by research/run_research.py (2026-10-20), data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16.
+# quiet_range: written by research/run_research.py (2026-10-25), data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16.
 # Not chosen for any symbol (off). Verdict: meets the PRD criteria - see docs/research-report.pdf
 name: quiet_range
 version: 1

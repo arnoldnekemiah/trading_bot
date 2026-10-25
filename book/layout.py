@@ -216,11 +216,16 @@ def table(rows: list[list[str]], widths: list[float] | None = None, header: bool
         need = [max((pdfmetrics.stringWidth(w, "Sans-Bold" if (header and i == 0) else "Sans", size)
                      for i, r in enumerate(rows) for w in re.sub(r"[*`]", "", str(r[c])).split()), default=0) + 12
                 for c in range(ncol)]
-        short = {c for c in range(ncol) if widths[c] < need[c]}
-        if short and sum(need[c] for c in short) < CONTENT_W * 0.8:
-            spare = CONTENT_W - sum(need[c] for c in short)
-            rest = sum(widths[c] for c in range(ncol) if c not in short)
-            widths = [need[c] if c in short else widths[c] * spare / rest for c in range(ncol)]
+        # repeat: shrinking the other columns can push one of them below its own longest word
+        base, pinned = list(widths), set()
+        for _ in range(ncol):
+            short = {c for c in range(ncol) if c not in pinned and widths[c] < need[c]}
+            if not short or sum(need[c] for c in pinned | short) >= CONTENT_W * 0.8:
+                break
+            pinned |= short
+            spare = CONTENT_W - sum(need[c] for c in pinned)
+            rest = sum(base[c] for c in range(ncol) if c not in pinned)
+            widths = [need[c] if c in pinned else base[c] * spare / rest for c in range(ncol)]
     data = [[Paragraph(inline(str(v)), head if (header and i == 0) else cell) for v in r] for i, r in enumerate(rows)]
     t = Table(data, colWidths=widths, repeatRows=1 if header else 0, hAlign="LEFT")
     style = [("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 5),

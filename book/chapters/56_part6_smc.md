@@ -145,16 +145,16 @@ Gold's 15-minute ATR is $4.00 and the zone is 4,010.00 to 4,014.00 (a buy). Pric
 
 The standard rules held up on **gold**, with a positive result in every year tested, and lost money on the three currency pairs. Gold's strong, clean impulses during London and New York suit the idea; the currency pairs produced many weaker impulses and failed zones.
 
-To check that gold's result was not luck, the rules were also put through a **walk-forward test** (Chapter 34): the settings were chosen on 12 months of data, traded unchanged on the next 3 months, and the process repeated, with the last 12 months kept aside and checked once. Supply and demand (next chapter) was tested the same way:
+To check that gold's result was not luck, the rules were also put through a **walk-forward test** (Chapter 35): the settings were chosen on 12 months of data, traded unchanged on the next 3 months, and the process repeated, with the last 12 months kept aside and checked once. Supply and demand (next chapter) was tested the same way:
 
 {{table:lab_results}}
 
-The walk-forward test chose stricter settings for gold, compared with the standard rules in the table below: entries only in the London morning, the rejection trigger and a 3R target.
+Out of sample, order blocks on gold stayed positive, but only just, and did better in the final 12 months kept aside; on the currency pairs they lost. In the same test the London-clock breakout of Chapter 28 had the better out-of-sample result on gold. The settings chosen for gold were stricter than the standard rules, as the table below shows: entries only in the London morning, the rejection trigger and a 3R target.
 
 {{table:ob_rules}}
 
 :::idea
-Order blocks held up on gold, in every year and in a walk-forward test, while losing on the currency pairs with the same rules. If you trade order blocks, trade them where they have been shown to work, and keep testing.
+Order blocks held up on gold in every year of the standard test, but out of sample they only just broke even after costs, and they lost on the currency pairs with the same rules. A strategy that looks strong over the whole history and modest out of sample is the normal case (Chapter 35). If you trade order blocks, trade them where they have been shown to work, and keep testing.
 :::
 
 ### Common failures
@@ -180,7 +180,7 @@ On gold's M15 chart, go back four weeks and move forward candle by candle. Mark 
 :::takeaways
 - An order block is the last opposite candle before an impulse of at least 1.5 ATR that breaks structure.
 - Trade only the first return, within 24 hours, with the trend, during active hours; stop beyond the zone; target 2R or 3R.
-- In testing, order blocks held up on gold, including in a walk-forward test, and lost on the currency pairs.
+- In testing, order blocks held up on gold in every year, only just broke even out of sample in the walk-forward test, and lost on the currency pairs.
 :::
 
 :::exercise
@@ -265,6 +265,165 @@ Two strategies built on the same idea, institutional orders resting at a zone, g
 3. Name three quality factors you would add to improve the strategy, and how you would test them.
 :::
 
+## Strategy 6: Volume profile
+
+> A normal chart shows how price moved over time. A volume profile shows how much trading happened at each price. Yesterday's profile gives three objective levels for today, and three setups to trade around them.
+
+:::objectives
+- Read a volume profile: point of control, value area and the high-volume cluster
+- Tell a reaction at a level from acceptance beyond it
+- Apply the three volume-profile setups with exact rules
+- Know the limits of forex volume and how each setup performed in testing
+:::
+
+### The idea: the market is an auction
+
+Price moves to find buyers and sellers. Where a lot of business is done, both sides agreed the price was fair: that is **value**. Prices where little was traded were rejected quickly. A session's profile records this auction, and the next session's traders are likely to defend the busy prices and move quickly through the quiet ones.
+
+### The parts of a profile
+
+- **Point of control (POC):** the price row with the most volume. It often acts as a magnet, and as support or resistance when price returns to it.
+- **Value area:** the rows around the POC that hold 70% of the session's volume. Its top is the **value area high (VAH)**, its bottom the **value area low (VAL)**.
+- **High-volume cluster:** the rows next to the POC with at least half of the POC row's volume. Treat the POC as this zone, not as a thin line.
+
+{{figure:volume_profile|XAUUSD}}
+
+Two price-action ideas go with the levels:
+
+- **Reaction:** price touches or briefly enters a level, then wicks away from it. The level was defended.
+- **Acceptance:** one or more candles **close** beyond a level. The market has accepted the new prices.
+
+### A warning about forex volume
+
+Futures and crypto exchanges report every contract traded. Forex is traded over the counter, with no central exchange, so MetaTrader's "volume" for forex, gold and other contracts is **tick volume**: the number of price changes at your broker. Tick volume rises and falls with real activity, so a profile built from it has a similar shape, but it is an approximation. Profiles from two brokers differ slightly, and filters that read volume ("much higher volume on the breakout") are weaker than on an exchange. Every figure and test in this chapter uses Exness tick volume.
+
+### Building the profile
+
+1. **The session:** this chapter uses the full UTC day, 00:00 to 24:00 UTC (03:00 to 03:00 in Kampala). Weekend days with only a few hours of trading are skipped; Monday uses Friday's profile.
+2. **Draw a fixed-range profile over that session only**, from its first candle to its last. Never use a "visible range" profile, which changes as you scroll.
+3. **Settings:** value area 70%, and as many price rows as the tool allows (this book uses 400). Few rows blur the busy prices into broad blocks.
+4. **Extend the POC, VAH and VAL into the next session** and mark the high-volume cluster around the POC.
+
+MetaTrader 5 has no built-in fixed-range volume profile. Free indicators in the MQL5 Code Base can draw one, as can charting platforms; whichever you use, check it with the settings above.
+
+### Setup 1: The POC bounce
+
+:::rules POC bounce (buy; sells are the mirror image)
+- **Condition:** the previous session closed **above** its value area.
+- **Setup:** the first time this session price comes down into the high-volume cluster around the POC.
+- **Trigger:** the candle closes back above the cluster, with a lower wick of at least 40% of its range (a reaction).
+- **Entry:** at market when the trigger candle closes.
+- **Stop:** 0.2 ATR below the cluster, or below the wick if that is lower.
+- **Target:** 2R.
+:::
+
+### Setup 2: The value-area reversal (the "80% rule")
+
+:::rules Value-area reversal (buy; sells are the mirror image)
+- **Condition:** the previous session closed **inside** its value area.
+- **Setup:** this session, price closes below VAL for the first time and gets at least 0.5 ATR below it (overextended).
+- **Trigger:** the first candle that closes back inside the value area (a wick is not enough).
+- **Entry:** at market when the trigger candle closes.
+- **Stop:** 0.2 ATR below the lowest low made outside the value area.
+- **Target:** VAH, the other side of the value area. Skip the trade if VAH is less than 1R away.
+:::
+
+The name comes from a popular claim that once price is accepted back inside the value area, it crosses to the other side about 80% of the time. Test the claim before you believe it.
+
+### Setup 3: The value-area breakout
+
+:::rules Value-area breakout (buy; sells are the mirror image)
+- **Break:** the first close above VAH this session, on a candle whose tick volume is at least 1.5 times the average of the previous 20 candles.
+- **Hold:** no candle closes back at or below VAH afterwards.
+- **Retest:** price pulls back to within 0.3 ATR of VAH. Do not chase the first break.
+- **Trigger:** the first close above the highest high made between the break and the pullback: a new higher high, a break of structure (Chapter 12), within 32 candles (8 hours) of the break.
+- **Entry:** at market when the trigger candle closes.
+- **Stop:** 0.2 ATR below the lowest low since the pullback.
+- **Target:** 2R.
+:::
+
+### Rules for all three setups
+
+- **Chart:** 15-minute (M15), with ATR(14); levels from the previous session's profile.
+- **Hours:** trigger candles closing between 07:00 and 17:00 UTC.
+- **One trade per instrument per day.** If two setups trigger on the same candle, the breakout comes first, then the value-area reversal, then the POC bounce.
+- **Time exit:** after 8 hours, or 5 minutes before the 21:00 UTC rollover, whichever comes first.
+- **Optional filter, the POC sequence:** compare the POCs of the last three sessions. Rising POCs mark an up auction: take longs only. Falling POCs: shorts only. Mixed POCs mark a range: take only value-area reversals.
+
+:::example Sizing a POC bounce
+Gold's previous session closed above its value area. Today's 15-minute ATR is $4.00, the high-volume cluster is 4,148.00 to 4,152.00, and a candle dips to 4,149.50, then closes at 4,153.00 with a long lower wick. The ask is 4,153.24.
+
+- Stop = the lower of 4,148.00 and 4,149.50, minus 0.2 × 4.00 = 4,148.00 − 0.80 = **4,147.20**. Risk per ounce = 4,153.24 − 4,147.20 = **$6.04**.
+- Target at 2R = 4,153.24 + 2 × 6.04 = **4,165.32**.
+- Size: risking 0.5% of $10,000 = $50. A $6.04 stop costs $604 per lot. 50 ÷ 604 = 0.083 lot, rounded **down** to **0.08 lot**.
+:::
+
+### Real trades
+
+{{figure:strategy_trade|volume_profile:XAUUSD:win:breakout}}
+
+{{figure:strategy_trade|volume_profile:XAUUSD:recent:poc_bounce}}
+
+{{figure:strategy_trade|volume_profile:XAUUSD:loss:va_reversal}}
+
+### How it performed in testing
+
+{{table:strategy_stats|volume_profile}}
+
+{{table:vp_setups}}
+
+With the standard settings, volume profile **lost a little on all four instruments**. The split by setup shows why:
+
+- the **value-area reversal**, the "80% rule", produced most of the trades and **lost on every instrument**;
+- the **breakout** was positive on gold, GBP/USD and USD/JPY and about break-even on EUR/USD, but with only 40 to 70 trades on each, too few to be sure;
+- the **POC bounce** triggered rarely, with mixed results.
+
+The walk-forward test (Chapter 35) then tried 192 combinations on each instrument: which setups to trade, a UTC-day or a London and New York profile, the POC-sequence filter on or off, the tick-volume filter on or off, a 1.5R, 2R or 3R target, and entries from 07:00 to 17:00 UTC or in the London morning only. On every instrument it kept the breakout with the tick-volume filter and a UTC-day profile, and on none did it keep the value-area reversal:
+
+{{table:vp_lab}}
+
+Out of sample, volume profile made money on EUR/USD and USD/JPY, the best result of the five strategies on both pairs, and lost on gold and GBP/USD. Only on **USD/JPY** did the result also hold in the final 12 months kept aside. The samples are small (a few dozen trades), so treat this as a lead to test further on demo, not as proof.
+
+:::idea
+The most famous setup in this chapter, the "80% rule", was the weakest in testing, and the least glamorous one, a breakout that waits for a retest and a new high, was the one worth keeping. Popular claims about a setup are a reason to test it, never a reason to trade it.
+:::
+
+### Common failures
+
+- **The wrong session:** a profile drawn over random candles, or over a period that changes as you scroll, gives levels nobody else is watching.
+- **Lines instead of zones:** price rarely turns at the exact POC; the whole high-volume cluster is the barrier.
+- **Trusting the "80% rule":** in testing the value-area reversal was the weakest setup. Do not trade it because of its reputation.
+- **Chasing the first break:** wait for the retest and the new high; many first breaks fall straight back into the value area.
+- **Reading too much into tick volume:** it measures activity at one broker, not the whole market.
+
+:::checklist Volume profile: before you enter
+- Profile drawn over exactly the previous session, value area 70%, many rows?
+- Which setup, and does its condition hold (where did the previous session close)?
+- Trigger on a closed candle between 07:00 and 17:00 UTC; no trade yet today on this instrument?
+- Stop 0.2 ATR beyond the cluster, the low outside the value area, or the pullback low?
+- Target 2R, or the other side of the value area at least 1R away?
+- No high-impact news within 30 minutes?
+:::
+
+:::practice
+On gold's M15 chart, go back four weeks. For each day, draw the previous day's profile with a fixed-range tool and mark the POC, the high-volume cluster, VAH and VAL. Then move forward candle by candle and record every setup that met the rules, and how it ended. Compare your results by setup with the table above.
+:::
+
+:::takeaways
+- A volume profile shows where trading happened: the POC, the 70% value area (VAH and VAL) and the high-volume cluster around the POC.
+- Reaction = a wick away from a level; acceptance = closes beyond it.
+- Three setups: the POC bounce, the value-area reversal and the value-area breakout with a retest and a new high.
+- Forex volume is broker tick volume, an approximation.
+- In testing, the setups behaved very differently: judge each one on its own results.
+:::
+
+:::exercise
+1. What is the point of control, and why trade the high-volume cluster rather than the exact POC line?
+2. The previous session's VAL is 1.1000 and VAH is 1.1060. Price closes at 1.0985, reaches 1.0975, then closes at 1.1004. ATR is 0.0012. Is it a value-area reversal, where are the stop and the target, and is the trade allowed?
+3. Why does the breakout setup wait for a retest and a new high instead of buying the first close above VAH?
+4. What is tick volume, and why does it make volume filters weaker on forex than on futures?
+:::
+
 ## Trade management
 
 > Entries get all the attention, but exits decide most of the result. Managing a trade means deciding in advance how you will take profit, when you will accept a loss, and what you will do while you wait.
@@ -294,7 +453,7 @@ The tables below take the same entries of two tested strategies and change only 
 
 {{table:exit_rr|trend_pullback:EURUSD}}
 
-A larger target wins less often but, for both strategies, the average result improved as the target grew from 1R to 3R. Two cautions: first, choosing the best target after seeing these results is itself a form of optimisation, so expect less in the future; second, a 3R strategy has longer losing streaks, which you must be able to sit through (Chapter 37).
+A larger target wins less often but, for both strategies, the average result improved as the target grew from 1R to 3R. Two cautions: first, choosing the best target after seeing these results is itself a form of optimisation, so expect less in the future; second, a 3R strategy has longer losing streaks, which you must be able to sit through (Chapter 38).
 
 ### Partial profits and break-even
 

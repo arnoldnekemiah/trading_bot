@@ -134,11 +134,11 @@ What the results show:
 
 ### Variations to test
 
-These are common improvements. Test any of them before using it (Chapter 34):
+These are common improvements. Test any of them before using it (Chapter 35):
 
 - **Higher-timeframe agreement:** take H1 trades only when the H4 chart is also trending in the same direction.
 - **Fibonacci depth:** require the pullback to reach the 38.2-61.8% retracement of the last impulse.
-- **Larger target:** a 3R target (Chapter 33 shows its effect on this strategy).
+- **Larger target:** a 3R target (Chapter 34 shows its effect on this strategy).
 - **Swing version:** the same rules on the four-hour chart, with wider stops and fewer trades.
 
 :::mistake Buying every dip
@@ -223,6 +223,10 @@ During quiet periods, orders build up above and below the range: stop orders of 
 
 The plain breakout did **not** hold up: it lost money on EUR/USD and GBP/USD and was roughly break-even on USD/JPY and gold, with big swings from year to year. False breakouts and the cost of entering at the moment of fastest movement ate the edge. This is typical of simple breakout rules, which is why most professional breakout traders add filters or wait for a retest.
 
+A stricter version did better on gold. In the walk-forward test (Chapter 35), which compared five strategies on four instruments, the settings chosen for gold read every time on the **London clock**, so the range always ends at the London open whatever the daylight-saving season: the range from 00:00 to 08:00 London time, a 0.2 ATR buffer, breakouts only until 09:00 London time and only in the direction of the 200 EMA, days with a range wider than 5 ATR skipped, a stop 1.5 ATR from the entry, a 1.5R target and the exit at 16:00 London time. Out of sample it had the best result of the five strategies on gold, and it stayed positive in the final 12 months kept aside. On the currency pairs it lost:
+
+{{table:lab_results|session_breakout}}
+
 ### The break-and-retest variant
 
 Instead of buying the first close beyond the range, wait for price to **come back to the broken level** and show that it now acts as support (role reversal, Chapter 13):
@@ -253,7 +257,7 @@ The retest gives a better entry price and a tighter stop, and filters out many f
 
 :::takeaways
 - Breakouts join the move out of a quiet range; their enemy is the false breakout.
-- The plain Asian-range breakout did not hold up in testing after costs.
+- The plain Asian-range breakout did not hold up in testing after costs; a stricter version on the London clock held up on gold in a walk-forward test, and lost on the currency pairs.
 - The break-and-retest variant trades the role reversal of the broken level; it must be tested before use.
 :::
 

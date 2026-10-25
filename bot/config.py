@@ -350,13 +350,69 @@ class SessionBreakoutParams(BaseModel):
         return self
 
 
+VP_SETUPS = ("breakout", "va_reversal", "poc_bounce")
+
+
+class VolumeProfileParams(BaseModel):
+    """Previous-session volume profile (POC, value area) traded on the next session: POC bounce, value-area
+    reversal, value-area breakout. Volume is the broker's tick volume (spot FX / CFDs have no exchange volume).
+    The profile window and the entry session are read on the clock of `tz` (UTC when null)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    atr_period: int = Field(14, ge=2)
+    tz: str | None = None
+    # the profile is built over [profile_start, profile_end) of each day; equal times = the whole 24 hours
+    profile_start_utc: str = "00:00"
+    profile_end_utc: str = "00:00"
+    min_profile_fill: float = Field(0.6, gt=0, le=1)  # a window with fewer bars than this share is skipped
+    rows: int = Field(400, ge=20)  # price rows of the profile
+    value_area_pct: float = Field(0.70, gt=0.3, lt=1)
+    hvn_pct: float = Field(0.5, gt=0, lt=1)  # POC zone: neighbouring rows with >= this share of the POC row volume
+    setups: list[Literal["breakout", "va_reversal", "poc_bounce"]] = list(VP_SETUPS)  # checked in this order
+    wick_frac: float = Field(0.4, ge=0, lt=1)  # POC bounce: rejection wick >= this share of the candle range
+    min_excursion_atr: float = Field(0.5, ge=0)  # VA reversal: price went this far beyond the edge before re-entry
+    min_target_r: float = Field(1.0, gt=0)  # VA reversal: skip when the opposite edge is closer than this many R
+    breakout_volume_mult: float = Field(1.5, ge=0)  # breakout candle tick volume >= this x the recent average
+    volume_lookback: int = Field(20, ge=2)
+    retest_atr: float = Field(0.3, ge=0)  # breakout: the pullback comes within this many ATR of the broken edge
+    max_setup_bars: int = Field(32, ge=3)  # breakout: break -> retest -> new high within this many candles
+    poc_trend: Literal["none", "sequence"] = "none"  # sequence: rising POCs longs only, falling shorts only
+    session: SessionWindow = SessionWindow()
+    exit: TradeExit = TradeExit()
+
+    @field_validator("profile_start_utc", "profile_end_utc")
+    @classmethod
+    def _hhmm(cls, v: str) -> str:
+        parse_hhmm(v)
+        return v
+
+    @field_validator("tz")
+    @classmethod
+    def _tz(cls, v: str | None) -> str | None:
+        return validate_tz(v)
+
+    @field_validator("setups")
+    @classmethod
+    def _setups(cls, v: list[str]) -> list[str]:
+        if not v or len(set(v)) != len(v):
+            raise ValueError("setups: at least one, no repeats")
+        return v
+
+
 # Strategy name -> its parameter model. Order blocks and supply/demand share ZoneParams.
 PARAMS_BY_STRATEGY: dict[str, type[BaseModel]] = {
     "quiet_range": QuietRangeParams,
     "order_block": ZoneParams,
     "supply_demand": ZoneParams,
     "session_breakout": SessionBreakoutParams,
+    "volume_profile": VolumeProfileParams,
 }
+
+
+def uses_trade_exit(strategy: str) -> bool:
+    """Engines whose exits are a TradeExit (`exit.rollover_utc` must follow the risk config's rollover)."""
+    return PARAMS_BY_STRATEGY.get(strategy) in (ZoneParams, VolumeProfileParams)
 
 
 class StrategyConfig(BaseModel):

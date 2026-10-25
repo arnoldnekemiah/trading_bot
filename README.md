@@ -25,6 +25,7 @@ MT5 for Mac (Wine) ── Windows Python 3.11 + MetaTrader5 ── rpyc 127.0.0.
 | Docker: Postgres 5433, Redis 6380, API 8000, dashboard 8501 | running (`restart: unless-stopped`) |
 | Exness history 2023-01 → 2026-10 (M1 + M5, 4 symbols) | exported to `research/data/` |
 | Research (4 engines x 4 symbols, walk-forward, holdout, Monte Carlo, stress; 2026-10-20) | done: only `session_breakout` on XAUUSD holds up out of sample and is enabled; every other engine is off (verdict below) |
+| Volume profile engine (`bot/strategies/volume_profile.py`; 2026-10-25) | added and tested in the same walk-forward/holdout comparison (`--from-results research/reports/lab_results.parquet --also-results research/reports/lab_results_vp.parquet`): it also holds up on USDJPY (breakout + POC bounce, 3R; 32 out-of-sample and 14 holdout trades, a small sample). **Not enabled**: `config/strategies/volume_profile.yaml` has no symbols until you decide (add `--write-config --save-db` to that command) |
 | Risk limits (your choice) | 0.5% per trade, 2% daily loss, 10% max drawdown, 1 trade per symbol, 4 total; max spreads XAUUSD 300, GBPUSD 18, EURUSD 15, USDJPY 17, BTCUSD 7704 points; 60 s connection grace |
 | Bridge + bot | running under `ops/supervise.sh` (restarts either if it exits, restarts a hung bot); the bot boots in **Off** |
 

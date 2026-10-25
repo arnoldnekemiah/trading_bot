@@ -1,0 +1,39 @@
+# Volume profile (M15): the previous session's POC / value area traded on the next session - POC bounce,
+# value-area reversal, value-area breakout (bot/strategies/volume_profile.py). Volume = the broker's tick volume.
+# Off until research enables symbols (research/run_research.py --strategies volume_profile).
+name: volume_profile
+version: 1
+magic: 260105
+timeframe: M15
+symbols: []
+defaults:
+  atr_period: 14
+  tz: null
+  profile_start_utc: "00:00"
+  profile_end_utc: "00:00"
+  min_profile_fill: 0.6
+  rows: 400
+  value_area_pct: 0.7
+  hvn_pct: 0.5
+  setups: [breakout, va_reversal, poc_bounce]
+  wick_frac: 0.4
+  min_excursion_atr: 0.5
+  min_target_r: 1.0
+  breakout_volume_mult: 1.5
+  volume_lookback: 20
+  retest_atr: 0.3
+  max_setup_bars: 32
+  poc_trend: none
+  session:
+    start_utc: "07:00"
+    end_utc: "17:00"
+    tz: null
+  exit:
+    rr: 2.0
+    sl_buffer_atr: 0.2
+    min_stop_atr: 0.0
+    max_stop_atr: null
+    max_hold_minutes: 480
+    exit_before_rollover: true
+    rollover_utc: "21:00"
+overrides: {}

@@ -45,6 +45,19 @@ GRIDS: dict[str, list[list[dict]]] = {
         BREAKOUT_CLOCK,
         [{"max_range_atr": None}, {"max_range_atr": 5.0}],  # median Asian range is 4.6-5.5 ATR(14, M15)
     ],
+    # volume_profile: which setups (the "80% rule" value-area reversal alone, breakout alone, ...), which session
+    # the profile describes (the UTC day or London+New York), whether the POC sequence and the tick-volume filter
+    # add anything, target size and entry hours
+    "volume_profile": [
+        [{"setups": ["breakout", "va_reversal", "poc_bounce"]}, {"setups": ["breakout", "poc_bounce"]},
+         {"setups": ["breakout"]}, {"setups": ["va_reversal"]}],
+        [{"profile_start_utc": "00:00", "profile_end_utc": "00:00"},
+         {"profile_start_utc": "07:00", "profile_end_utc": "21:00"}],
+        [{"poc_trend": "none"}, {"poc_trend": "sequence"}],
+        [{"breakout_volume_mult": 0.0}, {"breakout_volume_mult": 1.5}],
+        [{"exit.rr": v} for v in (1.5, 2.0, 3.0)],
+        [SESSIONS["london+ny"], SESSIONS["london"]],
+    ],
     # quiet_range: the window starts come from research/windows.py per symbol (added by the lab)
     "quiet_range": [
         [{"entry.confirm": "rsi"}, {"entry.confirm": "bollinger", "entry.bb_std": 1.5}],
@@ -55,7 +68,8 @@ GRIDS: dict[str, list[list[dict]]] = {
     ],
 }
 
-TIMEFRAMES = {"order_block": "M15", "supply_demand": "M15", "session_breakout": "M15", "quiet_range": "M5"}
+TIMEFRAMES = {"order_block": "M15", "supply_demand": "M15", "session_breakout": "M15", "quiet_range": "M5",
+              "volume_profile": "M15"}
 
 
 def combos(strategy: str, extra: list[list[dict]] | None = None) -> list[dict]:

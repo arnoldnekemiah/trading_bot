@@ -348,7 +348,7 @@ Because there is no single exchange, there is no single "true" price. Each broke
 
 ### Where your order goes
 
-When you click Buy in MetaTrader, your broker either takes the other side of your trade itself (a **market maker**) or passes it to banks and liquidity providers (**STP** or **ECN** models), or a mix of both depending on the account. In all cases the broker earns from the spread and/or a commission. What matters to you is that orders are filled fairly, at the quoted price or close to it, and that the broker is properly regulated (Chapter 39).
+When you click Buy in MetaTrader, your broker either takes the other side of your trade itself (a **market maker**) or passes it to banks and liquidity providers (**STP** or **ECN** models), or a mix of both depending on the account. In all cases the broker earns from the spread and/or a commission. What matters to you is that orders are filled fairly, at the quoted price or close to it, and that the broker is properly regulated (Chapter 40).
 
 :::idea
 Retail traders cannot move EUR/USD; they follow flows created by central banks, banks, funds and corporations. Strategies that work tend to align with how those large players behave: they trade when the large players are active, and they respect the price levels where large orders were filled before. The liquidity and order-block ideas in Chapters 30 and 31 are built on exactly that.
@@ -380,7 +380,7 @@ Retail traders cannot move EUR/USD; they follow flows created by central banks, 
 
 ### Getting started
 
-1. **Choose a regulated broker** that offers MetaTrader 5 (Chapter 39 explains how to check regulation).
+1. **Choose a regulated broker** that offers MetaTrader 5 (Chapter 40 explains how to check regulation).
 2. **Open a demo account** on the broker's website, or in MetaTrader 5 through *File → Open an Account*: search for the broker, choose a demo server and fill in the form. Note the login number, password and server name.
 3. **Download MetaTrader 5** from the broker's website (desktop), and the mobile app from your phone's app store.
 4. **Log in** with *File → Login to Trade Account*: enter the login, password and server.
@@ -443,7 +443,7 @@ Some traders open the trade and plan to "add the stop in a second". Prices can m
 ### Placing a pending order
 
 1. Press F9 and set **Type** to *Pending Order*.
-2. Choose the order type (Chapter 40 explains each): Buy Limit (buy below the current price), Sell Limit (sell above it), Buy Stop (buy above it), Sell Stop (sell below it), or the stop-limit versions.
+2. Choose the order type (Chapter 41 explains each): Buy Limit (buy below the current price), Sell Limit (sell above it), Buy Stop (buy above it), Sell Stop (sell below it), or the stop-limit versions.
 3. Enter the **Price**, the volume, the stop loss and the take profit.
 4. Set an **Expiration** if the order should cancel itself, for example at the end of the session.
 5. Click **Place**.
