@@ -11,7 +11,9 @@
   is up but MT5 has been disconnected for minutes (the MT5 app was closed);
 - economic calendar (FR-34): /news, a warning before each high-impact event on an enabled instrument;
 - morning briefing (FR-35) at BRIEFING_UTC: sessions, today's news, each watched instrument's bias, levels and
-  setups (weekends: markets that are open, i.e. crypto), with the charts of the two favourites.
+  setups (weekends: markets that are open, i.e. crypto), with the charts of the two favourites;
+- AI scanner (FR-36, /ai on|off, demo only): every AI_SCAN_MINUTES the AI reads each open market's chart; in Auto
+  the bot trades its idea by itself, in Approve the idea comes with Yes/No (bot/ai_scanner.py).
 """
 
 from __future__ import annotations
@@ -30,8 +32,8 @@ from bot.news import IMPACT_ICON, affected_symbols, format_calendar, pre_news_wa
 
 MODE_COMMANDS = {"off": "off", "watch": "watch", "approve": "approve", "auto": "auto"}
 # Every command HELP advertises must be registered here (tests check it): a missing entry is silently ignored.
-TELEGRAM_COMMANDS = ["status", "plan", "analyze", "analyse", "news", "briefing", "trade", "stop", "off", "watch",
-                     "approve", "auto", "closeall", "report", "new", "help", "start"]
+TELEGRAM_COMMANDS = ["status", "plan", "analyze", "analyse", "news", "briefing", "ai", "trade", "stop", "off",
+                     "watch", "approve", "auto", "closeall", "report", "new", "help", "start"]
 MT5_DOWN_ALERT_S = 120  # bot alive but MT5 disconnected this long -> "is the MT5 app open?"
 BLOCKED_ALERT_WINDOW_S = 900  # the same symbol/reason is reported at most once per 15 minutes
 HELP = ("/status - mode, equity, positions\n"
@@ -40,6 +42,8 @@ HELP = ("/status - mode, equity, positions\n"
         "comes with a Take-it button (Approve/Auto only)\n"
         "/news [hours] - economic calendar for your instruments (default 48 h)\n"
         "/briefing - the morning briefing now (sessions, news, each instrument's bias, levels and setups)\n"
+        "/ai on|off - AI scanner (demo only): every hour it reads each open market; in Auto it trades its best idea "
+        "itself, in Approve it asks Yes/No. Off after every restart. /ai alone shows the last scan\n"
         "/trade SYMBOL buy|sell [stop points] - one test trade through the bot's own pipeline (Approve: Yes/No "
         "first; Auto: sent at once; Off/Watch: refused); 1R target, closes after 30 min\n"
         "/stop - stop trading now (mode Off; open trades keep their SL/TP)\n"
@@ -309,6 +313,7 @@ def format_status(state: dict | None, heartbeat_age: float | None) -> str:
         lines.append(f"Pending approvals: {state['pending_approvals']}")
     if state.get("risk_missing"):
         lines.append("Risk settings not set: Approve/Auto disabled")
+    lines.append(f"AI scanner: {'ON' if state.get('ai_auto') else 'off'} (/ai on|off)")
     return "\n".join(lines)
 
 
@@ -338,6 +343,7 @@ class TelegramService:
         from bot.assistant import build_assistant
 
         self.assistant = build_assistant(settings, bus, repo)  # None while OPENROUTER_API_KEY is empty
+        self.scanner = None  # AI scanner (FR-36), built in run() once there is an app to send with
 
     def _dupe(self, text: str, key: str | None = None, window_s: float | None = None) -> bool:
         """True when the same message (or the same `key`) was sent inside its window: no repeats."""
@@ -435,6 +441,9 @@ class TelegramService:
             for part in chunks(calendar_text(state, datetime.now(UTC), self.tz, news_hours(text))):
                 await update.effective_message.reply_text(part)
             return
+        if word == "ai":
+            await update.effective_message.reply_text(await self.ai_command(text, update.effective_user))
+            return
         if word == "status":
             state = await asyncio.to_thread(self.bus.read_state)
             age = await asyncio.to_thread(self.bus.heartbeat_age)
@@ -495,6 +504,16 @@ class TelegramService:
             await q.answer(result[:190])
             with contextlib.suppress(Exception):
                 await q.edit_message_text(f"{q.message.text}\n\n{result}"[:TELEGRAM_TEXT_LIMIT])
+            return
+        if kind in ("ai", "ax") and sid and self.scanner is not None:  # Yes/No on an AI scanner idea
+            actor = f"telegram:{q.from_user.username or q.from_user.id}"
+            result = await self.scanner.resolve(sid, kind == "ai", actor)
+            await q.answer(result[:190])
+            with contextlib.suppress(Exception):
+                if q.message.caption is not None:
+                    await q.edit_message_caption(f"{q.message.caption}\n\n{result}"[:1024])
+                else:
+                    await q.edit_message_text(f"{q.message.text}\n\n{result}"[:TELEGRAM_TEXT_LIMIT])
             return
         if kind == "ts" and sid:  # take a rule setup from /analyze: ts:SYMBOL:strategy
             symbol, _, strategy = sid.partition(":")
@@ -708,6 +727,40 @@ class TelegramService:
             except Exception as e:
                 logger.error("briefing failed: {}", e)
 
+    async def ai_command(self, text: str, user) -> str:
+        """/ai on|off: switch the AI scanner in the bot (it refuses outside a demo account); /ai: status."""
+        arg = (text.strip().split()[1:] or [""])[0].lower()
+        if arg in ("on", "off"):
+            if arg == "on" and self.scanner is None:
+                return "The AI scanner needs OPENROUTER_API_KEY in .env (conversation mode)."
+            actor = f"telegram:{user.username or user.id}" if user else "telegram"
+            return await self._command(Command(CommandType.AI_AUTO, {"enabled": arg == "on"}, actor=actor,
+                                               source="telegram"))
+        state = await asyncio.to_thread(self.bus.read_state) or {}
+        lines = [f"AI scanner: {'ON' if state.get('ai_auto') else 'off'}, mode {str(state.get('mode', '?')).upper()}, "
+                 f"every {self.settings.ai_scan_minutes} min. /ai on | /ai off"]
+        scan = await asyncio.to_thread(self.bus.read_ai_scan)
+        if scan:
+            lines.append(f"Last scan {datetime.fromisoformat(scan['at']):%H:%M} UTC:")
+            lines += [f"• {sym}: {what}" for sym, what in (scan.get("results") or {}).items()]
+        return "\n".join(lines)
+
+    async def ai_scan(self, app) -> None:
+        from bot.ai_scanner import next_scan
+
+        every = max(15, int(self.settings.ai_scan_minutes))
+        while True:
+            now = datetime.now(UTC)
+            await asyncio.sleep((next_scan(now, every) - now).total_seconds())
+            try:
+                state = await asyncio.to_thread(self.bus.read_state)
+                if state and state.get("ai_auto") and state.get("mode") in ("approve", "auto"):
+                    at = datetime.now(UTC)
+                    results = await self.scanner.scan(at)
+                    await asyncio.to_thread(self.bus.write_ai_scan, at, results)
+            except Exception as e:
+                logger.error("ai scan failed: {}", e)
+
     async def daily_summary(self, app) -> None:
         from bot.analytics.metrics import summarize
 
@@ -745,6 +798,17 @@ class TelegramService:
                                            f"Performance report, last {days} day(s)")
 
                 self.assistant.on_report = report
+                from bot.ai_scanner import AiScanner
+
+                async def notify(text, photo=None, buttons=None, key=None, window_s=None) -> None:
+                    await self.send(app, text, buttons=buttons, photo=photo, key=key, window_s=window_s)
+
+                self.scanner = AiScanner(
+                    self.assistant.llm, symbols=list(self.settings.watchlist_symbols),
+                    read_state=lambda: asyncio.to_thread(self.bus.read_state), analyze=self.analyze,
+                    chart=self.analysis_png, notify=notify,
+                    command=lambda cmd: asyncio.to_thread(self.bus.send_command, cmd, 30.0))
+                self._tasks.append(asyncio.create_task(self.ai_scan(app)))
             await self.send(app, "Telegram alerts online. /help for commands."
                             + (" Conversation mode on: just write." if self.assistant else ""))
 

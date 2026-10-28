@@ -22,7 +22,7 @@ def _frame(rows: list[dict], columns: list[str], time_cols: tuple[str, ...]) -> 
     df = pd.DataFrame(rows)
     for c in time_cols:
         if c in df:
-            df[c] = df[c].map(lambda t: fmt.local(t) if t else "-")
+            df[c] = df[c].map(fmt.local)
     for c in columns:
         if c not in df:
             df[c] = None
@@ -67,3 +67,104 @@ def symbol_choices(configs: list[dict]) -> list[str]:
         for s in ((cfg or {}).get("data") or {}).get("symbols") or []:
             extra.add(str(s))
     return [*SYMBOL_ORDER, *sorted(extra - set(SYMBOL_ORDER))]
+
+
+# --------------------------------------------------------------------------- Neketrader pages (display frames)
+
+STRATEGY_LABEL = {"ai_chart": "🤖 AI chart", "manual": "✋ Manual test", "order_block": "Order blocks",
+                  "supply_demand": "Supply & demand", "session_breakout": "Session breakout",
+                  "volume_profile": "Volume profile", "quiet_range": "Quiet range"}
+SIDE_LABEL = {"buy": "▲ Buy", "sell": "▼ Sell"}
+
+
+def strategy_label(name: str | None) -> str:
+    return STRATEGY_LABEL.get(str(name), str(name or "-").replace("_", " "))
+
+
+def journal_frame(rows: list[dict]) -> pd.DataFrame:
+    """Trades for the journal table: readable labels, Kampala times, '-' while a trade is open."""
+    out = []
+    for r in rows:
+        out.append({"id": r.get("id"), "opened": fmt.short(r.get("open_time")), "symbol": r.get("symbol"),
+                    "strategy": strategy_label(r.get("strategy")),
+                    "side": SIDE_LABEL.get(r.get("side"), r.get("side")), "status": r.get("status"),
+                    "entry": r.get("open_price"), "exit": r.get("close_price"), "R": r.get("r_multiple"),
+                    "profit": r.get("profit"), "closed": fmt.short(r.get("close_time")),
+                    "exit reason": r.get("close_reason") or "-"})
+    df = pd.DataFrame(out, columns=["id", "opened", "symbol", "strategy", "side", "status", "entry", "exit", "R",
+                                    "profit", "closed", "exit reason"])
+    num = ["entry", "exit", "R", "profit"]
+    df[num] = df[num].apply(pd.to_numeric, errors="coerce")  # None -> NaN, shown as "-"
+    return df
+
+
+def journal_summary(rows: list[dict]) -> dict:
+    closed = [r for r in rows if r.get("status") == "closed"]
+    wins = [r for r in closed if (r.get("profit") or 0) > 0]
+    return {"trades": len(rows), "open": len(rows) - len(closed), "closed": len(closed),
+            "win_rate": len(wins) / len(closed) if closed else None,
+            "net": sum((r.get("profit") or 0) for r in closed),
+            "net_r": sum((r.get("r_multiple") or 0) for r in closed)}
+
+
+def strategies_by_symbol(configs: dict[str, list[str]]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for name, syms in configs.items():
+        for s in syms:
+            out.setdefault(s, []).append(name)
+    return out
+
+
+def market_watch(state: dict, caps: dict[str, float | None], configs: dict[str, list[str]]) -> list[dict]:
+    """One card per quoted instrument: prices, spread against its cap, trades today, strategies on it."""
+    by_sym = strategies_by_symbol(configs)
+    today = (state.get("today") or {}).get("trades_today") or {}
+    open_syms = {p.get("symbol") for p in state.get("positions") or [] if p.get("ours")}
+    order = {s: i for i, s in enumerate(SYMBOL_ORDER)}
+    rows = []
+    for sym, q in sorted((state.get("quotes") or {}).items(), key=lambda kv: (order.get(kv[0], 99), kv[0])):
+        rows.append({"symbol": sym, "bid": q.get("bid"), "ask": q.get("ask"), "spread": q.get("spread_pts"),
+                     "cap": caps.get(sym), "trades_today": today.get(sym, 0), "open": sym in open_syms,
+                     "strategies": [strategy_label(n) for n in by_sym.get(sym, [])]})
+    return rows
+
+
+def strategy_monitor(state: dict, configs: dict[str, list[str]]) -> pd.DataFrame:
+    """Every enabled strategy/instrument with its switch, last checked candle and the decision (why or why not)."""
+    decisions = state.get("decisions") or {}
+    switches = state.get("switches") or {}
+    rows = []
+    for name, syms in sorted(configs.items()):
+        for sym in syms:
+            d = decisions.get(f"{name}:{sym}") or {}
+            on = switches.get(name, True) and switches.get(f"{name}:{sym}", True)
+            rows.append({"strategy": strategy_label(name), "pair": sym, "switch": "on" if on else "paused",
+                         "last candle": fmt.local(d.get("candle_utc"), False) if d else "-",
+                         "decision": d.get("reason") or "waiting for the next closed candle",
+                         "signal": "✅ signal" if d.get("signal") else ""})
+    return pd.DataFrame(rows, columns=["strategy", "pair", "switch", "last candle", "decision", "signal"])
+
+
+AI_RESULT_TONE = (("traded", "green"), ("sent for", "blue"), ("not traded", "red"), ("idea refused", "orange"),
+                  ("error", "red"), ("no trade", "gray"), ("skipped", "gray"))
+
+
+def ai_result_tone(text: str) -> str:
+    for prefix, tone in AI_RESULT_TONE:
+        if text.startswith(prefix):
+            return tone
+    return "gray"
+
+
+def ai_scan_frame(scan: dict | None) -> pd.DataFrame:
+    rows = [{"pair": sym, "result": what} for sym, what in ((scan or {}).get("results") or {}).items()]
+    return pd.DataFrame(rows, columns=["pair", "result"])
+
+
+def active_profile(audit_rows: list[dict]) -> tuple[str, str] | None:
+    """(profile name, when in Kampala time) of the newest config_profile audit row."""
+    rows = [r for r in audit_rows if r.get("action") == "config_profile"]
+    if not rows:
+        return None
+    r = max(rows, key=lambda r: r.get("time") or "")
+    return str((r.get("details") or {}).get("profile") or "?"), fmt.local(r.get("time"), False)

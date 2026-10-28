@@ -188,7 +188,8 @@ def market_view(symbol: str, frames: dict[str, pd.DataFrame], bid: float, ask: f
     return {"symbol": symbol, "time": now.isoformat(), "bid": bid, "ask": ask, "spread_points": spread,
             "max_spread_points": max_spread_points,
             "spread_ok": None if max_spread_points is None else spread <= max_spread_points,
-            "market_open": market_open, "sessions": open_sessions(now), "trend": trends, "bias": overall,
+            "market_open": market_open, "is_crypto": is_crypto, "sessions": open_sessions(now), "trend": trends,
+            "bias": overall,
             "atr": {"H1": rnd(atr_h1) if atr_h1 else None, "M15": rnd(atr_m15) if atr_m15 else None},
             "levels": lv, "nearby": levels_around(lv, mid, atr_h1 or 0.0)}
 

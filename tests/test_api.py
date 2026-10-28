@@ -231,3 +231,21 @@ def test_backtest_compare_filters_by_strategy_and_symbol(stack):
     assert r.status_code == 200, r.text
     assert r.json()["live"]["trades"] == 1  # only the engine's own symbol counts
     assert r.json()["backtest"]["trades"] == 13
+
+
+def test_ai_scanner_switch_and_last_scan_in_status(stack):
+    """FR-36 from the dashboard: POST /ai-scanner goes to the bot as AI_AUTO (audited); /status carries the scan."""
+    from datetime import UTC, datetime
+
+    client, eng, repo, bus, _ = stack
+    h = headers(client)
+    assert client.get("/status", headers=h).json()["ai_scan"] is None
+    r = client.post("/ai-scanner", json={"enabled": True}, headers=h).json()
+    assert r["ok"] and eng.ai_auto
+    (row,) = repo.audit_log(action="ai_auto")
+    assert row.actor == "owner" and row.source == "dashboard" and row.details["to"] is True
+    assert client.post("/ai-scanner", json={"enabled": False}, headers=h).json()["ok"] and not eng.ai_auto
+    bus.write_ai_scan(datetime(2026, 10, 28, 13, 2, tzinfo=UTC), {"XAUUSD": "traded: order sent"})
+    scan = client.get("/status", headers=h).json()["ai_scan"]
+    assert scan == {"at": "2026-10-28T13:02:00+00:00", "results": {"XAUUSD": "traded: order sent"}}
+    assert client.post("/ai-scanner", json={}, headers=h).status_code == 422

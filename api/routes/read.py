@@ -20,7 +20,7 @@ def get_status(request: Request) -> dict:
     age = b.heartbeat_age()
     stale = request.app.state.settings.heartbeat_stale_s
     return {"online": age is not None and age <= stale, "heartbeat_age_s": age, "heartbeat": b.heartbeat(),
-            "state": b.read_state(), "mode": b.read_mode().value}
+            "state": b.read_state(), "mode": b.read_mode().value, "ai_scan": b.read_ai_scan()}
 
 
 @router.get("/positions")

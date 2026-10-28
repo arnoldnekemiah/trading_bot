@@ -50,17 +50,62 @@ def lab_overrides(name: str, symbols: list[str], summary_csv: Path) -> dict[str,
     missing = [s for s in symbols if s not in rows]
     if missing:
         raise ConfigChangeRefused(f"the lab has no {name} result for {', '.join(missing)} in {summary_csv}")
-    out = {}
-    for s in symbols:
-        nested: dict = {}
-        for dotted, v in json.loads(rows[s]["params"]).items():
-            cur = nested
-            *path, leaf = dotted.split(".")
-            for k in path:
-                cur = cur.setdefault(k, {})
-            cur[leaf] = v
-        out[s] = nested
-    return out
+    return {s: nest_params(json.loads(rows[s]["params"])) for s in symbols}
+
+
+def nest_params(dotted: dict) -> dict:
+    """{"exit.rr": 3.0, "confirm": "touch"} -> {"exit": {"rr": 3.0}, "confirm": "touch"} (config overrides)."""
+    nested: dict = {}
+    for key, v in dotted.items():
+        cur = nested
+        *path, leaf = key.split(".")
+        for k in path:
+            cur = cur.setdefault(k, {})
+        cur[leaf] = v
+    return nested
+
+
+def load_profile(path: Path) -> dict:
+    """A strategy profile (FR-37, written by research/profiles.py): {name, description, strategies: {strategy:
+    {symbol: {params, evidence}}}}. Refuses unknown strategies."""
+    import yaml
+
+    if not path.exists():
+        raise ConfigChangeRefused(f"{path} not found: run research/profiles.py first")
+    data = yaml.safe_load(path.read_text()) or {}
+    unknown = sorted(set(data.get("strategies") or {}) - set(strategy_names()))
+    if unknown:
+        raise ConfigChangeRefused(f"{path}: unknown strategies {unknown}")
+    return data
+
+
+def apply_profile(repo, profile: dict, *, actor: str = "owner", source: str = "cli") -> dict[str, int]:
+    """Every strategy gets exactly the profile's instruments and settings (a new config version each, with the
+    evidence in the comment); strategies the profile does not name are switched off (no instruments). All changes
+    are checked first, so a refused one saves nothing. Nothing here changes the mode or places orders."""
+    wanted = profile.get("strategies") or {}
+    plan = {name: wanted.get(name) or {} for name in strategy_names()}
+    for name, per_sym in plan.items():  # validate everything before saving anything
+        _, data = repo.active_config(name)
+        trial = {**data, "symbols": sorted(per_sym), "overrides": {s: nest_params(v.get("params") or {})
+                                                                    for s, v in per_sym.items()}}
+        try:
+            validate_config(name, trial)
+        except ValueError as e:
+            raise ConfigChangeRefused(f"invalid {name} settings in profile {profile.get('name')}: {e}") from None
+    active = repo.active_config("risk")
+    risk: RiskConfig = validate_config("risk", active[1] if active else load_risk_config().model_dump())  # type: ignore[assignment]
+    missing = sorted({s for per_sym in plan.values() for s in per_sym if risk.symbol(s).max_spread_points is None})
+    if missing:
+        raise ConfigChangeRefused("no max spread for " + ", ".join(missing) + ": set it first (your value), e.g. "
+                                  "scripts/enable_strategy.py ... --max-spread SYMBOL=POINTS")
+    versions = {}
+    for name, per_sym in plan.items():
+        note = f"profile {profile.get('name', '?')}" + "".join(f"; {v.get('evidence', '')}" for v in per_sym.values())
+        versions[name], _ = set_symbols(repo, name, sorted(per_sym), actor=actor, source=source, note=note,
+                                        overrides={s: nest_params(v.get("params") or {}) for s, v in per_sym.items()})
+    repo.audit(actor, source, "config_profile", {"profile": profile.get("name"), "versions": versions})
+    return versions
 
 
 def set_symbols(repo, name: str, symbols: list[str], *, max_spread: dict[str, float] | None = None,

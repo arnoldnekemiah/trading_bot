@@ -38,7 +38,7 @@ from bot.config import (
     uses_trade_exit,
     validate_config,
 )
-from bot.domain import Mode, Position, Side, Signal
+from bot.domain import AccountTradeMode, Mode, Position, Side, Signal
 from bot.feed import SignalFeed
 from bot.indicators import atr
 from bot.market import CandleTracker, closed_bars
@@ -119,6 +119,7 @@ class Engine:
         # "strategy:symbol" -> the latest check on a closed candle (why there is or is not a trade), in the state
         self._decisions: dict[str, dict] = {}
         self._near_sent: set[tuple] = set()  # (day, strategy, symbol, level) already announced as "setup forming"
+        self.ai_auto = False  # AI scanner (FR-36): off at every boot, like the mode; only the owner switches it on
         self.last_report = None
 
     # ------------------------------------------------------------------ config
@@ -740,14 +741,36 @@ class Engine:
             signal = replace(signal, reason=f"{signal.reason} [owner-confirmed; strategy not enabled on {symbol}]")
         return self.take_signal(signal, actor, cfg, bars)
 
+    def _demo(self) -> bool:
+        acc = self.client.account
+        return acc is not None and acc.trade_mode is AccountTradeMode.DEMO
+
+    def set_ai_auto(self, enabled: bool, actor: str, source: str) -> tuple[bool, str]:
+        """AI_AUTO: the owner switches the AI scanner on or off (FR-36). On a demo account in Auto its ideas trade
+        by themselves; in Approve (or on a live account) they come as Yes/No. Never on outside a demo account."""
+        if enabled and not self._demo():
+            return False, "the AI scanner trades by itself only on a demo account; this one is not (or MT5 is down)"
+        was, self.ai_auto = self.ai_auto, enabled
+        self.repo.audit(actor, source, "ai_auto", {"from": was, "to": enabled, "mode": self.modes.mode.value})
+        what = ("on: every hour it reads each open market's chart; in Auto it trades its best idea itself (demo), "
+                "in Approve it asks Yes/No") if enabled else "off: AI ideas only when you ask, and only with Confirm"
+        self.bus.publish_event(EventType.ALERT, {"title": f"AI scanner {'ON' if enabled else 'OFF'}",
+                                                 "message": f"{what} (by {actor})"})
+        return True, f"AI scanner {what}"
+
     def ai_trade(self, a: dict, actor: str) -> tuple[bool, str]:
-        """AI_TRADE: an AI chart idea the owner confirmed. Checked again here (sides, 0.5-4 ATR stop, RR), then
+        """AI_TRADE: an AI chart idea the owner confirmed, or (auto=true) one the AI scanner trades by itself, which
+        needs the scanner on, mode Auto and a demo account. Checked again here (sides, 0.5-4 ATR stop, RR), then
         the normal risk check and sizing; closes after AI_MAX_HOLD_MINUTES and before the daily rollover."""
         symbol = str(a.get("symbol", "")).upper().replace("/", "").strip()
         if not self.client.connected:
             return False, "MT5 not connected"
         if not self.modes.places_orders:
             return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
+        auto = bool(a.get("auto"))
+        if auto and not (self.ai_auto and self.modes.mode is Mode.AUTO and self._demo()):
+            return False, ("AI idea not traded by itself: that needs the AI scanner on (/ai on), mode Auto and a "
+                           "demo account; it needs your Yes otherwise")
         try:
             side = Side(str(a.get("side", "")).lower())
             sl, tp = float(a["sl"]), float(a["tp"])
@@ -765,7 +788,8 @@ class Engine:
         if until - now < timedelta(minutes=60):
             return False, ("AI idea refused: less than an hour before the daily rollover "
                            f"({self.risk_cfg.rollover_utc} UTC)")
-        why = f"AI chart idea (untested), confirmed by {actor}: {str(a.get('reasoning', ''))[:300]}"
+        how = "traded by the AI scanner (demo, Auto)" if auto else f"confirmed by {actor}"
+        why = f"AI chart idea (untested), {how}: {str(a.get('reasoning', ''))[:300]}"
         sig = Signal(AI_STRATEGY, symbol, side, spec.round_price(entry), spec.round_price(sl), spec.round_price(tp),
                      why, now, until, 0, timeframe="H1", created_at=tick.time)
         try:
@@ -1100,6 +1124,8 @@ class Engine:
             return self.execute_setup(str(a.get("symbol", "")), str(a.get("strategy", "")), cmd.actor)
         if cmd.type is CommandType.AI_TRADE:
             return self.ai_trade(a, cmd.actor)
+        if cmd.type is CommandType.AI_AUTO:
+            return self.set_ai_auto(bool(a.get("enabled")), cmd.actor, cmd.source)
         if cmd.type is CommandType.PING:
             return True, "pong"
         return False, f"unknown command {cmd.type}"
@@ -1159,7 +1185,7 @@ class Engine:
                        "connection_grace_s": self.risk_cfg.connection_grace_seconds,
                        "decisions": dict(self._decisions), "enabled_symbols": self.enabled_symbols(),
                        "calendar": self.calendar_events(), "news_guard": self.risk_cfg.news.model_dump(),
-                       "watchlist": self._watchlist()}
+                       "watchlist": self._watchlist(), "ai_auto": self.ai_auto}
         if self.client.connected and self.client.account is not None:
             try:
                 now = self.now()

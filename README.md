@@ -42,7 +42,8 @@ On its own the bot trades only signals from an engine that is enabled for a symb
 and only in Approve or Auto: you choose the mode, the engines choose the trades, and every order carries SL and TP
 at the broker. On demand it analyses any instrument (`/analyze XAUUSD`, or "analyse gold" in the chat) and lets you
 take a rule setup that triggers now, or an AI chart idea (labelled untested), with one Confirm tap; those also need
-Approve or Auto and pass the same risk checks. AI ideas never trade by themselves.
+Approve or Auto and pass the same risk checks. AI ideas trade by themselves only when you switch the AI scanner on
+(`/ai on`, demo account, Auto; step 5).
 
 1. **Start everything** (Docker services, MT5, bridge, bot) and check it:
 
@@ -69,7 +70,23 @@ scripts/status.sh
    Expect `order_check OK`, then `open: OrderOutcome(ok=True, retcode=10009 ...)`, `close: ...ok=True` and
    `Smoke trade OK`.
 
-4. **Know what is enabled and when it trades.** Active now: `session_breakout` on **XAUUSD** (Asian range until
+4. **Choose how often it trades: a profile.** One command sets every strategy and pair at once (a new config
+   version each, the evidence in the comment; the bot reloads at once; `--dry-run` only prints):
+
+```bash
+.venv/bin/python scripts/set_profile.py active
+```
+
+   - `active` (owner choice 2026-10-28 for the demo): the most active lab settings that lost nothing over 2023-2026
+     and nothing in the holdout year, 14 strategy/pair settings on all five pairs. About 3-4 trades a weekday (one
+     per pair per day), roughly break-even (+0.03R a trade): chosen on the same data it is measured on, so an
+     estimate, not a test.
+   - `patient`: the lab's choice per pair below, about 2-3 trades a week.
+
+   `research/profiles.py` rebuilds both files in `config/profiles/` after a new lab run. The per-pair commands below
+   still work for single changes.
+
+   **The patient set, pair by pair.** Was active before 2026-10-28: `session_breakout` on **XAUUSD** (Asian range until
    08:00 London, entry on the first close beyond it until 09:00 London) and `volume_profile` on **USDJPY**. To trade
    every instrument in its active hours (owner decision 2026-10-28), run these with the bot running. Each saves a
    new config version with the settings the lab chose for that pair (`--from-lab` prints the lab's evidence first),
@@ -111,7 +128,13 @@ scripts/status.sh
    `config/strategies/<engine>.yaml` instead. A newly enabled pair needs a max spread (points) in the risk config or
    the bot refuses Approve/Auto. The dashboard **Settings** page shows the active config versions.
 
-5. **Choose the mode** on the dashboard Live page (http://127.0.0.1:8501, user `owner`) or in Telegram:
+5. **Choose the mode** on the dashboard Live page (http://127.0.0.1:8501, user `owner`) or in Telegram, and
+   switch the **AI scanner** on with `/ai on` if you want it (demo account only; off again after every restart).
+   Every hour, 2 minutes past, it reads each open market's chart (London/New York hours; BTC 07:00-21:00 UTC) and
+   picks its best trade (graded strong/moderate/weak, stop 0.5-4 x ATR(H1), reward:risk >= 1.2): in Auto the bot
+   trades it by itself, in Approve it comes with Yes/No. It skips a pair that has a position or a trade today, is
+   near high-impact news, has a wide spread, or where a tested strategy signals now. `/ai` shows the last scan.
+   These trades are the strategy `ai_chart` on the Analytics page. Modes:
    - `/watch`: analyses every closed candle and records paper trades, sends no orders. Run this first for a few
      sessions and compare on the **Backtest vs live** page.
    - `/approve`: every signal arrives on Telegram and the Live page with Yes/No buttons and a 5-minute window
@@ -184,6 +207,20 @@ scripts/start.sh
   MT5 call), `logs/bot.err.log`, `logs/bridge.out.log`, `logs/supervise.log` (restarts and liveness checks).
 - A lost MT5 link keeps your mode for `connection_grace_seconds` (risk config, 60 s) before falling back to Off;
   the supervisor restarts a bot whose heartbeat is older than 3 minutes (`bot/liveness.py`).
+- Dashboard (**Neketrader**, http://127.0.0.1:8501): light and dark themes that follow your computer (menu ⋮ >
+  Settings > Theme switches by hand). Pages in three groups:
+  - **Trading:** Live (status badges, KPI cards, risk budget, next high-impact news, approvals with Yes/No, and the
+    tabs Positions, Market watch, Strategy monitor, AI scanner and Calendar; Mode, Emergency stop and the
+    strategy/pair switches below), Signals (status pills with counts), Journal (styled table; pick a trade for its
+    chart and facts).
+  - **Performance:** Analytics (KPIs, equity, result by pair/session/weekday/year, costs, PDF), Backtest vs live.
+  - **System:** Errors & modes, Settings (YAML editor, validate, diff, save as a new version).
+
+  Strategy monitor: why each strategy/pair did or did not trade on its last candle, plus the active profile.
+  AI scanner: Turn on/off (demo only), last scan per pair, AI trades today. The look lives in
+  `.streamlit/config.toml` (theme) and `dashboard/ui.py`. To look at it without the bot or a login:
+  `.venv/bin/streamlit run dashboard/demo_app.py --server.port 8502` (canned data; add `?login=1` for the login
+  page).
 - Telegram (@neketrader_bot, only your chat is obeyed):
   - `/stop` - stop trading now (mode Off; open trades keep their broker-side SL/TP); `/stop close` - stop and close
     every bot position;
@@ -197,6 +234,8 @@ scripts/start.sh
     comes with a **Take** button: the bot re-checks it and sends it (Approve or Auto; your tap is the approval);
   - `/news [hours]` - the economic calendar for your instruments (Kampala and UTC times, affected pairs, whether
     entries pause); a warning arrives ~30 minutes before each high-impact event on an enabled instrument;
+  - `/ai on|off` - the AI scanner (demo only, off after every restart): hourly AI read of each open market; in
+    Auto the bot trades its idea by itself, in Approve it asks Yes/No; `/ai` shows the last scan;
   - `/briefing` - the morning briefing now; it also arrives daily at `BRIEFING_UTC` (06:00 UTC = 09:00 Kampala):
     sessions, today's high-impact news, each watchlist instrument's bias, nearest levels, plans and setups, with
     the gold and BTC charts (`WATCHLIST` in `.env`; weekends: crypto only);
@@ -209,8 +248,9 @@ scripts/start.sh
   this week go?", "show me the plan", "switch to watch", "pause the gold breakout", "turn on volume profile for
   EURUSD", "buy gold now", "analyse gold", "what's on the calendar today?".
   - "Analyse ..." runs the bot's analysis; the model reads the chart image together with the numbers and sends
-    you the chart. If a tested rule setup triggers it offers to take it; otherwise, if you ask for its own read, it
-    may propose an **AI idea (untested)**: market entry with its stop and target, checked by code (stop 0.5-4 x
+    you the chart. If a tested rule setup triggers it offers to take it; otherwise, when you ask for a trade, it
+    gives its best **AI idea (untested)**, graded strong/moderate/weak (it declines only when the market is closed,
+    the spread is too wide or high-impact news is under an hour away): market entry with its stop and target, checked by code (stop 0.5-4 x
     ATR(H1) on the correct side, reward:risk at least 1.2) and again by the bot, closed after 8 h or before the
     rollover, journalled as strategy `ai_chart`. Judge it on the Analytics page before trusting it.
   - Questions are answered from the bot's own data (state, signals, trades, saved test results); nothing is guessed.

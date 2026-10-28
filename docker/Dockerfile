@@ -14,6 +14,7 @@ COPY bot ./bot
 COPY db ./db
 COPY api ./api
 COPY dashboard ./dashboard
+COPY .streamlit ./.streamlit
 COPY research/__init__.py ./research/__init__.py
 RUN pip install --no-cache-dir --no-deps .
 

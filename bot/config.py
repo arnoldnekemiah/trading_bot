@@ -74,6 +74,7 @@ class Settings(BaseSettings):
     # instruments the bot analyses and briefs on (favourites first), whether or not a strategy trades them
     watchlist: str = "XAUUSD,BTCUSD,EURUSD,GBPUSD,USDJPY"
     briefing_utc: str = "06:00"  # Telegram morning briefing (09:00 Kampala); empty = no briefing
+    ai_scan_minutes: int = 60  # AI scanner (FR-36, /ai on): minutes between scans of the watchlist
 
     @property
     def watchlist_symbols(self) -> list[str]:

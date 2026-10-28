@@ -31,6 +31,10 @@ class SwitchIn(BaseModel):
     enabled: bool
 
 
+class AiScannerIn(BaseModel):
+    enabled: bool
+
+
 @router.post("/mode")
 def set_mode(body: ModeIn, request: Request, user: str = Depends(current_user)) -> dict:
     return send_command(request, user, CommandType.SET_MODE, body.model_dump())
@@ -59,3 +63,9 @@ def reject(signal_id: str, request: Request, user: str = Depends(current_user)) 
 @router.post("/switches")
 def set_switch(body: SwitchIn, request: Request, user: str = Depends(current_user)) -> dict:
     return send_command(request, user, CommandType.SET_SWITCH, body.model_dump())
+
+
+@router.post("/ai-scanner")
+def set_ai_scanner(body: AiScannerIn, request: Request, user: str = Depends(current_user)) -> dict:
+    """AI scanner on/off (FR-36): the bot refuses it outside a demo account and audits every change."""
+    return send_command(request, user, CommandType.AI_AUTO, body.model_dump())

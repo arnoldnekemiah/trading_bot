@@ -35,3 +35,73 @@ def test_symbol_choices_include_configured_symbols():
     assert choices[: len(SYMBOL_ORDER)] == SYMBOL_ORDER and "XAUUSD" in choices and len(set(choices)) == len(choices)
     assert tables.symbol_choices([{"data": {"symbols": ["XAGUSD"]}}])[-1] == "XAGUSD"
     assert symbol_color("XAUUSD") != symbol_color("EURUSD")
+
+
+def test_open_trade_close_time_shows_a_dash_not_an_error():
+    """The journal crashed on an open trade: pandas turns its missing close time into NaN, not None."""
+    from datetime import UTC, datetime
+
+    import pandas as pd
+
+    from dashboard import fmt
+
+    df = pd.DataFrame([{"close_time": "2026-10-28T10:00:00+00:00"}, {"close_time": None}, {}])
+    shown = df["close_time"].map(fmt.local).tolist()
+    assert shown == ["2026-10-28 13:00:00 EAT", "-", "-"]
+    assert fmt.local(pd.NaT) == "-" and fmt.local("") == "-" and fmt.broker(float("nan")) == "-"
+    assert fmt.local(pd.Timestamp("2026-10-28 10:00", tz="UTC")) == "2026-10-28 13:00:00 EAT"
+    assert fmt.local(datetime(2026, 10, 28, 10, 0)) == "2026-10-28 13:00:00 EAT"  # naive = UTC
+    assert fmt.local(datetime(2026, 10, 28, 10, 0, tzinfo=UTC), with_tz=False) == "2026-10-28 13:00:00"
+
+
+def test_tones_and_number_display():
+    import pandas as pd
+
+    from dashboard import fmt, ui
+
+    assert ui.mode_tone("auto") == "green" and ui.mode_tone("weird") == "gray"
+    assert ui.status_tone("blocked") == "red" and ui.status_tone("filled") == "green"
+    assert ui.spread_tone(8, 15) == "green" and ui.spread_tone(14, 15) == "orange"
+    assert ui.spread_tone(19, 17) == "red" and ui.spread_tone(5, None) == "gray"
+    assert ui.pnl_tone(2.0) == "green" and ui.pnl_tone(-1) == "red" and ui.pnl_tone(float("nan")) == "gray"
+    assert ui.signed(3.456) == "+3.46" and ui.signed(None) == "-" and ui.signed(-1, 1, "R") == "-1.0 R"
+    df = pd.DataFrame({"profit": [12.5, None, -3.0], "price": [1.11296, float("nan"), 4046.807]})
+    shown = ui.display(df, {"profit": "{:+,.2f}", "price": fmt.price})
+    assert shown["profit"].tolist() == ["+12.50", "-", "-3.00"] and shown["price"].tolist() == ["1.11296", "-",
+                                                                                               "4,046.807"]
+    assert "#16a34a" in ui._number_css("+12.50") and ui._number_css("-") == ""
+    assert fmt.short("2026-10-28T10:00:00+00:00") == "10-28 13:00" and fmt.short(None) == "-"
+
+
+def test_journal_frame_and_summary_show_open_trades_with_dashes():
+    from dashboard.demo import demo_trades
+
+    rows = demo_trades()
+    df = tables.journal_frame(rows)
+    open_row = df[df["status"] == "open"].iloc[0]
+    assert open_row["closed"] == "-" and open_row["exit reason"] == "-" and open_row["R"] != open_row["R"]  # NaN
+    assert df[df["strategy"] == "🤖 AI chart"].iloc[0]["side"] == "▲ Buy"
+    s = tables.journal_summary(rows)
+    assert s == {"trades": 5, "open": 1, "closed": 4, "win_rate": 0.75, "net": 182.0, "net_r": 4.02}
+
+
+def test_market_watch_strategy_monitor_ai_scan_and_profile():
+    from dashboard.demo import CAPS, ENABLED, demo_state
+
+    state = demo_state()
+    cards = tables.market_watch(state, CAPS, ENABLED)
+    assert [c["symbol"] for c in cards] == ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "BTCUSD"]  # fixed order
+    gbp = next(c for c in cards if c["symbol"] == "GBPUSD")
+    assert gbp["open"] and gbp["trades_today"] == 1 and gbp["cap"] == 18.0
+    assert "Order blocks" in gbp["strategies"] and "Volume profile" in gbp["strategies"]
+    mon = tables.strategy_monitor(state, ENABLED)
+    row = mon[(mon["strategy"] == "Order blocks") & (mon["pair"] == "GBPUSD")].iloc[0]
+    assert row["signal"] == "✅ signal" and row["last candle"] == "2026-10-28 15:15:00"
+    paused = mon[(mon["strategy"] == "Volume profile") & (mon["pair"] == "BTCUSD")].iloc[0]
+    assert paused["switch"] == "paused" and paused["decision"] == "waiting for the next closed candle"
+    assert tables.ai_result_tone("traded: order sent") == "green"
+    assert tables.ai_result_tone("skipped: news") == "gray" and tables.ai_result_tone("not traded: x") == "red"
+    assert tables.ai_scan_frame(None).empty
+    assert tables.active_profile([{"action": "config_profile", "time": "2026-10-28T10:15:00+00:00",
+                                   "details": {"profile": "active"}}]) == ("active", "2026-10-28 13:15:00")
+    assert tables.active_profile([]) is None

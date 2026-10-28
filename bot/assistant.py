@@ -74,8 +74,10 @@ class OpenRouterChat:
         errors = []
         async with httpx.AsyncClient(timeout=self.timeout_s, transport=self.transport) as client:
             for model in self.models:
-                body = {"model": model, "messages": messages, "tools": tools, "tool_choice": "auto",
-                        "max_tokens": self.max_tokens, "temperature": self.temperature}
+                body = {"model": model, "messages": messages, "max_tokens": self.max_tokens,
+                        "temperature": self.temperature}
+                if tools:  # the AI scanner asks for a plain JSON answer, without tools
+                    body.update(tools=tools, tool_choice="auto")
                 try:
                     r = await client.post(OPENROUTER_URL, headers=headers, json=body)
                     data = r.json()
@@ -305,9 +307,14 @@ passed testing there.
 5. Analysis: for "analyse X", "what do you see", "any trade?" call analyze_market and read the chart image with \
 the numbers. Summarise trend per timeframe, the nearest levels, sessions, news ahead, and each strategy's verdict. \
 If a rule-based setup triggers now, offer take_setup (say whether that strategy is enabled and tested on the pair). \
-Otherwise, and only if the owner wants your own read, you may propose_ai_trade: say clearly it is an UNTESTED AI \
-idea, give the reason (trend, level, trigger), stop and target. Never promise an outcome; on a conflicting or \
-sideways chart, or before high-impact news, say there is no clear trade.
+Otherwise, when the owner asks for a trade ("any trade?", "trade gold"), give your best idea with propose_ai_trade: \
+say it is an UNTESTED AI idea, give the reason (trend, level, trigger), a stop beyond the level that proves it wrong \
+and a target at the next level, and grade it strong, moderate or weak. On a demo account the owner wants trades: a \
+mixed or quiet chart is not a reason to hold back; pick the better side and grade it weak. Decline only when the \
+market is closed, the spread is above its cap, or high-impact news for the instrument is less than 60 minutes away. \
+Never promise an outcome.
+The AI scanner (/ai on, demo only) does this by itself every hour: in Auto it trades its idea, in Approve it asks \
+Yes/No. get_status shows whether it is on ("ai_auto").
 6. News: use get_calendar for "news", "calendar", "what's on today".
 7. Reply briefly in plain text for Telegram: no Markdown, no tables. Give times in UTC and Kampala."""
 

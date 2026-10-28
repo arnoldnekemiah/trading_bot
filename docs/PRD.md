@@ -223,8 +223,8 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 - FR-33 AI chart reading: the assistant sees the chart image with the numbers and may propose an UNTESTED trade idea
   (market entry, its own SL/TP). Checked in the assistant and again in the bot: SL/TP on the correct sides, stop
   0.5-4 x ATR(H1), reward:risk >= 1.2, a fresh analysis (10 min). Confirm sends `AI_TRADE`: strategy `ai_chart`,
-  magic 260198, risk-sized, time exit after 8 h and before the rollover, Approve/Auto only. AI ideas never trade by
-  themselves, even in Auto; they are tracked as their own strategy.
+  magic 260198, risk-sized, time exit after 8 h and before the rollover, Approve/Auto only. AI ideas trade by
+  themselves only through the AI scanner (FR-36); they are tracked as their own strategy.
 - FR-34 Economic calendar for the owner: the bot publishes the next 48 h of high/medium events for its instruments
   and watchlist in its state (also with the news guard off); Telegram `/news [hours]`, a warning ~30 min before each
   high-impact event touching an enabled instrument (once per event), the assistant's `get_calendar`, API
@@ -233,6 +233,26 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   instrument's bias, nearest levels, enabled plans and setups, the two favourites' charts; weekends: open markets
   only); "setup forming" alerts when price is within 0.3 ATR of an enabled strategy's trigger inside its entry hours
   (once per level per day); an alert when the bot is up but MT5 has been disconnected for 2 minutes.
+
+**More trades on the demo (owner decision 2026-10-28: "the perfect trade may never come")**
+
+- FR-36 AI scanner: the owner switches it on with Telegram `/ai on` (`AI_AUTO`; off at every boot, audited; refused
+  on a non-demo account). Every `AI_SCAN_MINUTES` (default 60, 2 min after the hour) the Telegram service analyses
+  each watchlist instrument whose market is open in London/New York hours (crypto 07:00-21:00 UTC) and asks the
+  model (chart image + numbers) for its single best trade, graded strong/moderate/weak; the idea is checked like
+  FR-33 (one retry with the failed check). Auto on a demo account: `AI_TRADE auto=true`, which the bot accepts only
+  with the scanner on, mode Auto and a demo account, then trades with the normal risk check, sizing, SL/TP and the
+  8 h time exit. Approve: the idea comes with Yes/No (expires after 15 min); Yes sends `AI_TRADE` as the owner.
+  Skipped without a model call: a bot position open on it, a trade on it today, all open-trade slots used, the news
+  blackout on or within 15 min of starting, spread above its cap, an idea on it waiting for Yes/No, or a tested
+  strategy signalling on it now. `/ai` shows the last scan per instrument.
+- FR-37 Strategy profiles: named sets of strategy/instrument settings in `config/profiles/<name>.yaml`, written by
+  `research/profiles.py` from the lab results and applied with `scripts/set_profile.py NAME` (a new config version
+  per strategy with the evidence in the comment; strategies not named get no instruments; all checked before any is
+  saved). `patient`: the lab's choice per instrument (about 2-3 trades a week). `active`: per strategy and
+  instrument, the most active grid setting that lost nothing over the whole history and nothing in the holdout year
+  with at least 0.5 trades a week (about 3.6 trades a weekday with one trade per instrument per day, roughly
+  break-even; an in-sample choice, not an independent test).
 
 ## Non-functional requirements
 

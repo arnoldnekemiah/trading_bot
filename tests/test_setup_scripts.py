@@ -330,3 +330,109 @@ def test_enable_strategy_from_lab_uses_the_lab_settings(tmp_path):
     assert note == "XAUUSD: lab walk-forward 56 trades +1.2R (PF 1.04), holdout 13 trades +6.1R -> holds up"
     mod.set_symbols(repo, "order_block", ["XAUUSD"], overrides=over, note=note)
     assert repo.config_versions("order_block")[0].comment.endswith("-> holds up")
+
+
+# --------------------------------------------------------------------------- strategy profiles (FR-37)
+
+
+def _profile_repo():
+    from bot.config import load_risk_config, load_strategy_config
+    from bot.strategy_admin import strategy_names
+    from tests.conftest import FIXTURE_CONFIG
+
+    repo = Repo("sqlite://")
+    repo.create_all()
+    for name in strategy_names():
+        repo.seed_config(name, load_strategy_config(name, FIXTURE_CONFIG).model_dump())
+    risk = load_risk_config(FIXTURE_CONFIG).model_dump()
+    risk["symbols"] = {"XAUUSD": {"max_spread_points": 300}, "GBPUSD": {"max_spread_points": 18}}
+    repo.seed_config("risk", risk)
+    return repo
+
+
+PROFILE = {"name": "active", "description": "test", "strategies": {
+    "order_block": {"XAUUSD": {"params": {"confirm": "touch", "exit.rr": 1.5}, "evidence": "XAUUSD: 720 trades"}},
+    "session_breakout": {"GBPUSD": {"params": {"entry_end_utc": "11:00", "trend_filter": "none"},
+                                    "evidence": "GBPUSD: 600 trades"}}}}
+
+
+def test_apply_profile_sets_every_strategy_and_switches_the_rest_off():
+    from bot.config import validate_config
+    from bot.strategy_admin import apply_profile, strategy_names
+
+    repo = _profile_repo()
+    versions = apply_profile(repo, PROFILE)
+    assert set(versions) == set(strategy_names())
+    ob = repo.active_config("order_block")[1]
+    assert ob["symbols"] == ["XAUUSD"] and ob["overrides"]["XAUUSD"] == {"confirm": "touch", "exit": {"rr": 1.5}}
+    assert validate_config("order_block", ob).params_for("XAUUSD").exit.rr == 1.5
+    assert repo.active_config("session_breakout")[1]["symbols"] == ["GBPUSD"]
+    for name in set(strategy_names()) - {"order_block", "session_breakout"}:
+        assert repo.active_config(name)[1]["symbols"] == []
+    comment = max(repo.config_versions("order_block"), key=lambda v: v.version).comment
+    assert "profile active" in comment and "XAUUSD: 720 trades" in comment
+    (row,) = repo.audit_log(action="config_profile")
+    assert row.details["profile"] == "active"
+
+
+def test_apply_profile_refuses_without_a_spread_cap_and_saves_nothing():
+    from bot.strategy_admin import ConfigChangeRefused, apply_profile
+
+    repo = _profile_repo()
+    before = {n: repo.active_config(n)[0] for n in ("order_block", "session_breakout")}
+    bad = {"name": "x", "strategies": {"order_block": {"EURUSD": {"params": {}}}}}
+    with pytest.raises(ConfigChangeRefused, match="no max spread for EURUSD"):
+        apply_profile(repo, bad)
+    bad = {"name": "x", "strategies": {"order_block": {"XAUUSD": {"params": {"confirm": "maybe"}}}}}
+    with pytest.raises(ConfigChangeRefused, match="invalid order_block settings"):
+        apply_profile(repo, bad)
+    assert {n: repo.active_config(n)[0] for n in before} == before
+
+
+def test_profiles_pick_the_most_active_setting_that_lost_nothing(tmp_path):
+    import json
+    from datetime import UTC, datetime
+
+    import pandas as pd
+    import yaml
+
+    from bot.strategy_admin import load_profile
+    from research.profiles import active_profile, write_profile
+
+    start, hold, end = (datetime(2024, 1, 1, tzinfo=UTC), datetime(2025, 1, 1, tzinfo=UTC),
+                        datetime(2026, 1, 1, tzinfo=UTC))
+
+    def trades(params, r, n, symbol="XAUUSD", strategy="order_block"):
+        times = [start + (end - start) * i / n for i in range(n)]
+        return pd.DataFrame({"strategy": strategy, "symbol": symbol, "params": json.dumps(params),
+                             "open_time": times, "r_multiple": r})
+
+    t = pd.concat([trades({"a": 1}, 0.05, 150),           # 1.4/week, positive: chosen
+                   trades({"a": 2}, -0.05, 400),          # busiest but loses
+                   trades({"a": 3}, 0.2, 40),             # best R but < 0.5/week
+                   trades({"a": 4}, 0.1, 60, strategy="quiet_range"),  # never in a profile
+                   trades({"b": 1}, [0.3, -0.5] * 50, 100, symbol="GBPUSD")])  # loses overall
+    prof = active_profile(t, start, hold, end)
+    assert prof == {"order_block": {"XAUUSD": {"params": {"a": 1}, "evidence": prof["order_block"]["XAUUSD"]
+                                               ["evidence"]}}}
+    assert "150 trades (1.4/week)" in prof["order_block"]["XAUUSD"]["evidence"]
+    path = tmp_path / "active.yaml"
+    write_profile(path, "active", "test", prof)
+    assert load_profile(path)["strategies"]["order_block"]["XAUUSD"]["params"] == {"a": 1}
+    path.write_text(yaml.safe_dump({"name": "x", "strategies": {"nope": {}}}))
+    from bot.strategy_admin import ConfigChangeRefused
+
+    with pytest.raises(ConfigChangeRefused, match="unknown strategies"):
+        load_profile(path)
+
+
+def test_set_profile_dry_run_changes_nothing(tmp_path, capsys):
+    import yaml
+
+    mod = _load_script("set_profile")
+    path = tmp_path / "active.yaml"
+    path.write_text(yaml.safe_dump(PROFILE))
+    sys.argv = ["set_profile.py", str(path), "--dry-run"]
+    mod.main()
+    out = capsys.readouterr().out
+    assert "profile active" in out and "XAUUSD: 720 trades" in out and "nothing saved" in out

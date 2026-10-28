@@ -18,7 +18,7 @@ from bot.analysis import (
     trend,
 )
 from bot.bus import EventType
-from bot.domain import Mode
+from bot.domain import AccountTradeMode, Mode
 from bot.indicators import atr
 from bot.market import closed_bars
 from bot.strategies.base import Decision
@@ -208,6 +208,46 @@ def test_ai_ideas_never_trade_by_themselves(env):
     for _ in range(4):
         env.tick(minutes=15)
     assert not [s for s in env.repo.signals() if s.strategy == AI_STRATEGY]
+
+
+# --------------------------------------------------------------------------- AI scanner switch (FR-36)
+
+
+def test_ai_scanner_is_off_at_boot_audited_and_demo_only(env):
+    eng = env.engine
+    eng.publish_state(force=True)
+    assert eng.ai_auto is False and env.bus.read_state()["ai_auto"] is False
+    assert eng.handle_command(cmd("ai_auto", enabled=True)).ok and eng.ai_auto
+    eng.publish_state(force=True)
+    assert env.bus.read_state()["ai_auto"] is True
+    (row,) = env.repo.audit_log(action="ai_auto")
+    assert row.details == {"from": False, "to": True, "mode": "off"}
+    assert eng.handle_command(cmd("ai_auto", enabled=False)).ok and not eng.ai_auto
+    env.broker.trade_mode = AccountTradeMode.REAL
+    env.client.account_info()
+    refused = eng.handle_command(cmd("ai_auto", enabled=True))
+    assert not refused.ok and "only on a demo account" in refused.message and not eng.ai_auto
+
+
+def test_ai_trade_by_itself_needs_the_scanner_auto_and_demo(env):
+    eng = env.engine
+    env.complete_risk()
+    sl, tp = _ai_levels(env)
+    auto_idea = dict(symbol="EURUSD", side="buy", sl=sl, tp=tp, reasoning="[weak] range low", auto=True)
+    eng.handle_command(cmd("set_mode", mode="auto"))
+    off = eng.handle_command(cmd("ai_trade", **auto_idea))
+    assert not off.ok and "AI scanner on" in off.message and env.broker.sent == []
+    eng.handle_command(cmd("ai_auto", enabled=True))
+    eng.handle_command(cmd("set_mode", mode="approve"))
+    approve = eng.handle_command(cmd("ai_trade", **auto_idea))
+    assert not approve.ok and env.broker.sent == []  # Approve: the owner's Yes is needed
+    eng.handle_command(cmd("set_mode", mode="auto"))
+    ack = eng.handle_command(cmd("ai_trade", **auto_idea))
+    assert ack.ok, ack.message
+    (trade,) = env.repo.open_trades("live")
+    assert trade.strategy == AI_STRATEGY and trade.sl == sl and trade.tp == tp
+    (sig,) = [s for s in env.repo.signals() if s.strategy == AI_STRATEGY]
+    assert "traded by the AI scanner (demo, Auto)" in sig.reason and "[weak]" in sig.reason
 
 
 # --------------------------------------------------------------------------- setup forming

@@ -33,6 +33,7 @@ def test_status_and_summary():
         "login": 1, "trade_mode": "demo", "equity": 10000.0, "currency": "USD"}, "today": {"pnl": 12.5},
         "positions": [], "risk_missing": ["limits.risk_per_trade_pct"]}, 3)
     assert "WATCH" in s and "+12.50" in s and "Approve/Auto disabled" in s
+    assert "AI scanner: off" in s and "AI scanner: ON" in format_status({"mode": "auto", "ai_auto": True}, 1)
     lost = format_status({"mode": "auto", "connected": False, "connection_lost_for_s": 12.4,
                           "connection_grace_s": 60}, 3)
     assert "DISCONNECTED" in lost and "link lost 12s ago" in lost and "up to 60s" in lost

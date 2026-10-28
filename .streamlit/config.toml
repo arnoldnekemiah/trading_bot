@@ -1,0 +1,71 @@
+# Neketrader dashboard look (Streamlit theme). Light and dark are both defined, so the dashboard follows the
+# computer's light/dark setting (Settings menu > Theme switches it by hand). Status colours drive st.badge and the
+# coloured numbers; chartCategoricalColors matches dashboard/charts.py SERIES (one colour per symbol).
+
+[client]
+toolbarMode = "viewer"          # no Deploy button / developer menu
+showSidebarNavigation = true
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap, -apple-system, 'Segoe UI', Roboto, sans-serif"
+codeFont = "'JetBrains Mono':https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap, monospace"
+headingFont = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap, sans-serif"
+headingFontWeights = [700, 650, 600, 600, 600, 600]
+headingFontSizes = ["2rem", "1.35rem", "1.12rem", "1rem", "0.95rem", "0.9rem"]
+baseFontSize = 15
+baseRadius = "0.65rem"
+buttonRadius = "0.5rem"
+showWidgetBorder = true
+showSidebarBorder = true
+metricValueFontSize = "1.6rem"
+metricValueFontWeight = 650
+chartCategoricalColors = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948"]
+
+[theme.light]
+primaryColor = "#0d9488"
+backgroundColor = "#f5f7fb"
+secondaryBackgroundColor = "#eaeff6"
+textColor = "#0f172a"
+borderColor = "#dbe2ec"
+dataframeBorderColor = "#e2e8f0"
+dataframeHeaderBackgroundColor = "#eef2f7"
+linkColor = "#0f766e"
+codeBackgroundColor = "#eef2f7"
+greenColor = "#16a34a"
+redColor = "#dc2626"
+orangeColor = "#d97706"
+yellowColor = "#ca8a04"
+blueColor = "#2563eb"
+violetColor = "#7c3aed"
+grayColor = "#64748b"
+
+[theme.light.sidebar]
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f1f5f9"
+borderColor = "#e2e8f0"
+
+[theme.dark]
+primaryColor = "#14b8a6"
+backgroundColor = "#0b1220"
+secondaryBackgroundColor = "#131d31"
+textColor = "#e6edf7"
+borderColor = "#24314b"
+dataframeBorderColor = "#1f2b44"
+dataframeHeaderBackgroundColor = "#16223a"
+linkColor = "#5eead4"
+codeBackgroundColor = "#0f192c"
+greenColor = "#22c55e"
+redColor = "#f05252"
+orangeColor = "#f59e0b"
+yellowColor = "#eab308"
+blueColor = "#3b82f6"
+violetColor = "#8b5cf6"
+grayColor = "#64748b"
+
+[theme.dark.sidebar]
+backgroundColor = "#0e1729"
+secondaryBackgroundColor = "#16223a"
+borderColor = "#1f2b44"

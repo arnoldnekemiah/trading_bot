@@ -18,6 +18,7 @@ import json
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
@@ -54,7 +55,9 @@ class CommandType(StrEnum):
     MANUAL_TRADE = "manual_trade"  # args: symbol, side, stop_points (optional): one owner-triggered test trade
     ANALYZE = "analyze"  # args: symbol -> Ack.data: trend, levels, sessions, news, every strategy's verdict
     EXECUTE_SETUP = "execute_setup"  # args: symbol, strategy: owner-confirmed rule setup, traded if it still signals
-    AI_TRADE = "ai_trade"  # args: symbol, side, sl, tp, reasoning: an AI chart idea the owner confirmed
+    AI_TRADE = "ai_trade"  # args: symbol, side, sl, tp, reasoning[, auto]: an AI chart idea the owner confirmed,
+    # or (auto=true) one the AI scanner trades by itself: demo account, Auto, scanner switched on (FR-36)
+    AI_AUTO = "ai_auto"  # args: enabled: the owner switches the AI scanner on/off (off at every boot)
     PING = "ping"
 
 
@@ -120,6 +123,7 @@ class Bus:
                                                                          f"{ns}:approvals")
         self.cmd_channel, self.ack_channel, self.event_channel = (f"{ns}:commands", f"{ns}:acks", f"{ns}:events")
         self.feed_cursor_key = f"{ns}:feed_cursor"
+        self.ai_scan_key = f"{ns}:ai:last_scan"
 
     @classmethod
     def from_url(cls, url: str, account_id: int | None = OWNER_ACCOUNT, namespace: str | None = None) -> Bus:
@@ -167,6 +171,14 @@ class Bus:
 
     def read_state(self) -> dict | None:
         raw = self.r.get(self.state_key)
+        return json.loads(raw) if raw else None
+
+    def write_ai_scan(self, at: datetime, results: dict[str, str]) -> None:
+        """The AI scanner's last scan (FR-36): what it did per instrument; Telegram /ai and the dashboard read it."""
+        self.r.set(self.ai_scan_key, json.dumps({"at": at.isoformat(), "results": results}))
+
+    def read_ai_scan(self) -> dict | None:
+        raw = self.r.get(self.ai_scan_key)
         return json.loads(raw) if raw else None
 
     # ------------------------------------------------------------------ switches (FR: per-strategy/symbol)

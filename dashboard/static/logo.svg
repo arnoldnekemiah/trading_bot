@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 64" width="280" height="64">
+  <style>
+    .word { font: 700 25px Inter, -apple-system, 'Segoe UI', Roboto, sans-serif; letter-spacing: 1px; fill: #0f172a; }
+    .accent { fill: #0d9488; }
+    @media (prefers-color-scheme: dark) { .word { fill: #e6edf7; } .accent { fill: #14b8a6; } }
+  </style>
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14b8a6"/>
+      <stop offset="1" stop-color="#0e7490"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#g)"/>
+  <g stroke="#ffffff" stroke-width="3" stroke-linecap="round">
+    <line x1="18" y1="18" x2="18" y2="46"/>
+    <line x1="32" y1="12" x2="32" y2="40"/>
+    <line x1="46" y1="22" x2="46" y2="52"/>
+  </g>
+  <rect x="13" y="25" width="10" height="14" rx="2" fill="#ffffff"/>
+  <rect x="27" y="17" width="10" height="16" rx="2" fill="#ffffff" fill-opacity="0.55"/>
+  <rect x="41" y="29" width="10" height="16" rx="2" fill="#ffffff"/>
+  <text x="76" y="41" class="word">NEKE<tspan class="accent">TRADER</tspan></text>
+</svg>

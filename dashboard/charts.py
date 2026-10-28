@@ -12,6 +12,8 @@ SYMBOL_ORDER = ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "BTCUSD"]  # fixed: colo
 POS, NEG = "#2a78d6", "#e34948"  # diverging poles (blue = gain, red = loss)
 GOOD, CRITICAL = "#0ca30c", "#d03b3b"
 GRID = "rgba(128,128,128,0.18)"
+MARKER = "#14b8a6"  # entry/exit markers: the theme's teal, outlined, visible on light and dark
+FONT = "Inter, -apple-system, 'Segoe UI', Roboto, sans-serif"
 
 
 def symbol_color(symbol: str) -> str:
@@ -20,8 +22,10 @@ def symbol_color(symbol: str) -> str:
 
 
 def _layout(fig: go.Figure, title: str, y_title: str = "", height: int = 320) -> go.Figure:
-    fig.update_layout(title={"text": title, "x": 0, "font": {"size": 15}}, height=height,
-                      margin={"l": 10, "r": 10, "t": 40, "b": 10}, showlegend=False, hovermode="closest",
+    fig.update_layout(title={"text": title, "x": 0, "font": {"size": 14, "weight": 600}}, height=height,
+                      margin={"l": 8, "r": 8, "t": 44 if title else 12, "b": 8}, showlegend=False,
+                      hovermode="closest", font={"family": FONT, "size": 12},
+                      hoverlabel={"font": {"family": FONT, "size": 12}, "bordercolor": GRID},
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
     fig.update_xaxes(showgrid=False, zeroline=False)
     fig.update_yaxes(gridcolor=GRID, zeroline=True, zerolinecolor=GRID, title=y_title)
@@ -29,8 +33,11 @@ def _layout(fig: go.Figure, title: str, y_title: str = "", height: int = 320) ->
 
 
 def equity_curve(x: list, y: list, title: str, y_title: str) -> go.Figure:
-    fig = go.Figure(go.Scatter(x=x, y=y, mode="lines", line={"width": 2, "color": SERIES[0]},
-                               hovertemplate="%{x}<br>%{y:,.2f}<extra></extra>"))
+    fig = go.Figure(go.Scatter(x=x, y=y, mode="lines", line={"width": 2, "color": SERIES[0]}, fill="tozeroy",
+                               fillcolor="rgba(42,120,214,0.10)", hovertemplate="%{x}<br>%{y:,.2f}<extra></extra>"))
+    lo, hi = (min(y), max(y)) if y else (0, 1)
+    pad = (hi - lo) * 0.15 or abs(hi) * 0.01 or 1
+    fig.update_yaxes(range=[lo - pad, hi + pad])  # zoom on the curve, not on zero
     fig.update_layout(hovermode="x unified")
     return _layout(fig, title, y_title)
 
@@ -69,7 +76,7 @@ def trade_chart(chart: dict, trade: dict) -> go.Figure:
     for when, price, label, symbol in pts:
         fig.add_trace(go.Scatter(x=[pd.to_datetime(when)], y=[price], mode="markers+text", text=[label],
                                  textposition="top center",
-                                 marker={"size": 12, "symbol": symbol, "color": "#111111",
+                                 marker={"size": 13, "symbol": symbol, "color": MARKER,
                                          "line": {"width": 2, "color": "#ffffff"}},
                                  hovertemplate=f"{label}<br>%{{x}}<br>%{{y}}<extra></extra>"))
     fig.update_layout(xaxis_rangeslider_visible=False)
