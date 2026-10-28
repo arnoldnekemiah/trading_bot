@@ -48,21 +48,33 @@ class RiskDecision:
 
 @dataclass
 class AccountState:
+    """What the limits see. The live bot sets bot_pnl_today / bot_drawdown: the loss limits then measure only the
+    bot's OWN trades, so manual trades, deposits, withdrawals and demo resets never lock it (the owner's choice).
+    Without them (the backtester, where every trade is the bot's) they fall back to the account's equity."""
+
     equity: float
     day_start_equity: float
     peak_equity: float
     open_total: int = 0
     open_by_symbol: dict[str, int] = field(default_factory=dict)
     trades_today: dict[str, int] = field(default_factory=dict)
+    bot_pnl_today: float | None = None  # the bot's net result today: trades closed today + floating on its positions
+    bot_drawdown: float | None = None  # money below the peak of the bot's cumulative net result (incl. floating)
 
     @property
     def daily_loss_pct(self) -> float:
-        if not self.day_start_equity:
+        base = self.day_start_equity or self.equity
+        if not base:
             return 0.0
+        if self.bot_pnl_today is not None:
+            return max(0.0, -self.bot_pnl_today / base * 100)
         return max(0.0, (self.day_start_equity - self.equity) / self.day_start_equity * 100)
 
     @property
     def drawdown_pct(self) -> float:
+        if self.bot_drawdown is not None:  # relative to where equity would be without the bot's drawdown
+            base = self.equity + self.bot_drawdown
+            return max(0.0, self.bot_drawdown / base * 100) if base > 0 else 0.0
         return max(0.0, (self.peak_equity - self.equity) / self.peak_equity * 100) if self.peak_equity else 0.0
 
 

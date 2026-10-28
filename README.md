@@ -7,7 +7,7 @@ XAUUSD) trading an Exness MT5 **demo** account, controlled from a Streamlit dash
 ```
 MT5 for Mac (Wine) ── Windows Python 3.11 + MetaTrader5 ── rpyc 127.0.0.1:18812 ──┐
                                                                                   │
-            bot (macOS .venv, launchd) ── Redis bus ── API (Docker :8000) ── Dashboard (Docker :8501)
+            bot (macOS .venv, launchd) ── Redis bus ── API (Docker :9000) ── Dashboard (Docker :8501)
                      │                         └─────── Telegram (Docker, when a token is set)
                      └── Postgres (Docker :5433)
 ```
@@ -22,7 +22,7 @@ MT5 for Mac (Wine) ── Windows Python 3.11 + MetaTrader5 ── rpyc 127.0.0.
 |---|---|
 | Windows Python 3.11.9 + MetaTrader5 5.0.6231 + rpyc 6.0.2 in MT5's Wine (`C:\Python311`) | installed; the bridge helper's calling convention is tested against this MetaTrader5 version (`bridge/install_windows_python.sh` pins it) |
 | `.env` | created: bridge `mt5linux`, demo login + server, generated DB password, JWT secret and dashboard password (`OWNER_PASSWORD`) |
-| Docker: Postgres 5433, Redis 6380, API 8000, dashboard 8501 | running (`restart: unless-stopped`) |
+| Docker: Postgres 5433, Redis 6380, API 9000, dashboard 8501 | running (`restart: unless-stopped`) |
 | Exness history 2023-01 → 2026-10 (M1 + M5, 4 symbols) | exported to `research/data/` |
 | Research (4 engines x 4 symbols, walk-forward, holdout, Monte Carlo, stress; 2026-10-20) | done: only `session_breakout` on XAUUSD holds up out of sample and is enabled; every other engine is off (verdict below) |
 | Volume profile engine (`bot/strategies/volume_profile.py`; 2026-10-25) | added and tested in the same walk-forward/holdout comparison (`--from-results research/reports/lab_results.parquet --also-results research/reports/lab_results_vp.parquet`): it also holds up on USDJPY (breakout + POC bounce, 3R; 32 out-of-sample and 14 holdout trades, a small sample). **Not enabled**: `config/strategies/volume_profile.yaml` has no symbols until you decide (add `--write-config --save-db` to that command) |
@@ -38,9 +38,11 @@ MT5 for Mac (Wine) ── Windows Python 3.11 + MetaTrader5 ── rpyc 127.0.0.
 
 ## Run the bot and let it trade
 
-The bot only ever trades signals from an engine that is enabled for a symbol, inside that engine's session, and
-only in Approve or Auto. There is no "trade now" command: you choose the mode, the engine chooses the trades, and
-every order carries SL and TP at the broker.
+On its own the bot trades only signals from an engine that is enabled for a symbol, inside that engine's session,
+and only in Approve or Auto: you choose the mode, the engines choose the trades, and every order carries SL and TP
+at the broker. On demand it analyses any instrument (`/analyze XAUUSD`, or "analyse gold" in the chat) and lets you
+take a rule setup that triggers now, or an AI chart idea (labelled untested), with one Confirm tap; those also need
+Approve or Auto and pass the same risk checks. AI ideas never trade by themselves.
 
 1. **Start everything** (Docker services, MT5, bridge, bot) and check it:
 
@@ -67,19 +69,47 @@ scripts/status.sh
    Expect `order_check OK`, then `open: OrderOutcome(ok=True, retcode=10009 ...)`, `close: ...ok=True` and
    `Smoke trade OK`.
 
-4. **Know what is enabled and when it trades.** After the 2026-10-20 lab only `session_breakout` on **XAUUSD** is
-   enabled: the Asian range until 08:00 London time, an entry on the first close beyond it until 09:00 London, an ATR
-   stop, a 1.5R target, a time exit at 16:00 London, at most one trade per symbol per day. Every other engine has
-   `symbols: []`. The dashboard **Settings** page shows the active config versions. To enable or disable a symbol by
-   hand (your decision; `--from-yaml` copies the lab's parameters from `config/strategies/<engine>.yaml`):
+4. **Know what is enabled and when it trades.** Active now: `session_breakout` on **XAUUSD** (Asian range until
+   08:00 London, entry on the first close beyond it until 09:00 London) and `volume_profile` on **USDJPY**. To trade
+   every instrument in its active hours (owner decision 2026-10-28), run these with the bot running. Each saves a
+   new config version with the settings the lab chose for that pair (`--from-lab` prints the lab's evidence first),
+   `--max-spread` adds the lab-suggested cap where the database has none, and the bot reloads at once:
 
 ```bash
-.venv/bin/python scripts/enable_strategy.py session_breakout XAUUSD --from-yaml --max-spread XAUUSD=300
-.venv/bin/python scripts/enable_strategy.py order_block --off
+.venv/bin/python scripts/enable_strategy.py order_block XAUUSD GBPUSD --from-lab
 ```
 
-   A newly enabled symbol needs a max spread (points) in the risk config or the bot refuses Approve/Auto; the
-   research report suggests one per symbol. The running bot reloads the new version at once.
+```bash
+.venv/bin/python scripts/enable_strategy.py volume_profile USDJPY EURUSD --from-lab --max-spread EURUSD=15
+```
+
+```bash
+.venv/bin/python scripts/enable_strategy.py supply_demand BTCUSD --from-lab --max-spread BTCUSD=7611
+```
+
+   What the 2026-10-28 five-instrument lab says (walk-forward out of sample / 12-month holdout, in R):
+
+   | Pair | Strategy | Entry hours (UTC) | Out of sample | Holdout | Verdict |
+   |---|---|---|---|---|---|
+   | XAUUSD | session breakout | 08:00-09:00 London clock | +5.8 | +10.4 | holds up |
+   | XAUUSD | order blocks | 07:00-12:00 | +1.2 | +6.1 | holds up, thin |
+   | USDJPY | volume profile | 07:00-17:00 | +5.1 | +4.1 | holds up |
+   | EURUSD | volume profile | 07:00-17:00 | +4.6 | -1.8 | fails the holdout |
+   | GBPUSD | order blocks | 12:00-17:00 | -2.3 | +3.7 | fails out of sample |
+   | BTCUSD | supply and demand | 12:00-17:00 | +2.6 | -0.8 | fails the holdout |
+
+   Only gold and USD/JPY passed both tests. EURUSD, GBPUSD and BTCUSD are the best each pair had, enabled because
+   you want every pair traded: expect them to be roughly break-even or negative, and judge them on the Analytics page
+   by strategy after a few weeks. No BTC engine passed both tests (volume profile: +1.9 then -17.1). With one trade
+   per pair per day and at most 4 open, expect several trades a week across the six strategy/pair combinations. To switch one off again:
+
+```bash
+.venv/bin/python scripts/enable_strategy.py supply_demand --off
+```
+
+   `--add` keeps a strategy's current pairs and adds the listed ones; `--from-yaml` copies settings from
+   `config/strategies/<engine>.yaml` instead. A newly enabled pair needs a max spread (points) in the risk config or
+   the bot refuses Approve/Auto. The dashboard **Settings** page shows the active config versions.
 
 5. **Choose the mode** on the dashboard Live page (http://127.0.0.1:8501, user `owner`) or in Telegram:
    - `/watch`: analyses every closed candle and records paper trades, sends no orders. Run this first for a few
@@ -92,8 +122,11 @@ scripts/status.sh
    to Off, with the reason, when they lapse.
 
 6. **Sizing and limits** live in `config/risk.yaml`; the active version is the one in the database (edit it on
-   Settings, every save is a new version). Lots come from 0.5% of equity over the SL distance; 2% daily loss and 10%
-   drawdown force Off; max 1 open trade per symbol and 4 in total; per-symbol max spread; news blackout 30 minutes
+   Settings, every save is a new version). Lots come from 0.5% of the current equity over the SL distance, so the
+   bot works with whatever balance the account has. The 2% daily loss and 10% drawdown limits count **only the
+   bot's own trades** (closed bot trades plus the floating result of its open positions): your manual trades,
+   deposits, withdrawals and demo resets never lock it. Max 1 open trade per symbol and 4 in total, one trade per
+   symbol per day (strategy, test, setup and AI trades together); per-symbol max spread; news blackout 30 minutes
    around high-impact events; forex weekend rule; no crypto entries held over rollover.
 
 7. **When "nothing trades"**, read the dashboard **Signals** page (every signal with its status and reason: paper,
@@ -122,13 +155,11 @@ Keep the Mac on, on power and awake during the trading window (the bot holds a `
 runs) and MT5 open and logged in. A lost MT5 link keeps your mode for 60 s (`connection_grace_seconds`), then the bot
 falls back to Off and tells you.
 
-**Research verdict (2026-10-20 lab, 4,160 backtests):** on Exness Standard-account data 2023-01 → 2026-10, only
-XAUUSD holds up out of sample, with the session-breakout engine on the London clock (walk-forward 109 trades,
-profit factor 1.10, +5.8R; holdout 12 trades, +10.4R), and the PRD criteria pass on it alone. GBPUSD, EURUSD and
-USDJPY are negative out of sample with every engine and are off; the quiet-range baseline loses everywhere. The
-evidence is thin (three of six walk-forward folds negative, twelve holdout trades): treat it as a forward-test
-configuration, run Watch first and compare on the Backtest vs live page. Full details:
-[docs/research-report.md](docs/research-report.md).
+**Research verdict (2026-10-28 lab, five instruments, Exness Standard data 2023-01 → 2026-10-16):** XAUUSD
+(session breakout: walk-forward 109 trades, PF 1.10, +5.8R; holdout 12 trades, +10.4R) and USDJPY (volume profile:
++5.1R, holdout +4.1R) hold up out of sample; the holdout portfolio of the chosen engines had 26 trades, PF 2.6, max
+drawdown 1.4%. The evidence is thin (few holdout trades): treat it as a forward test and compare on the Backtest vs
+live page. Full details: [docs/research-report.md](docs/research-report.md).
 
 ## Everyday commands
 
@@ -161,7 +192,34 @@ scripts/start.sh
     attached). It is also sent on every switch to Watch/Approve/Auto, and a "new zone" message when one forms;
   - `/trade SYMBOL buy|sell [stop points]` - one test trade through the bot's pipeline (Approve: Yes/No first;
     Auto: sent at once; Off/Watch: refused);
-  - approvals arrive with Yes/No buttons; alerts when the bot heartbeat goes stale.
+  - `/analyze SYMBOL` - the M15 chart with key levels, trend on H4/H1/M15, levels with distances in ATR, open
+    sessions, spread, news in the next 24 h, and every strategy's verdict and plan. A rule setup that triggers now
+    comes with a **Take** button: the bot re-checks it and sends it (Approve or Auto; your tap is the approval);
+  - `/news [hours]` - the economic calendar for your instruments (Kampala and UTC times, affected pairs, whether
+    entries pause); a warning arrives ~30 minutes before each high-impact event on an enabled instrument;
+  - `/briefing` - the morning briefing now; it also arrives daily at `BRIEFING_UTC` (06:00 UTC = 09:00 Kampala):
+    sessions, today's high-impact news, each watchlist instrument's bias, nearest levels, plans and setups, with
+    the gold and BTC charts (`WATCHLIST` in `.env`; weekends: crypto only);
+  - "Setup forming" alerts when price is within 0.3 ATR of an enabled strategy's trigger in its entry hours;
+  - approvals arrive with Yes/No buttons; alerts when the bot heartbeat goes stale, and when the bot runs but MT5
+    has been disconnected for 2 minutes (is the MT5 app open?).
+- **Conversation mode** (optional, `bot/assistant.py`): put your OpenRouter key in `.env` (`OPENROUTER_API_KEY`;
+  `OPENROUTER_MODEL` / `OPENROUTER_FALLBACK_MODELS` choose the models, an `@preset/<name>` works too) and restart
+  (`scripts/start.sh` rebuilds the Telegram container). Then just write to the bot: "why no trade today?", "how did
+  this week go?", "show me the plan", "switch to watch", "pause the gold breakout", "turn on volume profile for
+  EURUSD", "buy gold now", "analyse gold", "what's on the calendar today?".
+  - "Analyse ..." runs the bot's analysis; the model reads the chart image together with the numbers and sends
+    you the chart. If a tested rule setup triggers it offers to take it; otherwise, if you ask for its own read, it
+    may propose an **AI idea (untested)**: market entry with its stop and target, checked by code (stop 0.5-4 x
+    ATR(H1) on the correct side, reward:risk at least 1.2) and again by the bot, closed after 8 h or before the
+    rollover, journalled as strategy `ai_chart`. Judge it on the Analytics page before trusting it.
+  - Questions are answered from the bot's own data (state, signals, trades, saved test results); nothing is guessed.
+  - Anything that changes the bot (mode, a test trade, stop/close all, pausing a strategy, adding or removing a
+    symbol) is only proposed: it runs when you tap **Confirm** under the reply (proposals expire after 5 minutes),
+    then goes over the same bus as `/approve`, so the bot's own checks and audit apply. Strategy changes are new
+    config versions; enabling one first shows whether it passed testing on that symbol.
+  - It cannot change risk limits, max spreads, credentials or live trading (dashboard and `.env` only).
+  - `/new` starts a fresh conversation; without a key the bot answers commands only.
 
 ## Performance reports (PDF)
 

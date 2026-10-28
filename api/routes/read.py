@@ -28,6 +28,16 @@ def get_positions(request: Request) -> list[dict]:
     return (bus(request).read_state() or {}).get("positions", [])
 
 
+@router.get("/calendar")
+def get_calendar(request: Request, hours: float = Query(48, gt=0, le=168)) -> dict:
+    """Economic events the bot published in its state (FR-34): the next `hours`, with the news-guard settings."""
+    state = bus(request).read_state() or {}
+    cut = datetime.now(UTC) + timedelta(hours=hours)
+    events = [e for e in state.get("calendar") or [] if datetime.fromisoformat(e["time"]) <= cut]
+    return {"events": events, "news_guard": state.get("news_guard"),
+            "symbols": sorted(set(state.get("enabled_symbols") or []) | set(state.get("watchlist") or []))}
+
+
 @router.get("/approvals")
 def get_approvals(request: Request) -> list[dict]:
     return bus(request).pending_approvals()

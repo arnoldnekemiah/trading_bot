@@ -26,7 +26,8 @@ def chart_from_bars(bars: pd.DataFrame, timeframe: str, last: int = 96) -> dict:
 
 def setup_figure(chart: dict, title: str, side: str | None = None, entry: float | None = None,
                  sl: float | None = None, tp: float | None = None, exit_price: float | None = None,
-                 entry_time: str | None = None, exit_time: str | None = None, zones: list[dict] | None = None):
+                 entry_time: str | None = None, exit_time: str | None = None, zones: list[dict] | None = None,
+                 lines: dict[str, float] | None = None):
     t = pd.to_datetime(chart["t"], utc=True, format="ISO8601")
     o, h, lo, c = chart["o"], chart["h"], chart["l"], chart["c"]
     fig, ax = plt.subplots(figsize=(8, 4), dpi=140)
@@ -42,6 +43,10 @@ def setup_figure(chart: dict, title: str, side: str | None = None, entry: float 
         ax.fill_between([start, t[-1] + width], z["low"], z["high"], color=col, alpha=0.18, linewidth=0)
         ax.annotate(f" {n}) {z['side']} {z['low']}-{z['high']}", xy=(1, (z["low"] + z["high"]) / 2),
                     xycoords=("axes fraction", "data"), fontsize=7, color=col, va="center")
+    for label, level in (lines or {}).items():  # trade plan of a level-based engine: triggers and reference levels
+        ax.axhline(level, color=MUTED, linewidth=0.9, linestyle=":")
+        ax.annotate(f" {label} {level}", xy=(1, level), xycoords=("axes fraction", "data"), fontsize=7, color=INK,
+                    va="center")
     levels = ((entry, "entry", INK), (sl, "SL", CRITICAL), (tp, "TP", GOOD), (exit_price, "exit", MUTED))
     for level, label, col in levels:
         if level:

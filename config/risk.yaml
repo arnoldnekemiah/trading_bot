@@ -7,8 +7,10 @@ version: 1
 
 limits:
   risk_per_trade_pct: 0.5           # % of equity risked per trade (sizing, FR-8)
+  # The two loss limits count only the bot's OWN trades (closed today / since drawdown_peak_since, plus the floating
+  # result of its open positions): manual trades, deposits, withdrawals and demo resets never lock the bot (FR-10).
   max_daily_loss_pct: 2.0           # hit -> block entries, fall back to Off (open trades keep SL/TP)
-  max_drawdown_pct: 10.0            # from equity peak; hit -> fall back to Off
+  max_drawdown_pct: 10.0            # bot trades' drop from their peak; hit -> fall back to Off
   max_open_trades_total: 4
   max_open_trades_per_symbol: 1
 

@@ -146,7 +146,10 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 - FR-8 Position size from % risk per trade and SL distance, using symbol tick value.
 - FR-9 Limits: max daily loss, max drawdown, max open trades (per symbol and total), max spread, news blackout, weekend
   rule for forex, crypto swap check.
-- FR-10 Any breached limit blocks new orders and can force Off.
+- FR-10 Any breached limit blocks new orders and can force Off. The daily-loss and drawdown limits measure only the
+  bot's own trades (closed live trades plus the floating result of its open positions; drawdown from the peak of
+  their cumulative result since `drawdown_peak_since`), relative to equity: manual trades, deposits, withdrawals and
+  demo resets never lock the bot (owner decision 2026-10-28). Equity still sizes every trade.
 
 **Order manager**
 
@@ -206,6 +209,30 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   and stops suspended or expired ones (Off first; positions keep broker SL/TP).
 - FR-31 AWS deployment: Linux services box (Postgres, Redis, API, dashboard, Telegram, TLS) and Windows trading
   node(s); MT5 passwords in Secrets Manager; backups and heartbeat monitoring.
+
+**Analysis, suggestions and the calendar (owner decisions 2026-10-28)**
+
+- FR-32 Market analysis on demand: bus command `ANALYZE {symbol}` (the bot is the only MT5 user) returns trend per
+  timeframe (H4/H1/M15: EMA, slope, swings, break of structure), ATR, key levels (previous day high/low/close and
+  volume profile, today's range, Asian range) with distances in ATR, open sessions, spread vs cap, news in the next
+  24 h, and every strategy's verdict on the last closed candle with its plan and, where the rules trigger now, the
+  exact entry/SL/TP; plus the M15 chart. Telegram `/analyze SYMBOL` and the assistant's `analyze_market` show it
+  with the chart; a triggering rule setup gets a Take-it button. `EXECUTE_SETUP {symbol, strategy}` re-checks the
+  strategy and trades only if it still signals: the owner's tap is the approval, so Approve and Auto send it after
+  the full risk check; Off and Watch refuse.
+- FR-33 AI chart reading: the assistant sees the chart image with the numbers and may propose an UNTESTED trade idea
+  (market entry, its own SL/TP). Checked in the assistant and again in the bot: SL/TP on the correct sides, stop
+  0.5-4 x ATR(H1), reward:risk >= 1.2, a fresh analysis (10 min). Confirm sends `AI_TRADE`: strategy `ai_chart`,
+  magic 260198, risk-sized, time exit after 8 h and before the rollover, Approve/Auto only. AI ideas never trade by
+  themselves, even in Auto; they are tracked as their own strategy.
+- FR-34 Economic calendar for the owner: the bot publishes the next 48 h of high/medium events for its instruments
+  and watchlist in its state (also with the news guard off); Telegram `/news [hours]`, a warning ~30 min before each
+  high-impact event touching an enabled instrument (once per event), the assistant's `get_calendar`, API
+  `GET /calendar` and a dashboard "Upcoming events" panel.
+- FR-35 Proactive Telegram: a morning briefing at `BRIEFING_UTC` (sessions, today's high-impact news, each watchlist
+  instrument's bias, nearest levels, enabled plans and setups, the two favourites' charts; weekends: open markets
+  only); "setup forming" alerts when price is within 0.3 ATR of an enabled strategy's trigger inside its entry hours
+  (once per level per day); an alert when the bot is up but MT5 has been disconnected for 2 minutes.
 
 ## Non-functional requirements
 

@@ -1,8 +1,8 @@
 # Research report: strategy lab
 
-Generated 2026-10-25 11:41 UTC by `python -m research.run_research`. Full report with charts: [docs/research-report.pdf](research-report.pdf) (archived as `research_20261025_1140.pdf` in `reports/research/`).
+Generated 2026-10-28 06:25 UTC by `python -m research.run_research`. Full report with charts: [docs/research-report.pdf](research-report.pdf) (archived as `research_20261028_0622.pdf` in `reports/research/`).
 
-Data 2023-01-02 -> 2026-10-16; holdout from 2025-10-16; 4928 backtests. Not financial advice.
+Data 2023-01-02 -> 2026-10-16; holdout from 2025-10-16; 6128 backtests. Not financial advice.
 
 Holdout from 2025-10-16 evaluated 1 time(s): after the first look it is validation, not out-of-sample; the walk-forward table is the estimate, the forward test the proof. Earlier holdouts: 2025-10-19 x4.
 
@@ -35,12 +35,17 @@ Holdout from 2025-10-16 evaluated 1 time(s): after the first look it is validati
 | volume_profile | GBPUSD | 27 | 0.887 | -1.65 | 13 | 0.53 |  |
 | volume_profile | EURUSD | 37 | 1.226 | 4.58 | 20 | -1.83 | yes |
 | volume_profile | USDJPY | 32 | 1.316 | 5.14 | 14 | 4.13 | yes |
+| order_block | BTCUSD | 62 | 0.715 | -12.5 | 106 | 5.64 |  |
+| supply_demand | BTCUSD | 43 | 1.087 | 2.57 | 29 | -0.81 | yes |
+| session_breakout | BTCUSD | 82 | 0.9 | -4.62 | 50 | 5.93 |  |
+| volume_profile | BTCUSD | 50 | 1.065 | 1.88 | 29 | -17.12 |  |
 
 Holdout portfolio: 26 trades, profit factor 2.643316, net 686.15, max drawdown 1.444805%.
 Symbols that hold up out of sample: USDJPY, XAUUSD.
 
 Risk used for the holdout portfolio: the owner's limits from config/risk.yaml.
+- BTCUSD: max spread guard 7611 points (p95 spread in the trading hours x 1.5): suggested; not written (run with --write-config)
 - EURUSD: max spread guard 15 points (p95 spread in the trading hours x 1.5): suggested; not written (run with --write-config)
 - GBPUSD: max spread guard 18 points (p95 spread in the trading hours x 1.5): suggested; not written (run with --write-config)
-- USDJPY: max spread guard 17 points (p95 spread in the trading hours x 1.5): written to config/risk.yaml
-- XAUUSD: max spread guard 300 points (p95 spread in the trading hours x 1.5): written to config/risk.yaml
+- USDJPY: max spread guard 17 points (p95 spread in the trading hours x 1.5): suggested; not written (run with --write-config)
+- XAUUSD: max spread guard 300 points (p95 spread in the trading hours x 1.5): suggested; not written (run with --write-config)

@@ -29,8 +29,17 @@ if .venv/bin/python -c "from dotenv import dotenv_values as d; v=d('.env'); exit
   profiles=(--profile telegram)
 fi
 docker compose ${profiles[@]+"${profiles[@]}"} up -d --build
-echo -n "waiting for the API"
-until curl -sf http://127.0.0.1:8000/health >/dev/null; do echo -n "."; sleep 2; done
+API="http://$(docker compose port api 8000)"   # the host port docker-compose.yml publishes
+echo -n "waiting for the API on $API"
+for i in $(seq 60); do
+  curl -sf "$API/health" >/dev/null && break
+  if [ "$i" = 60 ]; then
+    echo " no answer after 120 s; last API log lines:"
+    docker compose logs --tail=30 api
+    exit 1
+  fi
+  echo -n "."; sleep 2
+done
 echo " ok"
 
 pgrep -qf terminal64.exe || { echo "opening MetaTrader 5..."; open -a "MetaTrader 5"; }
@@ -46,4 +55,4 @@ else
   nohup ops/supervise.sh >/dev/null 2>&1 &
   echo "bridge and bot started under ops/supervise.sh (auto-restart; logs/)"
 fi
-echo "dashboard: http://127.0.0.1:8501   api: http://127.0.0.1:8000/docs   status: scripts/status.sh"
+echo "dashboard: http://127.0.0.1:8501   api: $API/docs   status: scripts/status.sh"

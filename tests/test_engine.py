@@ -101,6 +101,33 @@ def test_off_mode_ignores_signals(env):
     assert env.strat.fired == 0 and env.repo.signals() == []
 
 
+class Counter(OneShot):
+    """Never signals; records the candles it is asked about."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def evaluate(self, data, config):
+        self.seen.append(data.bars.index[-1])
+        return Decision(None, "checked")
+
+
+def test_two_strategies_on_one_symbol_and_timeframe_each_see_every_candle(env):
+    """Gold runs the breakout and order blocks on M15: one must not use up the other's new candle."""
+    eng = env.engine
+    env.complete_risk()
+    assert eng.handle_command(cmd("set_mode", mode="watch")).ok
+    first, second = Counter(), Counter()
+    eng.strategies.update(quiet_range=first, order_block=second)
+    eng.strat_cfgs["order_block"] = eng.strat_cfgs["quiet_range"].model_copy(update={"name": "order_block"})
+    env.tick()  # order_block's first look is its baseline
+    for _ in range(3):
+        env.tick()
+    assert len(second.seen) == 3 and second.seen == first.seen[-3:]
+    assert {"quiet_range:EURUSD", "order_block:EURUSD"} <= set(eng._decisions)
+
+
 def test_approve_refused_until_owner_sets_risk(env):
     ack = env.engine.handle_command(cmd("set_mode", mode="approve"))
     assert not ack.ok and "risk settings not set" in ack.message
@@ -255,10 +282,22 @@ def test_manual_positions_are_ignored(env):
     assert env.engine.modes.mode is Mode.WATCH and len(env.engine.last_report.manual) == 1
 
 
-def test_daily_loss_limit_forces_off(env):
-    env.complete_risk()
+def _closed_bot_trade(repo, when, profit, symbol="GBPUSD"):
+    tid = repo.open_trade(kind="live", strategy="quiet_range", config_version=1, symbol=symbol, side="buy", magic=1,
+                          volume=1.0, open_time=when - timedelta(hours=1), open_price=1.27, sl=1.26, tp=1.29,
+                          initial_sl=1.26)
+    repo.close_trade(tid, close_time=when, close_price=1.26, close_reason="sl", profit=profit, commission=0.0,
+                     swap=0.0, r_multiple=-1.0)
+
+
+def test_daily_loss_limit_counts_only_the_bots_own_losses(env):
+    env.complete_risk()  # 3% daily loss limit
     env.engine.handle_command(cmd("set_mode", mode="auto"))
-    env.broker.balance -= 500  # 5% loss today vs 3% limit
+    env.broker.balance -= 500  # a manual loss or a withdrawal: 5% of the account, but not the bot's
+    env.tick()
+    assert env.engine.modes.mode is Mode.AUTO
+    _closed_bot_trade(env.repo, env.clock.now() - timedelta(minutes=10), -400.0)  # the bot lost 4% today
+    env.engine._pnl_cache = None
     env.tick()
     assert env.engine.modes.mode is Mode.OFF
     assert "daily loss" in env.repo.mode_changes()[0].reason
@@ -581,16 +620,19 @@ def test_zone_rollover_mismatch_is_reported(zone_env):
     assert "rollover_utc 22:00" in err.message and "21:00" in err.message
 
 
-def test_drawdown_peak_since_ignores_older_snapshots(env):
+def test_drawdown_measures_the_bots_trades_and_restarts_at_peak_since(env):
     now = env.clock.now()
     env.repo.add_equity(balance=12000.0, equity=12000.0, margin=0.0, free_margin=12000.0, open_positions=0,
-                        mode="off", time=now - timedelta(days=2))
-    env.complete_risk()
+                        mode="off", time=now - timedelta(days=4))  # an old, higher balance: irrelevant now
+    _closed_bot_trade(env.repo, now - timedelta(days=3), 300.0)
+    _closed_bot_trade(env.repo, now - timedelta(days=2), -1500.0)  # 1,500 below the bot's own peak
+    env.complete_risk()  # 10% max drawdown
     env.engine.refresh_account(now)
-    assert env.engine.account_state(now).peak_equity == 12000.0  # all-time peak: 16.7% "drawdown"
-    env.complete_risk(drawdown_peak_since=(now - timedelta(days=1)).isoformat())  # after the demo reset
+    st = env.engine.account_state(now)
+    assert st.bot_drawdown == 1500.0 and st.drawdown_pct > 10
+    env.complete_risk(drawdown_peak_since=(now - timedelta(days=1)).isoformat())  # the owner restarts the count
     env.engine.refresh_account(now)
-    assert env.engine.account_state(now).peak_equity == env.client.account.equity
+    assert env.engine.account_state(now).drawdown_pct == 0.0
 
 
 def test_news_calendar_follows_the_active_risk_config(env, risk_cfg_complete):

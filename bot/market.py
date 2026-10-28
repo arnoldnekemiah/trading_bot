@@ -22,18 +22,20 @@ def closed_bars(client: MT5Client, symbol: str, timeframe: str, count: int, now:
 
 
 class CandleTracker:
-    """Reports each newly closed bar once per (symbol, timeframe). The first look only sets a baseline, so a
-    restart never acts on a candle that closed while the bot was down."""
+    """Reports each newly closed bar once per (consumer, symbol, timeframe): two strategies on the same symbol
+    and timeframe each see every candle. The first look only sets a baseline, so a restart never acts on a
+    candle that closed while the bot was down."""
 
     def __init__(self) -> None:
-        self.last: dict[tuple[str, str], pd.Timestamp] = {}
+        self.last: dict[tuple[str, str, str], pd.Timestamp] = {}
 
-    def new_closed(self, client: MT5Client, symbol: str, timeframe: str, now: datetime) -> datetime | None:
+    def new_closed(self, client: MT5Client, symbol: str, timeframe: str, now: datetime,
+                   consumer: str = "") -> datetime | None:
         bars = closed_bars(client, symbol, timeframe, 1, now)
         if bars.empty:
             return None
         t = bars.index[-1]
-        key = (symbol, timeframe)
+        key = (consumer, symbol, timeframe)
         prev = self.last.get(key)
         self.last[key] = t
         if prev is None or t <= prev:

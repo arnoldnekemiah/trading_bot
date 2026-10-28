@@ -16,7 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 _OPTIONAL_ENV = ("mt5_path", "mt5_login", "mt5_password", "mt5_server", "mt5_server_utc_offset_hours", "owner_password",
-                 "telegram_token", "telegram_chat_id", "ea_files_dir", "mock_start")
+                 "telegram_token", "telegram_chat_id", "ea_files_dir", "mock_start", "openrouter_api_key")
 
 
 class Settings(BaseSettings):
@@ -50,6 +50,13 @@ class Settings(BaseSettings):
     telegram_token: SecretStr | None = None
     telegram_chat_id: int | None = None
 
+    # Telegram conversation mode (bot/assistant.py) through OpenRouter; off while the key is empty
+    openrouter_api_key: SecretStr | None = None
+    openrouter_model: str = "anthropic/claude-sonnet-5.5"  # any OpenRouter model id, or "@preset/<name>"
+    openrouter_fallback_models: str = "anthropic/claude-haiku-5.5"  # comma-separated, tried in order on errors
+    openrouter_app_url: str = "http://localhost:8501"  # sent as HTTP-Referer (OpenRouter app attribution)
+    assistant_history_messages: int = 20  # remembered messages per chat (user + assistant)
+
     config_dir: Path = PROJECT_ROOT / "config"
     log_dir: Path = PROJECT_ROOT / "logs"
     reports_dir: Path = PROJECT_ROOT / "reports"  # session PDFs (bot) and research PDFs
@@ -64,6 +71,13 @@ class Settings(BaseSettings):
     heartbeat_interval_s: float = 5.0
     heartbeat_stale_s: float = 20.0
     display_tz: str = "Africa/Kampala"
+    # instruments the bot analyses and briefs on (favourites first), whether or not a strategy trades them
+    watchlist: str = "XAUUSD,BTCUSD,EURUSD,GBPUSD,USDJPY"
+    briefing_utc: str = "06:00"  # Telegram morning briefing (09:00 Kampala); empty = no briefing
+
+    @property
+    def watchlist_symbols(self) -> list[str]:
+        return [s.strip().upper() for s in self.watchlist.split(",") if s.strip()]
 
     @field_validator(*_OPTIONAL_ENV, mode="before")
     @classmethod

@@ -69,6 +69,55 @@ class SessionBreakout:
     def generate_signal(self, data: MarketData, config: StrategyConfig) -> Signal | None:
         return self.evaluate(data, config).signal
 
+    def plan_levels(self, bars: pd.DataFrame, config: StrategyConfig, symbol: str, spec) -> dict:
+        """What the breakout is waiting for today (trade plan): the range, the trigger prices, the window, the
+        filters. Reads the same rules as evaluate_at(); `bars` are closed bars ending now."""
+        p = self.params(config, symbol)
+        x = self.context(bars, self.prepare(bars, config, symbol))
+        i = len(bars) - 1
+        d = spec.digits
+        close_t = x["index"][i].to_pydatetime() + self._tf(config)
+        zone = ZoneInfo(p.tz) if p.tz else UTC
+        clock = "London time" if p.tz == "Europe/London" else (p.tz or "UTC")
+        day = close_t.astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        r0 = (day + timedelta(minutes=minutes(p.range_start_utc))).astimezone(UTC)
+        r1 = (day + timedelta(minutes=minutes(p.range_end_utc))).astimezone(UTC)
+        idx = x["index"]
+        a0, a1 = int(idx.searchsorted(pd.Timestamp(r0))), int(idx.searchsorted(pd.Timestamp(min(r1, close_t))))
+        now_min = clock_minutes(close_t, p.tz)
+        s, e = minutes(p.range_end_utc), minutes(p.entry_end_utc)
+        if now_min <= s:
+            window = f"Entries {p.range_end_utc}-{p.entry_end_utc} {clock}: opens when the range closes"
+        elif now_min <= e:
+            window = f"Entries {p.range_end_utc}-{p.entry_end_utc} {clock}: OPEN NOW"
+        else:
+            window = f"Entries {p.range_end_utc}-{p.entry_end_utc} {clock}: closed for today (next window tomorrow)"
+        if a1 <= a0:
+            return {"lines": [f"The range ({p.range_start_utc}-{p.range_end_utc} {clock}) has not started yet.",
+                              window], "levels": {}}
+        rh, rl = float(x["h"][a0:a1].max()), float(x["l"][a0:a1].min())
+        av = float(x["atr"][i])
+        buf = p.buffer_atr * av
+        up, down = rh + buf, rl - buf
+        width = (rh - rl) / av if av > 0 else float("nan")
+        lines = [f"Asian range {rl:,.{d}f}-{rh:,.{d}f} ({width:.1f} ATR)"
+                 + ("" if close_t >= r1 else f", still forming until {p.range_end_utc} {clock}"),
+                 f"Buy on a close above {up:,.{d}f}; sell on a close below {down:,.{d}f}", window]
+        if p.max_range_atr is not None and width > p.max_range_atr:
+            lines.append(f"Range wider than {p.max_range_atr:g} ATR: no trade today")
+        if p.trend_filter == "ema" and not np.isnan(x["ema"][i]):
+            above = x["c"][i] > x["ema"][i]
+            lines.append(f"200 EMA {x['ema'][i]:,.{d}f}: price {'above' if above else 'below'} it, so "
+                         f"{'buys' if above else 'sells'} only")
+        c = x["c"][i]
+        if c > up or c < down:
+            lines.append("Price is already beyond a trigger: a new signal needs the FIRST close beyond it, so it "
+                         "comes back inside first")
+        stop = {"range_mid": f"the range middle ({(rh + rl) / 2:,.{d}f})", "range_opposite": "the other side",
+                "atr": f"{p.sl_atr_mult:g} ATR (~{p.sl_atr_mult * av:,.{d}f}) from the entry"}[p.sl]
+        lines.append(f"Stop at {stop}, target {p.rr:g}R, exit at {p.exit_utc} {clock}")
+        return {"lines": lines, "levels": {"buy above": up, "range high": rh, "range low": rl, "sell below": down}}
+
     def context(self, bars: pd.DataFrame, features: pd.DataFrame) -> dict:
         return {"index": bars.index, "h": bars["high"].to_numpy(float), "l": bars["low"].to_numpy(float),
                 "c": bars["close"].to_numpy(float), "atr": features["atr"].to_numpy(float),

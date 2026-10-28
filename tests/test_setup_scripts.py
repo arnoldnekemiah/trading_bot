@@ -296,3 +296,37 @@ def test_init_env_node_keeps_its_remote_database_on_later_runs(init_env, monkeyp
     assert v2["SERVICES_HOST"] == "10.8.0.1"
     assert v2["DATABASE_URL"] == v["DATABASE_URL"] and v2["REDIS_URL"] == v["REDIS_URL"]
     assert v2["POSTGRES_PASSWORD"] == ""
+
+
+def test_enable_strategy_from_lab_uses_the_lab_settings(tmp_path):
+    import csv
+
+    from bot.strategy_admin import ConfigChangeRefused, lab_overrides
+
+    mod = _load_script("enable_strategy")
+    repo = _repo_with_configs()
+    summary = tmp_path / "lab_summary.csv"
+    with open(summary, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["strategy", "symbol", "oos_trades", "oos_pf_r", "oos_sum_r", "holdout_trades", "holdout_sum_r",
+                    "params"])
+        w.writerow(["order_block", "XAUUSD", 56, 1.04, 1.2, 13, 6.1,
+                    '{"confirm": "rejection", "exit.rr": 3.0, "session.start_utc": "07:00"}'])
+        w.writerow(["volume_profile", "GBPUSD", 40, 0.8, -3.0, 9, -1.0, '{"rows": 40}'])
+    over = lab_overrides("order_block", ["XAUUSD"], summary)
+    assert over == {"XAUUSD": {"confirm": "rejection", "exit": {"rr": 3.0}, "session": {"start_utc": "07:00"}}}
+    with pytest.raises(ConfigChangeRefused, match="no order_block result for GBPUSD"):
+        lab_overrides("order_block", ["GBPUSD"], summary)
+    mod.set_symbols(repo, "order_block", ["XAUUSD"], max_spread={"XAUUSD": 300}, overrides=over)
+    data = repo.active_config("order_block")[1]
+    assert data["symbols"] == ["XAUUSD"] and data["overrides"]["XAUUSD"]["exit"]["rr"] == 3.0
+    from bot.config import validate_config
+
+    params = validate_config("order_block", data).params_for("XAUUSD")
+    assert params.confirm == "rejection" and params.exit.rr == 3.0 and params.session.start_utc == "07:00"
+    with pytest.raises(SystemExit, match="not in the symbols"):
+        mod.set_symbols(repo, "order_block", ["XAUUSD"], overrides={"GBPUSD": {}})
+    note = mod.print_evidence("order_block", ["XAUUSD"], summary)
+    assert note == "XAUUSD: lab walk-forward 56 trades +1.2R (PF 1.04), holdout 13 trades +6.1R -> holds up"
+    mod.set_symbols(repo, "order_block", ["XAUUSD"], overrides=over, note=note)
+    assert repo.config_versions("order_block")[0].comment.endswith("-> holds up")

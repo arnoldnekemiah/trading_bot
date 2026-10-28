@@ -5,7 +5,13 @@
 - sends the trade plan (fresh zones with entry/SL/TP/size) on /plan, on a mode change and when a zone forms;
 - accepts /status /plan /off /watch /approve /auto /closeall /help, ONLY from TELEGRAM_CHAT_ID; commands go over the
   same Redis bus as the dashboard, so the bot applies and audits them identically;
-- external watchdog: alerts when the bot heartbeat goes stale (a crashed bot cannot report itself).
+- conversation mode (OPENROUTER_API_KEY set): plain messages go to the assistant (bot/assistant.py); any action it
+  proposes waits for the owner's Confirm button, then goes over the same bus;
+- external watchdog: alerts when the bot heartbeat goes stale (a crashed bot cannot report itself) and when the bot
+  is up but MT5 has been disconnected for minutes (the MT5 app was closed);
+- economic calendar (FR-34): /news, a warning before each high-impact event on an enabled instrument;
+- morning briefing (FR-35) at BRIEFING_UTC: sessions, today's news, each watched instrument's bias, levels and
+  setups (weekends: markets that are open, i.e. crypto), with the charts of the two favourites.
 """
 
 from __future__ import annotations
@@ -18,15 +24,22 @@ from datetime import UTC, datetime, timedelta
 
 from loguru import logger
 
+from bot.analysis import chart_lines, forex_open, format_analysis, session_times
 from bot.bus import HEARTBEAT_KEY, STATE_KEY, Bus, Command, CommandType, EventType
+from bot.news import IMPACT_ICON, affected_symbols, format_calendar, pre_news_warnings
 
 MODE_COMMANDS = {"off": "off", "watch": "watch", "approve": "approve", "auto": "auto"}
 # Every command HELP advertises must be registered here (tests check it): a missing entry is silently ignored.
-TELEGRAM_COMMANDS = ["status", "plan", "trade", "stop", "off", "watch", "approve", "auto", "closeall", "report",
-                     "help", "start"]
+TELEGRAM_COMMANDS = ["status", "plan", "analyze", "analyse", "news", "briefing", "trade", "stop", "off", "watch",
+                     "approve", "auto", "closeall", "report", "new", "help", "start"]
+MT5_DOWN_ALERT_S = 120  # bot alive but MT5 disconnected this long -> "is the MT5 app open?"
 BLOCKED_ALERT_WINDOW_S = 900  # the same symbol/reason is reported at most once per 15 minutes
 HELP = ("/status - mode, equity, positions\n"
         "/plan - zones the bot is watching, with entry, SL, TP and size\n"
+        "/analyze SYMBOL - chart, trend, levels, news and every strategy's verdict; a setup that triggers now "
+        "comes with a Take-it button (Approve/Auto only)\n"
+        "/news [hours] - economic calendar for your instruments (default 48 h)\n"
+        "/briefing - the morning briefing now (sessions, news, each instrument's bias, levels and setups)\n"
         "/trade SYMBOL buy|sell [stop points] - one test trade through the bot's own pipeline (Approve: Yes/No "
         "first; Auto: sent at once; Off/Watch: refused); 1R target, closes after 30 min\n"
         "/stop - stop trading now (mode Off; open trades keep their SL/TP)\n"
@@ -34,7 +47,25 @@ HELP = ("/status - mode, equity, positions\n"
         "/off /watch /approve /auto - change mode\n"
         "/closeall - close every bot position (mode unchanged)\n"
         "/report [days] - performance PDF (default 7 days)\n"
-        "Approvals arrive with Yes/No buttons.")
+        "/new - start a new conversation\n"
+        "Approvals arrive with Yes/No buttons.\n"
+        "Or just write, e.g. \"why no trade today?\", \"how did this week go?\", \"switch to watch\", "
+        "\"turn on volume profile for EURUSD\". Anything that changes the bot waits for your Confirm button.")
+TELEGRAM_TEXT_LIMIT = 4000
+
+
+def chunks(text: str, size: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
+    """Split a long reply on line breaks into Telegram-sized messages."""
+    out, cur = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > size:
+            out.append(line[:size])
+            line = line[size:]
+        if len(cur) + len(line) > size:
+            out.append(cur)
+            cur = ""
+        cur += line
+    return [c for c in [*out, cur] if c.strip()] or [""]
 
 
 # --------------------------------------------------------------------------- pure helpers (tested)
@@ -69,6 +100,106 @@ def parse_command(text: str, actor: str = "owner") -> Command | None:
         return Command(CommandType.STOP, {"close_positions": close, "reason": "telegram /stop"}, actor=actor,
                        source="telegram")
     return None
+
+
+def news_hours(text: str, default: float = 48) -> float:
+    parts = text.strip().split()
+    try:
+        return max(1.0, min(168.0, float(parts[1]))) if len(parts) > 1 else default
+    except ValueError:
+        return default
+
+
+def calendar_text(state: dict | None, now: datetime, tz: str, hours: float = 48) -> str:
+    if not state:
+        return "No state from the bot yet: the calendar comes from the bot (is it running?)."
+    syms = sorted(set(state.get("enabled_symbols") or []) | set(state.get("watchlist") or []))
+    return format_calendar(state.get("calendar") or [], now, tz, hours, state.get("news_guard"), syms)
+
+
+class Mt5Watch:
+    """Bot alive but MT5 disconnected for `after_s`: one alert, then one when it is back."""
+
+    def __init__(self, after_s: float = MT5_DOWN_ALERT_S):
+        self.after_s = after_s
+        self.down_since: float | None = None
+        self.alerted = False
+
+    def check(self, state: dict | None, bot_alive: bool, now: float) -> str | None:
+        if not bot_alive or not state:
+            self.down_since, self.alerted = None, False  # the heartbeat alert covers a dead bot
+            return None
+        if state.get("connected"):
+            back = self.alerted
+            self.down_since, self.alerted = None, False
+            return "💚 MT5 is connected again. The mode is unchanged if it was back within the grace period." \
+                if back else None
+        if self.down_since is None:
+            self.down_since = now
+        if not self.alerted and now - self.down_since >= self.after_s:
+            self.alerted = True
+            return (f"⚠️ MT5 has been disconnected for {(now - self.down_since) / 60:.0f} min while the bot runs. "
+                    "Is the MT5 app open and logged in? The bot cannot trade or analyse until it is back.")
+        return None
+
+
+def briefing_text(state: dict | None, analyses: list[dict], now: datetime, tz: str) -> str:
+    """The morning briefing: sessions, today's news, then one block per instrument (bias, levels, enabled plans,
+    setups now)."""
+    from zoneinfo import ZoneInfo
+
+    local = ZoneInfo(tz)
+    place = tz.split("/")[-1]
+    st = state or {}
+    lines = [f"☀️ Morning briefing {now.astimezone(local):%a %d %b, %H:%M} {place}"]
+    if st:
+        acc = st.get("account") or {}
+        lines.append(f"Mode {str(st.get('mode', '?')).upper()} | MT5 "
+                     f"{'connected' if st.get('connected') else 'DISCONNECTED'}"
+                     + (f" | equity {acc['equity']:.2f} {acc.get('currency', '')}" if acc.get("equity") else ""))
+    if forex_open(now):
+        sess = [f"{x['name']} {datetime.fromisoformat(x['open_utc']).astimezone(local):%H:%M}-"
+                f"{datetime.fromisoformat(x['close_utc']).astimezone(local):%H:%M}" for x in session_times(now)]
+        lines.append(f"Sessions ({place}): " + ", ".join(sess))
+    else:
+        lines.append("Forex is closed for the weekend: only crypto trades.")
+    syms = sorted(set(st.get("enabled_symbols") or []) | set(st.get("watchlist") or []))
+    end = (now.astimezone(local) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    today = [e for e in st.get("calendar") or [] if e.get("impact") == "high"
+             and now - timedelta(minutes=30) <= datetime.fromisoformat(e["time"]) < end]
+    if today:
+        lines.append("High-impact news today:")
+        for e in today:
+            t = datetime.fromisoformat(e["time"])
+            pairs = affected_symbols(e["currency"], syms)
+            lines.append(f"{IMPACT_ICON['high']} {t.astimezone(local):%H:%M} ({t.astimezone(UTC):%H:%M} UTC) "
+                         f"{e['currency']} {e['title']}" + (f" → {', '.join(pairs)}" if pairs else ""))
+    else:
+        lines.append("No high-impact news today for your instruments.")
+    for a in analyses:
+        if a.get("error"):
+            lines.append(f"\n{a.get('symbol')}: {a['error']}")
+            continue
+        if not a.get("market_open", True):
+            continue
+        tr = a.get("trend") or {}
+        lines.append(f"\n{a['symbol']} {a['bid']:g}: bias {a['bias'].upper()} ("
+                     + ", ".join(f"{tf} {t.get('bias')}" for tf, t in tr.items()) + ")")
+        near = a.get("nearby") or {}
+        up, dn = (near.get("above") or [None])[0], (near.get("below") or [None])[0]
+        if up or dn:
+            lines.append("  " + " | ".join(f"{lbl} {r['name']} {r['price']:g} ({r['distance_atr']:g} ATR)"
+                                            for lbl, r in (("above:", up), ("below:", dn)) if r))
+        for x in a.get("strategies") or []:
+            if x.get("signal"):
+                g = x["signal"]
+                lines.append(f"  ✅ {x['strategy']} setup NOW: {g['side'].upper()} @ {g['entry']:g} SL {g['sl']:g} "
+                             f"TP {g['tp']:g}" + ("" if x["enabled"] else " (not enabled on this pair)"))
+            elif x.get("enabled"):
+                plan = (x.get("plan") or [x.get("decision", "")])
+                lines.append(f"  • {x['strategy']}: {plan[1] if len(plan) > 1 else plan[0]}")
+    lines.append("\nAsk \"analyse gold\" (or /analyze XAUUSD) for the chart and an idea; /news for the calendar.")
+    return "\n".join(lines)
 
 
 def report_days(text: str, default: int = 7) -> int:
@@ -123,7 +254,7 @@ def format_event(ev: dict) -> tuple[str, list[tuple[str, str]] | None] | None:
     return None
 
 
-def format_plan_item(item: dict, reason: str) -> str:
+def format_plan_item(item: dict, reason: str) -> str:  # zone engines
     """Caption for one symbol of a PLAN event: the fresh zones nearest to price with their planned levels."""
     head = "🆕 NEW ZONE" if reason == "new zone" else "📋 TRADE PLAN"
     lines = [f"{head} - {item['symbol']} ({item['strategy'].replace('_', ' ')}, {item['timeframe']})",
@@ -143,6 +274,18 @@ def format_plan_item(item: dict, reason: str) -> str:
         lines.append(f"+{len(zones) - 3} more further away")
     how = "the first touch" if item.get("confirm") == "touch" else "a close back out of the zone"
     lines.append(f"Trades {item['session']} on {how}; in Approve mode you get Yes/No first.")
+    return "\n".join(lines)
+
+
+def format_levels_item(item: dict, reason: str) -> str:
+    """Text for a level-based engine's plan (breakout, volume profile): what it is waiting for and its last check."""
+    head = "📋 TRADE PLAN" if reason != "mode" else "📋 NOW WATCHING"
+    lines = [f"{head} - {item['symbol']} ({item['strategy'].replace('_', ' ')}, {item['timeframe']})",
+             f"Price {_px(item['bid'])} / {_px(item['ask'])}", *item.get("lines", [])]
+    d = item.get("last_decision")
+    if d:
+        lines.append(f"Last check ({d['candle_utc']} UTC candle): {d['reason']}")
+    lines.append("In Approve mode you get Yes/No before any order; in Auto it is sent.")
     return "\n".join(lines)
 
 
@@ -190,6 +333,11 @@ class TelegramService:
         self.summary_utc = summary_utc
         self.dedupe_s = dedupe_s
         self._recent: dict[str, float] = {}
+        self.tz = getattr(settings, "display_tz", "Africa/Kampala")
+        self.mt5_watch = Mt5Watch()
+        from bot.assistant import build_assistant
+
+        self.assistant = build_assistant(settings, bus, repo)  # None while OPENROUTER_API_KEY is empty
 
     def _dupe(self, text: str, key: str | None = None, window_s: float | None = None) -> bool:
         """True when the same message (or the same `key`) was sent inside its window: no repeats."""
@@ -256,7 +404,13 @@ class TelegramService:
         text = update.effective_message.text or ""
         word = text.strip().split()[0].lstrip("/").split("@")[0].lower()
         if word in ("help", "start"):
-            await update.effective_message.reply_text(HELP)
+            off = "" if self.assistant else "\n(Conversation mode is off: OPENROUTER_API_KEY not set.)"
+            await update.effective_message.reply_text(HELP + off)
+            return
+        if word == "new":
+            if self.assistant:
+                self.assistant.reset(update.effective_chat.id)
+            await update.effective_message.reply_text("New conversation started.")
             return
         if word == "report":
             days = report_days(text)
@@ -264,6 +418,22 @@ class TelegramService:
             await update.effective_message.reply_text(f"Building the {days}-day report...")
             await self.send_report(context.application, end - timedelta(days=days), end, "Performance report",
                                    f"Performance report, last {days} day(s)")
+            return
+        if word in ("analyze", "analyse"):
+            parts = text.strip().split()
+            if len(parts) < 2:
+                await update.effective_message.reply_text("Usage: /analyze XAUUSD")
+                return
+            await self.send_analysis(context.application, parts[1].upper().replace("/", ""))
+            return
+        if word == "briefing":
+            await update.effective_message.reply_text("Preparing the briefing...")
+            await self.send_briefing(context.application)
+            return
+        if word == "news":
+            state = await asyncio.to_thread(self.bus.read_state)
+            for part in chunks(calendar_text(state, datetime.now(UTC), self.tz, news_hours(text))):
+                await update.effective_message.reply_text(part)
             return
         if word == "status":
             state = await asyncio.to_thread(self.bus.read_state)
@@ -276,12 +446,68 @@ class TelegramService:
             return
         await update.effective_message.reply_text(await self._command(cmd))
 
+    async def on_text(self, update, context) -> None:
+        """A plain message: the assistant answers; a proposed action gets Confirm / Cancel buttons."""
+        msg = update.effective_message
+        if self.assistant is None:
+            await msg.reply_text("Conversation mode is off (OPENROUTER_API_KEY is not set). Commands work: /help")
+            return
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        from telegram.constants import ChatAction
+
+        user = update.effective_user
+        actor = f"telegram:{user.username or user.id}" if user else "telegram"
+        typing = asyncio.create_task(self._typing(context.bot, update.effective_chat.id, ChatAction.TYPING))
+        try:
+            reply = await self.assistant.reply(update.effective_chat.id, msg.text or "", actor)
+        finally:
+            typing.cancel()
+        for caption, png in reply.photos:
+            with contextlib.suppress(Exception):
+                await msg.reply_photo(photo=png, caption=caption[:1024])
+        parts = chunks(reply.text)
+        for part in parts[:-1]:
+            await msg.reply_text(part)
+        markup = None
+        if reply.pending is not None:
+            parts[-1] = f"{parts[-1]}\n\n👉 {reply.pending.summary}?".strip()
+            markup = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Confirm", callback_data=f"cf:{reply.pending.id}"),
+                                            InlineKeyboardButton("❌ Cancel", callback_data=f"cx:{reply.pending.id}")]])
+        await msg.reply_text(parts[-1], reply_markup=markup)
+
+    @staticmethod
+    async def _typing(bot, chat_id: int, action) -> None:
+        with contextlib.suppress(Exception):
+            while True:
+                await bot.send_chat_action(chat_id=chat_id, action=action)
+                await asyncio.sleep(4)
+
     async def on_button(self, update, context) -> None:
         q = update.callback_query
         if q.message is None or q.message.chat.id != self.chat_id:
             await q.answer()
             return
         kind, _, sid = (q.data or "").partition(":")
+        if kind in ("cf", "cx") and sid and self.assistant is not None:
+            actor = f"telegram:{q.from_user.username or q.from_user.id}"
+            result = (await self.assistant.confirm(q.message.chat.id, sid, actor) if kind == "cf"
+                      else self.assistant.cancel(q.message.chat.id, sid))
+            await q.answer(result[:190])
+            with contextlib.suppress(Exception):
+                await q.edit_message_text(f"{q.message.text}\n\n{result}"[:TELEGRAM_TEXT_LIMIT])
+            return
+        if kind == "ts" and sid:  # take a rule setup from /analyze: ts:SYMBOL:strategy
+            symbol, _, strategy = sid.partition(":")
+            actor = f"telegram:{q.from_user.username or q.from_user.id}"
+            result = await self._command(Command(CommandType.EXECUTE_SETUP, {"symbol": symbol, "strategy": strategy},
+                                                 actor=actor, source="telegram"))
+            await q.answer(result[:190])
+            with contextlib.suppress(Exception):
+                if q.message.caption is not None:
+                    await q.edit_message_caption(f"{q.message.caption}\n\n{result}"[:1024])
+                else:
+                    await q.edit_message_text(f"{q.message.text}\n\n{result}"[:TELEGRAM_TEXT_LIMIT])
+            return
         if kind not in ("ap", "rj") or not sid:
             await q.answer()
             return
@@ -295,13 +521,51 @@ class TelegramService:
             else:
                 await q.edit_message_text(f"{q.message.text}\n\n{result}")
 
+    async def analyze(self, symbol: str, timeout: float = 30.0) -> dict:
+        """ANALYZE through the bot (the only MT5 user): the data, or {"error": ...}."""
+        if not await asyncio.to_thread(self.bus.bot_online, self.settings.heartbeat_stale_s):
+            return {"symbol": symbol, "error": "the bot is offline (no heartbeat)"}
+        ack = await asyncio.to_thread(self.bus.send_command, Command(CommandType.ANALYZE, {"symbol": symbol},
+                                                                     actor="telegram", source="telegram"), timeout)
+        if ack is None:
+            return {"symbol": symbol, "error": "no answer from the bot (timeout)"}
+        return ack.data if ack.ok else {"symbol": symbol, "error": ack.message}
+
+    async def analysis_png(self, a: dict) -> bytes | None:
+        if not a.get("chart"):
+            return None
+        from bot.reporting.charts import setup_png
+
+        try:
+            return await asyncio.to_thread(setup_png, a["chart"], f"{a['symbol']} M15: bias {a['bias']}",
+                                           lines=chart_lines(a))
+        except Exception as e:
+            logger.error("analysis chart failed: {}", e)
+            return None
+
+    async def send_analysis(self, app, symbol: str) -> None:
+        a = await self.analyze(symbol)
+        text = format_analysis(a)
+        photo = await self.analysis_png(a)
+        if photo is not None:
+            await self.send(app, text.splitlines()[0], photo=photo, key=f"analysis-chart:{symbol}:{time.time()}")
+        buttons = [(f"✅ Take {s['strategy'].replace('_', ' ')} {s['signal']['side']}",
+                    f"ts:{a['symbol']}:{s['strategy']}") for s in a.get("strategies") or [] if s.get("signal")]
+        parts = chunks(text)
+        for part in parts[:-1]:
+            await self.send(app, part, key=f"analysis:{symbol}:{time.time()}:{part[:20]}")
+        await self.send(app, parts[-1], buttons=buttons[:2] or None, key=f"analysis:{symbol}:{time.time()}")
+
     # background tasks ------------------------------------------------------------
 
     async def send_plan(self, app, d: dict) -> None:
         items = d.get("items") or []
         if not items and d.get("reason") == "requested":
-            await self.send(app, "📋 No zone engine (order block / supply-demand) is enabled.")
+            await self.send(app, "📋 No strategy is enabled for any symbol.")
         for item in items:
+            if item.get("kind") == "levels":
+                await self.send_levels_plan(app, item, d.get("reason", "requested"))
+                continue
             photo = None
             if item.get("chart"):
                 from bot.reporting.charts import setup_png
@@ -313,6 +577,22 @@ class TelegramService:
                 except Exception as e:
                     logger.error("plan chart failed: {}", e)
             await self.send(app, format_plan_item(item, d.get("reason", "requested")), photo=photo)
+
+    async def send_levels_plan(self, app, item: dict, reason: str) -> None:
+        photo = None
+        if item.get("chart"):
+            from bot.reporting.charts import setup_png
+
+            try:
+                photo = await asyncio.to_thread(setup_png, item["chart"], f"{item['symbol']} {item['timeframe']} "
+                                                f"{item['strategy']}: levels", lines=item.get("levels") or {})
+            except Exception as e:
+                logger.error("plan chart failed: {}", e)
+        text = format_levels_item(item, reason)
+        head = text.splitlines()[0]
+        if photo is not None:  # the caption limit (1024) is too small for the plan: chart first, then the text
+            await self.send(app, head, photo=photo, key=f"plan-chart:{item['symbol']}:{item['strategy']}:{time.time()}")
+        await self.send(app, text)
 
     async def handle_event(self, app, ev: dict) -> None:
         d = ev.get("data", {})
@@ -375,11 +655,19 @@ class TelegramService:
         stale = False
         while True:
             await asyncio.sleep(every_s)
+            state = None
             try:
                 age = await asyncio.to_thread(self.bus.heartbeat_age)
+                state = await asyncio.to_thread(self.bus.read_state)
             except Exception as e:
                 age = None
                 logger.error("watchdog cannot read redis: {}", e)
+            alive = age is not None and age <= self.settings.heartbeat_stale_s
+            mt5 = self.mt5_watch.check(state, alive, time.time())
+            if mt5:
+                await self.send(app, mt5)
+            for key, text in pre_news_warnings(state, datetime.now(UTC), self.tz):
+                await self.send(app, text, key=key, window_s=3 * 3600)
             is_stale = age is None or age > self.settings.heartbeat_stale_s
             if is_stale and not stale:
                 await self.send(app, "🚨 Bot heartbeat lost"
@@ -388,6 +676,37 @@ class TelegramService:
             elif stale and not is_stale:
                 await self.send(app, "💚 Bot heartbeat is back (mode Off after a restart).")
             stale = is_stale
+
+    async def send_briefing(self, app) -> None:
+        now = datetime.now(UTC)
+        state = await asyncio.to_thread(self.bus.read_state)
+        watch = list(getattr(self.settings, "watchlist_symbols", []))
+        analyses = [await self.analyze(sym) for sym in watch]
+        if not forex_open(now):
+            analyses = [a for a in analyses if a.get("market_open")]
+        for a in [a for a in analyses if not a.get("error")][:2]:  # the favourites' charts first
+            photo = await self.analysis_png(a)
+            if photo is not None:
+                await self.send(app, f"{a['symbol']} M15 this morning: bias {a['bias']}", photo=photo,
+                                key=f"briefing-chart:{a['symbol']}:{now:%Y%m%d}", window_s=3600)
+        for part in chunks(briefing_text(state, analyses, now, self.tz)):
+            await self.send(app, part, key=f"briefing:{now:%Y%m%d}:{part[:30]}", window_s=3600)
+
+    async def briefing(self, app) -> None:
+        hhmm = (getattr(self.settings, "briefing_utc", "") or "").strip()
+        if not hhmm:
+            return
+        h, m = (int(x) for x in hhmm.split(":"))
+        while True:
+            now = datetime.now(UTC)
+            nxt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            if nxt <= now:
+                nxt += timedelta(days=1)
+            await asyncio.sleep((nxt - now).total_seconds())
+            try:
+                await self.send_briefing(app)
+            except Exception as e:
+                logger.error("briefing failed: {}", e)
 
     async def daily_summary(self, app) -> None:
         from bot.analytics.metrics import summarize
@@ -410,7 +729,7 @@ class TelegramService:
 
     def run(self) -> None:
         from telegram import Update
-        from telegram.ext import Application, CallbackQueryHandler, CommandHandler, filters
+        from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
         if not self.settings.telegram_token or not self.chat_id:
             raise SystemExit("TELEGRAM_TOKEN and TELEGRAM_CHAT_ID must be set in .env")
@@ -418,13 +737,22 @@ class TelegramService:
         async def post_init(app) -> None:
             # keep strong references: unreferenced asyncio tasks can be garbage-collected mid-flight
             self._tasks = [asyncio.create_task(c) for c in (self.relay_events(app), self.watchdog(app),
-                                                           self.daily_summary(app))]
-            await self.send(app, "Telegram alerts online. /help for commands.")
+                                                           self.daily_summary(app), self.briefing(app))]
+            if self.assistant is not None:
+                async def report(days: int) -> None:
+                    end = datetime.now(UTC)
+                    await self.send_report(app, end - timedelta(days=days), end, "Performance report",
+                                           f"Performance report, last {days} day(s)")
+
+                self.assistant.on_report = report
+            await self.send(app, "Telegram alerts online. /help for commands."
+                            + (" Conversation mode on: just write." if self.assistant else ""))
 
         app = (Application.builder().token(self.settings.telegram_token.get_secret_value())
                .post_init(post_init).build())
         only_owner = filters.Chat(chat_id=self.chat_id)
         app.add_handler(CommandHandler(TELEGRAM_COMMANDS, self.on_command, filters=only_owner))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & only_owner, self.on_text))
         app.add_handler(CallbackQueryHandler(self.on_button))
         logger.info("telegram service starting for chat {}", self.chat_id)
         app.run_polling(allowed_updates=Update.ALL_TYPES)
@@ -487,4 +815,4 @@ if __name__ == "__main__":
 
 
 __all__ = ["HEARTBEAT_KEY", "STATE_KEY", "TELEGRAM_COMMANDS", "TelegramService", "format_daily_summary",
-           "format_event", "format_status", "parse_command"]
+           "format_event", "format_levels_item", "format_status", "parse_command"]

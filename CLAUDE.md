@@ -7,6 +7,8 @@ Product spec and workplan: `docs/PRD.md` (FR-x / NFR-x ids). Setup state and run
 - Claude sessions never run anything that places, modifies or closes orders on Exness (`scripts/smoke_trade.py`, the bot in Approve/Auto). The owner runs those. Read-only checks (`scripts/check_connection.py`, `research/export_history.py`) are fine.
 - Every order must carry SL and TP. Position sizing goes through `bot/risk.py` only.
 - The bot boots in Off. Never add code that starts trading without an owner mode change.
+- AI chart ideas (FR-33, strategy `ai_chart`) and rule setups taken from an analysis (FR-32) trade only after
+  the owner's Confirm (`AI_TRADE` / `EXECUTE_SETUP`). Never let AI ideas trade by themselves, even in Auto.
 - Never print or commit `.env` secret values (report keys as set/empty only). Risk limits in `config/risk.yaml` are set by the owner, not by Claude.
 
 ## Architecture rules

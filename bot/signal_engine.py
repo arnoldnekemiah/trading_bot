@@ -21,7 +21,8 @@ from bot.engine import Engine
 from bot.feed import signal_payload
 from bot.reporting.charts import chart_from_bars
 
-NO_ORDERS = (CommandType.CLOSE_ALL, CommandType.APPROVE, CommandType.REJECT, CommandType.MANUAL_TRADE)
+NO_ORDERS = (CommandType.CLOSE_ALL, CommandType.APPROVE, CommandType.REJECT, CommandType.MANUAL_TRADE,
+             CommandType.EXECUTE_SETUP, CommandType.AI_TRADE)
 
 
 class SignalEngine(Engine):
@@ -65,9 +66,9 @@ class SignalEngine(Engine):
         self.bus.publish_event(EventType.ALERT, {"title": title.replace("Bot", "Signal engine"),
                                                  "message": f"data terminal {self._login} connected"})
         for sym in self.enabled_symbols():
-            for cfg in self.strat_cfgs.values():
+            for name, cfg in self.strat_cfgs.items():
                 if sym in cfg.symbols:
-                    self.candles.new_closed(self.client, sym, cfg.timeframe, self.now())  # baseline
+                    self.candles.new_closed(self.client, sym, cfg.timeframe, self.now(), name)  # baseline
         self._recheck_preconditions("reconnect")
 
     def paper_resume(self) -> None:
@@ -98,7 +99,9 @@ class SignalEngine(Engine):
         self.t.state = w
         state: dict = {"ts": w, "role": "signal", "mode": self.modes.mode.value, "connected": self.client.connected,
                        "bridge": self.client.adapter.name, "switches": self.bus.switches(),
-                       "configs": {**{n: c.version for n, c in self.strat_cfgs.items()}, "risk": self.risk_cfg.version}}
+                       "configs": {**{n: c.version for n, c in self.strat_cfgs.items()}, "risk": self.risk_cfg.version},
+                       "decisions": dict(self._decisions), "calendar": self.calendar_events(),
+                       "news_guard": self.risk_cfg.news.model_dump(), "watchlist": self._watchlist()}
         if self.client.connected:
             try:
                 now: datetime = self.now()

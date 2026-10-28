@@ -52,6 +52,9 @@ class CommandType(StrEnum):
     RELOAD_CONFIG = "reload_config"
     PLAN = "plan"  # publish the trade plan (zones being watched) as a PLAN event
     MANUAL_TRADE = "manual_trade"  # args: symbol, side, stop_points (optional): one owner-triggered test trade
+    ANALYZE = "analyze"  # args: symbol -> Ack.data: trend, levels, sessions, news, every strategy's verdict
+    EXECUTE_SETUP = "execute_setup"  # args: symbol, strategy: owner-confirmed rule setup, traded if it still signals
+    AI_TRADE = "ai_trade"  # args: symbol, side, sl, tp, reasoning: an AI chart idea the owner confirmed
     PING = "ping"
 
 

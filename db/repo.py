@@ -197,6 +197,17 @@ class Repo:
         with self.session() as s:
             return s.scalar(q) or 0
 
+    def bot_closed_pnl(self, since: datetime | None = None) -> list[tuple[datetime, float]]:
+        """(close time, net result) of the bot's closed live trades, oldest first: the loss limits' input
+        (net = profit + commission + swap)."""
+        q = self._scope(sa.select(TradeRow.close_time, TradeRow.profit, TradeRow.commission, TradeRow.swap).where(
+            TradeRow.kind == "live", TradeRow.status == "closed", TradeRow.close_time.is_not(None)), TradeRow)
+        if since is not None:
+            q = q.where(TradeRow.close_time >= since)
+        with self.session() as s:
+            rows = s.execute(q.order_by(TradeRow.close_time)).all()
+        return [(t, (p or 0.0) + (c or 0.0) + (w or 0.0)) for t, p, c, w in rows]
+
     def trades_frame(self, **filters: Any) -> pd.DataFrame:
         rows = self.trades(**filters)
         return pd.DataFrame([row_to_dict(r, exclude=("chart",), iso=False) for r in rows])

@@ -9,6 +9,7 @@ import pandas as pd
 import streamlit as st
 import yaml
 
+from bot.news import IMPACT_ICON, affected_symbols, guard_text
 from dashboard import charts, fmt, tables
 from dashboard.client import Api, ApiError
 
@@ -68,8 +69,10 @@ def live() -> None:
         c[0].metric("Mode", MODE_LABEL.get(s["mode"], s["mode"]))
         c[1].metric("Equity", fmt.money(acc.get("equity"), acc.get("currency", "")),
                     help=f"balance {fmt.money(acc.get('balance'))}")
-        c[2].metric("Today P&L", fmt.money(today.get("pnl")),
-                    delta=None if today.get("pnl") is None else f"{today.get('pnl'):+.2f}")
+        c[2].metric("Today, bot trades", fmt.money(today.get("pnl")),
+                    delta=None if today.get("pnl") is None else f"{today.get('pnl'):+.2f}",
+                    help="Closed bot trades today plus the floating result of its open positions. Account change "
+                         f"today (incl. manual trades, deposits): {fmt.money(today.get('account_change'))}")
         st.caption(f"Kampala {fmt.local(datetime.now(UTC))}  ·  broker "
                    f"{fmt.broker(state.get('server_time'), state.get('broker_offset_s', 0))}")
         _last_result()
@@ -79,8 +82,8 @@ def live() -> None:
                        + ", ".join(state["risk_missing"]))
         budget = state.get("risk_budget") or {}
         b1, b2, b3 = st.columns(3)
-        for col, key, label in ((b1, "daily_loss_used", "Daily loss limit used"),
-                                (b2, "drawdown_used", "Max drawdown used")):
+        for col, key, label in ((b1, "daily_loss_used", "Daily loss limit used (bot trades)"),
+                                (b2, "drawdown_used", "Max drawdown used (bot trades)")):
             v = budget.get(key)
             col.progress(min(max(v or 0.0, 0.0), 1.0), text=f"{label}: {fmt.pct(v) if v is not None else 'not set'}")
         b3.metric("Open trades", f"{budget.get('open_trades', 0)} / {budget.get('max_open_trades') or '-'}")
@@ -113,6 +116,7 @@ def live() -> None:
         quotes = state.get("quotes") or {}
         if quotes:
             st.dataframe(pd.DataFrame(quotes).T.rename_axis("symbol"), width="content")
+        _events_panel(state)
 
     status_panel()
     st.divider()
@@ -165,6 +169,21 @@ def live() -> None:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
+def _events_panel(state: dict) -> None:
+    """Upcoming economic events (FR-34) from the bot's state, with the instruments each one touches."""
+    st.subheader("Upcoming events")
+    events = state.get("calendar") or []
+    if not events:
+        st.caption("No high or medium-impact events in the next 48 h (or the bot has not loaded the calendar).")
+        return
+    syms = sorted(set(state.get("enabled_symbols") or []) | set(state.get("watchlist") or []))
+    df = pd.DataFrame([{"time": fmt.local(e["time"]), "impact": f"{IMPACT_ICON.get(e['impact'], '')} {e['impact']}",
+                        "currency": e["currency"], "event": e["title"],
+                        "affects": ", ".join(affected_symbols(e["currency"], syms))} for e in events])
+    st.dataframe(df, hide_index=True)
+    st.caption(guard_text(state.get("news_guard")))
+
+
 def _configured_symbols(base: str, token: str | None) -> list[str]:
     """The fixed symbols plus every symbol a strategy config lists (cached a minute: 1 + n API calls)."""
     api = Api(base, token)

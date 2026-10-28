@@ -7,6 +7,11 @@ x-app-env: &app-env
   OWNER_PASSWORD_HASH: ${OWNER_PASSWORD_HASH:-}
   TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
   TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  OPENROUTER_MODEL: ${OPENROUTER_MODEL:-anthropic/claude-sonnet-5.5}
+  OPENROUTER_FALLBACK_MODELS: ${OPENROUTER_FALLBACK_MODELS:-anthropic/claude-haiku-5.5}
+  WATCHLIST: ${WATCHLIST:-XAUUSD,BTCUSD,EURUSD,GBPUSD,USDJPY}
+  BRIEFING_UTC: ${BRIEFING_UTC-06:00}
   LOG_DIR: /app/logs
 
 services:
@@ -43,7 +48,7 @@ services:
     build: {context: ., dockerfile: docker/Dockerfile}
     command: ["sh", "-c", "alembic upgrade head && uvicorn --factory api.main:create_app --host 0.0.0.0 --port 8000"]
     environment: *app-env
-    ports: ["127.0.0.1:8000:8000"]
+    ports: ["127.0.0.1:9000:8000"]  # host 9000 -> uvicorn's 8000 inside the container
     volumes: ["./config:/app/config:ro"]
     depends_on:
       postgres: {condition: service_healthy}

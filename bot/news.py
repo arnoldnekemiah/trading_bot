@@ -1,4 +1,5 @@
-"""News calendar for the blackout guard (FR-9). Open decision: free vs paid source.
+"""News calendar for the blackout guard (FR-9) and the owner's view of it (FR-34): /news, pre-news warnings, the
+morning briefing, the assistant and the dashboard all read the events the bot publishes in its state.
 
 Interim: a manual CSV (config/news.csv: time_utc,currency,impact,title) plus, optionally, a free weekly
 calendar JSON feed. The feed is unofficial and may change or disappear: failures are logged and the bot keeps
@@ -14,6 +15,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from loguru import logger
 
@@ -35,6 +37,91 @@ def symbol_currencies(symbol: str) -> set[str]:
     return {symbol[:3], symbol[3:6]} if len(symbol) >= 6 else {symbol}
 
 
+def event_dict(e: NewsEvent) -> dict:
+    return {"time": e.time.isoformat(), "currency": e.currency, "impact": e.impact, "title": e.title}
+
+
+# --------------------------------------------------------------------------- owner-facing view (FR-34)
+
+IMPACT_ICON = {"high": "🔴", "medium": "🟠", "low": "⚪", "holiday": "🏖"}
+PRE_NEWS_LEAD_MIN = 30  # warn this long before a high-impact event that touches an enabled instrument
+
+
+def _when(e: dict) -> datetime:
+    return datetime.fromisoformat(e["time"]).astimezone(UTC)
+
+
+def affected_symbols(currency: str, symbols: list[str]) -> list[str]:
+    return [s for s in symbols if currency in symbol_currencies(s)]
+
+
+def guard_text(guard: dict | None) -> str:
+    if not guard or not guard.get("enabled"):
+        return "The news guard is OFF: the bot may enter around news."
+    icons = " ".join(IMPACT_ICON.get(i, i) for i in guard.get("impact", ["high"]))
+    return (f"New entries pause {guard.get('minutes_before', 30)} min before to {guard.get('minutes_after', 30)} "
+            f"min after {icons} events on the affected instruments; open trades keep their SL/TP.")
+
+
+def format_calendar(events: list[dict], now: datetime, tz: str, hours: float = 48, guard: dict | None = None,
+                    symbols: list[str] | None = None, impacts: tuple[str, ...] = ("high", "medium")) -> str:
+    """Telegram text: the events of the next `hours`, grouped by local day, with UTC times and affected pairs."""
+    local = ZoneInfo(tz)
+    hi = now + timedelta(hours=hours)
+    rows = sorted((e for e in events if e.get("impact") in impacts and _when(e) <= hi
+                   and _when(e) >= now - timedelta(minutes=30)), key=_when)
+    syms = symbols or []
+    currencies = sorted({c for s in syms for c in symbol_currencies(s)})
+    head = f"📰 Economic calendar, next {hours:g} h" + (f" ({', '.join(currencies)})" if currencies else "")
+    if not rows:
+        return f"{head}\nNo high or medium-impact events.\n{guard_text(guard)}"
+    lines, day = [head], None
+    today = now.astimezone(local).date()
+    for e in rows:
+        t = _when(e)
+        lt = t.astimezone(local)
+        if lt.date() != day:
+            day = lt.date()
+            label = "Today" if day == today else "Tomorrow" if day == today + timedelta(days=1) else f"{lt:%A}"
+            lines.append(f"\n{label} ({lt:%a %d %b}):")
+        pairs = affected_symbols(e["currency"], syms)
+        past = " (just released)" if t <= now else ""
+        lines.append(f"{IMPACT_ICON.get(e['impact'], '')} {lt:%H:%M} ({t:%H:%M} UTC) {e['currency']} {e['title']}"
+                     f"{past}" + (f" → {', '.join(pairs)}" if pairs else ""))
+    lines += ["", f"Times in {tz.split('/')[-1]} time.", guard_text(guard)]
+    return "\n".join(lines)
+
+
+def pre_news_warnings(state: dict | None, now: datetime, tz: str,
+                      lead_min: float = PRE_NEWS_LEAD_MIN) -> list[tuple[str, str]]:
+    """(dedupe key, text) for each high-impact event starting within `lead_min` that touches an enabled
+    instrument; the caller sends each key once."""
+    if not state:
+        return []
+    local = ZoneInfo(tz)
+    syms = state.get("enabled_symbols") or []
+    guard = state.get("news_guard") or {}
+    out = []
+    for e in state.get("calendar") or []:
+        t = _when(e)
+        mins = (t - now).total_seconds() / 60
+        if e.get("impact") != "high" or not 0 < mins <= lead_min:
+            continue
+        pairs = affected_symbols(e["currency"], syms)
+        if not pairs:
+            continue
+        text = (f"📰 High-impact news in {mins:.0f} min: {e['currency']} {e['title']} at "
+                f"{t.astimezone(local):%H:%M} {tz.split('/')[-1]} ({t:%H:%M} UTC).\nAffects {', '.join(pairs)}.\n")
+        if guard.get("enabled") and "high" in guard.get("impact", ["high"]):
+            a = (t - timedelta(minutes=guard.get("minutes_before", 30))).astimezone(local)
+            b = (t + timedelta(minutes=guard.get("minutes_after", 30))).astimezone(local)
+            text += f"No new entries on them {a:%H:%M}-{b:%H:%M}; open trades keep their SL/TP."
+        else:
+            text += "The news guard is OFF: the bot may still enter. Spreads can widen sharply."
+        out.append((f"news:{e['time']}:{e['currency']}:{e['title']}", text))
+    return out
+
+
 class StaticCalendar:
     def __init__(self, events: list[NewsEvent] | None = None):
         self.events = sorted(events or [], key=lambda e: e.time)
@@ -49,6 +136,13 @@ class StaticCalendar:
             if e.time >= lo and e.impact in impacts and e.currency in currencies:
                 return f"{e.currency} {e.title} at {e.time:%Y-%m-%d %H:%M} UTC"
         return None
+
+    def upcoming(self, now: datetime, hours: float = 48, currencies: set[str] | None = None,
+                 impacts: tuple[str, ...] = ("high", "medium"), past_minutes: float = 30) -> list[NewsEvent]:
+        """Events from `past_minutes` ago (a blackout may still be running) to `hours` ahead, for `currencies`."""
+        lo, hi = now - timedelta(minutes=past_minutes), now + timedelta(hours=hours)
+        return [e for e in self.events if lo <= e.time <= hi and e.impact in impacts
+                and (currencies is None or e.currency in currencies)]
 
     def days(self, impacts: tuple[str, ...] = ("high",)) -> set:
         return {e.time.date() for e in self.events if e.impact in impacts}

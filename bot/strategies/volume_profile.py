@@ -144,6 +144,62 @@ class VolumeProfile:
     def generate_signal(self, data: MarketData, config: StrategyConfig) -> Signal | None:
         return self.evaluate(data, config).signal
 
+    def plan_levels(self, bars: pd.DataFrame, config: StrategyConfig, symbol: str, spec) -> dict:
+        """What the engine is waiting for (trade plan): the previous session's levels, where it closed, which of
+        the configured setups are possible this session and where price is now. Same features as evaluate_at()."""
+        p = self.params(config, symbol)
+        x = self.context(bars, self.prepare(bars, config, symbol))
+        i = len(bars) - 1
+        d = spec.digits
+        if x["pid"][i] < 0 or np.isnan(x["poc"][i]):
+            return {"lines": ["No complete previous session in the recent data yet."], "levels": {}}
+        lv = {k: float(x[k][i]) for k in LEVELS}
+        poc, vah, val, zlo, zhi, pc = (lv[k] for k in ("poc", "vah", "val", "zlo", "zhi", "pclose"))
+        where = "above" if pc > vah else "below" if pc < val else "inside"
+        c, s0 = float(x["c"][i]), int(x["seg"][i])
+        now = "above VAH" if c > vah else "below VAL" if c < val else "inside the value area"
+        lines = [f"Previous session: POC {poc:,.{d}f} (cluster {zlo:,.{d}f}-{zhi:,.{d}f}), value area "
+                 f"{val:,.{d}f}-{vah:,.{d}f}; it closed {where} its value area ({pc:,.{d}f})",
+                 f"Price now {c:,.{d}f}: {now}"]
+        session = x["c"][s0:i + 1]
+        if "breakout" in p.setups:
+            vol = f" on >= {p.breakout_volume_mult:g}x average tick volume" if p.breakout_volume_mult else ""
+            broke = ("VAH has been broken this session: waiting for the pullback and a new high"
+                     if (session > vah).any() else
+                     "VAL has been broken this session: waiting for the pullback and a new low"
+                     if (session < val).any() else "no close beyond either edge yet this session")
+            lines.append(f"Breakout: buy after the first close above {vah:,.{d}f}{vol}, a pullback to within "
+                         f"{p.retest_atr:g} ATR of it and a new high (sell: below {val:,.{d}f}, new low); stop beyond "
+                         f"the pullback, {p.exit.rr:g}R. Now: {broke}")
+        if "poc_bounce" in p.setups:
+            lows, highs = x["l"][s0:i + 1], x["h"][s0:i + 1]
+            if where == "above":
+                touched = (lows <= zhi).any()
+                lines.append(f"POC bounce: buy the first dip into {zlo:,.{d}f}-{zhi:,.{d}f} that closes back above it "
+                             f"with a >= {p.wick_frac:.0%} lower wick"
+                             + (" (already touched this session: not again)" if touched else ""))
+            elif where == "below":
+                touched = (highs >= zlo).any()
+                lines.append(f"POC bounce: sell the first rally into {zlo:,.{d}f}-{zhi:,.{d}f} that closes back below "
+                             f"it with a >= {p.wick_frac:.0%} upper wick"
+                             + (" (already touched this session: not again)" if touched else ""))
+            else:
+                lines.append("POC bounce: not this session (the previous session closed inside its value area)")
+        if "va_reversal" in p.setups:
+            lines.append(f"Value-area reversal: after a close at least {p.min_excursion_atr:g} ATR outside "
+                         f"{val:,.{d}f}-{vah:,.{d}f}, trade the first close back inside, target the other edge"
+                         if where == "inside" else
+                         "Value-area reversal: not this session (the previous session closed outside its value area)")
+        if p.poc_trend == "sequence":
+            trend = self._trend(lv)
+            lines.append({"up": "POC sequence rising: longs only", "down": "POC sequence falling: shorts only",
+                          "range": "POC sequence mixed: value-area reversals only"}.get(trend or "",
+                                                                                         "POC sequence: not enough "
+                                                                                         "sessions yet"))
+        lines.append(f"Entries on candles closing {p.session.start_utc}-{p.session.end_utc} "
+                     f"{p.session.tz or 'UTC'}; one trade per day")
+        return {"lines": lines, "levels": {"VAH": vah, "POC": poc, "VAL": val}}
+
     # ------------------------------------------------------------------ features
 
     def profiles(self, bars: pd.DataFrame, config: StrategyConfig, symbol: str) -> pd.DataFrame:
