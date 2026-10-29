@@ -32,6 +32,7 @@ def analysis(**kw) -> dict:
     a = {"symbol": "XAUUSD", "time": NOW.isoformat(), "bid": 2650.0, "ask": 2650.4, "spread_points": 40,
          "max_spread_points": 300, "spread_ok": True, "market_open": True, "is_crypto": False,
          "sessions": ["London"], "atr": {"H1": 5.0, "M15": 2.0}, "bias": "up",
+         "trend": {"H4": {"bias": "up"}, "H1": {"bias": "up"}, "M15": {"bias": "sideways"}},
          "strategies": [{"strategy": "order_block", "enabled": True, "decision": "no fresh order block touched"}],
          "chart": {"t": []}}
     return {**a, **kw}
@@ -101,15 +102,15 @@ def test_scan_hours_london_new_york_and_crypto_daytime():
     (state(positions=[{"ours": True, "symbol": "XAUUSD"}]), "position is open"),
     (state(today={"trades_today": {"XAUUSD": 1}}), "already traded today"),
     (state(risk_budget={"open_trades": 4, "max_open_trades": 4}), "slot"),
-    (state(calendar=[{"time": (NOW + timedelta(minutes=40)).isoformat(), "currency": "USD", "impact": "high",
-                      "title": "CPI"}]), "news: USD CPI"),
+    (state(calendar=[{"time": (NOW + timedelta(minutes=110)).isoformat(), "currency": "USD", "impact": "high",
+                      "title": "CPI"}]), "news: USD CPI"),  # 2 h buffer before high-impact news
 ])
 def test_state_skips_before_any_ai_call(st, why):
     assert why in state_skip(st, "XAUUSD", NOW)
 
 
 def test_state_allows_news_after_the_window_and_other_currencies():
-    later = [{"time": (NOW + timedelta(minutes=50)).isoformat(), "currency": "USD", "impact": "high", "title": "x"},
+    later = [{"time": (NOW + timedelta(minutes=130)).isoformat(), "currency": "USD", "impact": "high", "title": "x"},
              {"time": (NOW + timedelta(minutes=5)).isoformat(), "currency": "JPY", "impact": "high", "title": "y"}]
     assert state_skip(state(calendar=later), "XAUUSD", NOW) is None
 
@@ -193,3 +194,94 @@ def test_no_ai_call_when_skipped():
     llm = LLM()
     sc, sent, notes, _ = scanner(llm, state(ai_auto=False))
     assert run(sc.scan(NOW))["XAUUSD"] == "skipped: AI scanner off" and llm.calls == [] and notes == []
+
+
+# --------------------------------------------------------------------------- discipline (after 28 Oct 2026)
+
+
+def multi(answers: dict[str, dict], st: dict, trends: dict[str, tuple[str, str]] | None = None):
+    """A scanner over several pairs: per pair an idea (side/grade) and an H4/H1 trend."""
+    syms = list(answers)
+    sent, notes = [], []
+    prices = {"XAUUSD": 2650.0, "EURUSD": 1.1000, "GBPUSD": 1.3000}
+
+    async def read_state():
+        return st
+
+    async def analyze(sym):
+        px = prices[sym]
+        h4, h1 = (trends or {}).get(sym, ("up", "up"))
+        return analysis(symbol=sym, bid=px, ask=px, atr={"H1": px * 0.002, "M15": px * 0.001},
+                        trend={"H4": {"bias": h4}, "H1": {"bias": h1}})
+
+    async def chart(_a):
+        return None
+
+    async def command(cmd):
+        sent.append(cmd)
+        return Ack(cmd.id, True, "done")
+
+    async def notify(text, **kw):
+        notes.append((text, kw))
+
+    class PerPairLLM:
+        async def complete(self, messages, tools):
+            sym = json.loads(messages[1]["content"].split("(JSON):\n", 1)[1])["symbol"]
+            px, idea = prices[sym], answers[sym]
+            sign = 1 if idea["side"] == "buy" else -1
+            body = {"trade": True, "side": idea["side"], "stop_loss": px - sign * px * 0.003,
+                    "take_profit": px + sign * px * 0.006, "grade": idea["grade"], "reasoning": "r"}
+            return {"role": "assistant", "content": json.dumps(body)}, "m"
+
+    sc = AiScanner(PerPairLLM(), symbols=syms, read_state=read_state, analyze=analyze, chart=chart,
+                   command=command, notify=notify, clock=lambda: 1000.0)
+    return sc, sent, notes
+
+
+def _types(sent):
+    return [(c.type, c.args["symbol"]) for c in sent]
+
+
+def test_one_trade_per_scan_the_best_grade_the_rest_on_paper():
+    answers = {"XAUUSD": {"side": "buy", "grade": "moderate"}, "EURUSD": {"side": "buy", "grade": "strong"},
+               "GBPUSD": {"side": "buy", "grade": "weak"}}
+    sc, sent, _ = multi(answers, state())
+    out = run(sc.scan(NOW))
+    # EURUSD ranks first but is not a pair the scanner trades by itself (the replay): paper; gold is traded
+    assert out["EURUSD"] == "paper: AI ideas on EURUSD lost in the replay: paper only"
+    assert out["XAUUSD"].startswith("traded") and out["GBPUSD"] == "paper: lower-ranked idea this scan"
+    assert _types(sent) == [(CommandType.AI_PAPER, "EURUSD"), (CommandType.AI_TRADE, "XAUUSD"),
+                            (CommandType.AI_PAPER, "GBPUSD")]
+    assert sent[1].args["auto"] is True and sent[2].args["why"] == "lower-ranked idea this scan"
+
+
+def test_approve_still_asks_about_every_pair():
+    sc, sent, notes = multi({"EURUSD": {"side": "buy", "grade": "moderate"}}, state(mode="approve"))
+    assert run(sc.scan(NOW))["EURUSD"] == "sent for Yes/No" and sent == []
+
+
+def test_a_weak_best_idea_asks_even_in_auto():
+    sc, sent, notes = multi({"XAUUSD": {"side": "buy", "grade": "weak"}}, state())
+    assert run(sc.scan(NOW))["XAUUSD"] == "sent for Yes/No (weak idea)" and sent == []
+    assert "Trade it?" in notes[0][0]
+
+
+def test_counter_trend_and_doubled_currency_bets_go_to_paper():
+    st = state(positions=[{"ours": True, "symbol": "EURUSD", "side": "sell", "magic": 1}],
+               today={"trades_today": {}})
+    answers = {"XAUUSD": {"side": "sell", "grade": "strong"}, "GBPUSD": {"side": "sell", "grade": "strong"}}
+    sc, sent, _ = multi(answers, st, trends={"XAUUSD": ("up", "down"), "GBPUSD": ("down", "down")})
+    out = run(sc.scan(NOW))
+    assert out["XAUUSD"] == "paper: against the H4 trend (up)"  # H1 down but H4 up: no sell
+    assert out["GBPUSD"].startswith("paper: long USD already held by EURUSD")  # EURUSD sell = long USD too
+    assert {c.type for c in sent} == {CommandType.AI_PAPER}
+    sc, sent, _ = multi({"XAUUSD": {"side": "buy", "grade": "strong"}}, state(),
+                        trends={"XAUUSD": ("up", "sideways")})
+    assert run(sc.scan(NOW))["XAUUSD"] == "paper: against the H1 trend (sideways)"
+
+
+def test_no_new_ai_trade_beyond_the_open_limit():
+    ai = [{"ours": True, "symbol": s, "side": "sell", "magic": 260198} for s in ("EURUSD", "GBPUSD")]  # long USD
+    sc, sent, _ = multi({"XAUUSD": {"side": "buy", "grade": "strong"}}, state(positions=ai))
+    assert run(sc.scan(NOW))["XAUUSD"] == "paper: 2 AI trades already open (max 2)"
+    assert _types(sent) == [(CommandType.AI_PAPER, "XAUUSD")]

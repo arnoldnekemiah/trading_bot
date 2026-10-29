@@ -41,7 +41,7 @@ from bot.config import StrategyConfig, VolumeProfileParams
 from bot.domain import Side, Signal, Timeframe
 from bot.indicators import atr
 from bot.strategies.base import Decision, MarketData
-from bot.strategies.structure import clock_minutes, exit_time, in_window, minutes
+from bot.strategies.structure import clock_minutes, exit_time, htf_bars, htf_block, htf_trend, in_window, minutes
 
 LEVELS = ("poc", "vah", "val", "zlo", "zhi", "pclose", "poc1", "poc2")
 
@@ -129,7 +129,8 @@ class VolumeProfile:
     def history_bars(self, config: StrategyConfig, symbol: str) -> int:
         """Four profile days (the current profile and two before it, after a weekend) + ATR warm-up."""
         per_day = 86400 // Timeframe(config.timeframe).seconds
-        return 6 * per_day + 5 * self.params(config, symbol).atr_period
+        p = self.params(config, symbol)
+        return 6 * per_day + max(5 * p.atr_period, htf_bars(p.htf_trend, self._tf(config)))
 
     def wants(self, bar_open: datetime, config: StrategyConfig, symbol: str) -> bool:
         p = self.params(config, symbol)
@@ -227,6 +228,7 @@ class VolumeProfile:
         p = self.params(config, symbol)
         f = pd.DataFrame(index=bars.index)
         f["atr"] = atr(bars, p.atr_period)
+        f["htf"] = htf_trend(bars, p.htf_trend, self._tf(config))
         n = len(bars)
         prof = self.profiles(bars, config, symbol)
         ends = pd.DatetimeIndex(pd.to_datetime(prof["end"], utc=True)) if len(prof) else None
@@ -250,7 +252,8 @@ class VolumeProfile:
         v = bars["tick_volume"].to_numpy(float) if "tick_volume" in bars else np.ones(len(bars))
         x = {"index": bars.index, "o": o, "h": h, "l": lo_, "c": c, "v": v,
              "atr": features["atr"].to_numpy(float), "pid": features["pid"].to_numpy(int),
-             "seg": features["seg"].to_numpy(int)}
+             "seg": features["seg"].to_numpy(int),
+             "htf": features["htf"].to_numpy(float) if "htf" in features else np.zeros(len(bars))}
         x.update({k: features[k].to_numpy(float) for k in LEVELS})
         return x
 
@@ -292,6 +295,10 @@ class VolumeProfile:
                 continue
             if trend == "range" and setup != "va_reversal":
                 blocked = f"{setup} skipped: POCs mixed (ranging)"
+                continue
+            why = htf_block(p.htf_trend, hit.side.sign, x["htf"][i])
+            if why:
+                blocked = f"{setup} {hit.side.value} {why}"
                 continue
             return self._signal(hit, x, i, a, lv, p, symbol, spec, tick, config, bar_open, close_t)
         return Decision(None, blocked or "no volume profile setup")

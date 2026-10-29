@@ -66,6 +66,7 @@ class OpenRouterChat:
         self.models = [m for m in models if m]
         self._key, self.app_url, self.timeout_s, self.transport = api_key, app_url, timeout_s, transport
         self.max_tokens, self.temperature = max_tokens, temperature
+        self.usage: list[dict] = []  # OpenRouter usage per answer (tokens and, when given, the cost in USD)
 
     async def complete(self, messages: list[dict], tools: list[dict]) -> tuple[dict, str]:
         import httpx
@@ -75,7 +76,7 @@ class OpenRouterChat:
         async with httpx.AsyncClient(timeout=self.timeout_s, transport=self.transport) as client:
             for model in self.models:
                 body = {"model": model, "messages": messages, "max_tokens": self.max_tokens,
-                        "temperature": self.temperature}
+                        "temperature": self.temperature, "usage": {"include": True}}
                 if tools:  # the AI scanner asks for a plain JSON answer, without tools
                     body.update(tools=tools, tool_choice="auto")
                 try:
@@ -85,6 +86,7 @@ class OpenRouterChat:
                         raise LLMError(f"{r.status_code}: {str(data.get('error', data))[:300]}")
                     msg = data["choices"][0]["message"]
                     usage = data.get("usage") or {}
+                    self.usage.append(usage)
                     logger.info("assistant: {} answered ({} in / {} out tokens)", data.get("model", model),
                                 usage.get("prompt_tokens"), usage.get("completion_tokens"))
                     return msg, data.get("model", model)

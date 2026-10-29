@@ -131,11 +131,12 @@ def test_research_risk_never_binds_account_limits(risk_cfg_complete):
     assert r.symbol("XAUUSD").max_spread_points == 1e9
 
 
-def test_backtester_refuses_unsimulated_management(setup):
+def test_backtester_simulates_management(setup):
+    """Break-even / trailing is simulated now (tests/test_management.py), so a config with it is accepted."""
     spec, _, risk = setup
-    with_trailing = cfg(management={"breakeven_at_r": 1.0})
-    with pytest.raises(ValueError, match="not simulated"):
-        Backtester(QuietRange(), with_trailing, risk, {"EURUSD": spec}, CostModel(), 10_000)
+    with_trailing = cfg(management={"breakeven_at_r": 1.0, "trail_atr_mult": 2.0, "trail_after_r": 1.5})
+    bt = Backtester(QuietRange(), with_trailing, risk, {"EURUSD": spec}, CostModel(), 10_000)
+    assert bt._mgmt["EURUSD"][0].trail_after_r == 1.5
 
 
 def test_fast_path_equals_slow_path(client, broker, risk_cfg):

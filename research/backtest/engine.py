@@ -5,6 +5,11 @@ rules (bot/fills.py) as the live bot. Entries fill at the bar close on the real 
 data; SL/TP are resolved inside M1 bars when given (else inside the M5 bar), SL first when both are touched;
 time exits happen at the close of the bar that ends the window.
 
+Open-trade management (break-even / trailing, FR-13) moves the stop after each fine bar with the same
+bot.fills.managed_sl as the live bot and the paper tracker: the stop is checked first, then moved using the bar's
+closing price and the strategy-timeframe ATR of the last closed bar. Each trade also records how far it went for
+and against it (mfe_r / mae_r, in R of the initial stop).
+
 Speed: only bars the strategy wants (its window) are visited, indicators are precomputed once
 (strategy.prepare), and each trade's exit is simulated when it opens. That is equivalent to bar-by-bar
 replay because an exit never depends on other positions: account limits only block NEW entries (as live,
@@ -24,7 +29,8 @@ import pandas as pd
 from bot.analytics.metrics import summarize
 from bot.config import RiskConfig, StrategyConfig
 from bot.domain import Side, Signal, SymbolSpec, Tick, Timeframe
-from bot.fills import r_multiple, resolve_bar_exit
+from bot.fills import exit_label, managed_sl, r_multiple, resolve_bar_exit
+from bot.indicators import atr
 from bot.risk import MAX_TRADES_PER_SYMBOL_PER_DAY, AccountState, NewsCalendar, Verdict, check_entry, spread_points
 from bot.strategies.base import MarketData, Strategy
 from research.backtest.costs import CostModel
@@ -47,6 +53,8 @@ class _Open:
     exit_time: datetime
     exit_price: float
     exit_reason: str
+    mfe_r: float = 0.0
+    mae_r: float = 0.0
 
 
 @dataclass
@@ -60,6 +68,7 @@ class BacktestResult:
 
 TRADE_COLUMNS = ["symbol", "side", "open_time", "close_time", "open_price", "close_price", "sl", "tp", "volume",
                  "profit", "commission", "swap", "r_multiple", "close_reason", "spread_at_entry", "signal_reason"]
+EXCURSION_COLUMNS = ["mfe_r", "mae_r"]  # best / worst point each trade reached, in R (not in the lab cache)
 
 
 class Backtester:
@@ -73,12 +82,13 @@ class Backtester:
         self.starting_equity, self.news = starting_equity, news
         self.halt_on_force_off = halt_on_force_off  # live bot goes Off; research usually resumes next day
         self.tf = timedelta(seconds=Timeframe(strat_cfg.timeframe).seconds)
+        self._atr_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         params_for = getattr(strat_cfg, "params_for", None)  # the book's teaching configs have no parameters
-        for s in strat_cfg.symbols if params_for else ():  # break-even/trailing is live-only: a backtest would lie
+        self._mgmt = {}
+        for s in strat_cfg.symbols if params_for else ():
             mgmt = getattr(params_for(s), "management", None)
             if mgmt is not None and (mgmt.breakeven_at_r is not None or mgmt.trail_atr_mult is not None):
-                raise ValueError(f"{strat_cfg.name} {s}: break-even/trailing (management) is not simulated by the "
-                                 "backtester or the paper tracker; leave it unset for research")
+                self._mgmt[s] = (mgmt, getattr(params_for(s), "atr_period", 14))
 
     def costs(self, symbol: str) -> CostModel:
         """Per-symbol cost model (slippage in points means very different money on EURUSD and BTCUSD)."""
@@ -97,8 +107,10 @@ class Backtester:
             return mask_fn(index, self.cfg, sym)
         return np.array([self.strategy.wants(t.to_pydatetime(), self.cfg, sym) for t in index])
 
-    def _simulate_exit(self, sym: str, sd: SymbolData, sig: Signal, open_time: datetime) -> tuple[datetime, float, str]:
-        """Walk forward from the fill until SL/TP (fine bars) or the time exit."""
+    def _simulate_exit(self, sym: str, sd: SymbolData, sig: Signal, open_time: datetime,
+                       entry: float | None = None) -> tuple[datetime, float, str, float, float]:
+        """Walk forward from the fill until SL/TP (fine bars) or the time exit, managing the stop (break-even /
+        trailing) after each fine bar. Returns (time, price, reason, mfe_r, mae_r)."""
         spec, costs = self.specs[sym], self.costs(sym)
         fine = sd.m1 if sd.m1 is not None else sd.bars
         fine_step = timedelta(minutes=1) if sd.m1 is not None else self.tf
@@ -106,23 +118,50 @@ class Backtester:
         i0 = fine.index.searchsorted(pd.Timestamp(open_time))
         i1 = fine.index.searchsorted(pd.Timestamp(stop))
         seg = fine.iloc[i0:i1]
-        opens, highs, lows, spreads = (seg[c].to_numpy(dtype=float) for c in ("open", "high", "low", "spread"))
+        opens, highs, lows, closes, spreads = (seg[c].to_numpy(dtype=float)
+                                               for c in ("open", "high", "low", "close", "spread"))
+        side, entry = sig.side, sig.entry if entry is None else entry
+        risk = abs(entry - sig.sl) or float("nan")
+        mgmt = self._mgmt.get(sym)
+        atr_t = atr_v = seg_end = None
+        if mgmt is not None:  # ATR of the strategy timeframe, known at each bar's close (int64 ns, UTC)
+            if sym not in self._atr_cache:
+                # the same unit for both: the exports mix datetime64[ms] (M1) and [us] (resampled bars)
+                self._atr_cache[sym] = ((sd.bars.index + self.tf).as_unit("ns").asi8,
+                                        atr(sd.bars, mgmt[1]).to_numpy(float))
+            atr_t, atr_v = self._atr_cache[sym]
+            seg_end = seg.index.as_unit("ns").asi8 + int(fine_step.total_seconds() * 1e9)
+        sl, mfe, mae = sig.sl, 0.0, 0.0
         for k, ts in enumerate(seg.index):
             spr = costs.spread_price(spreads[k], spec, ts.to_pydatetime())
-            hit = resolve_bar_exit(sig.side, sig.sl, sig.tp, highs[k], lows[k], spr, open_bid=opens[k])
+            hit = resolve_bar_exit(side, sl, sig.tp, highs[k], lows[k], spr, open_bid=opens[k])
+            fav = (highs[k] - entry) if side is Side.BUY else (entry - (lows[k] + spr))
+            adv = (entry - lows[k]) if side is Side.BUY else ((highs[k] + spr) - entry)
+            mfe, mae = max(mfe, fav / risk), max(mae, adv / risk)
             if hit:
-                slip = costs.slippage_points * spec.point * (hit.reason == "sl")
+                reason = hit.reason if hit.reason == "tp" else exit_label(side, entry, sig.sl, sl)
+                slip = costs.slippage_points * spec.point * (reason != "tp")
                 when = ts.to_pydatetime() + fine_step - timedelta(seconds=1)
-                return when, spec.round_price(hit.price - sig.side.sign * slip), hit.reason
+                return when, spec.round_price(hit.price - side.sign * slip), reason, mfe, mae
+            if mgmt is not None:
+                m = mgmt[0]
+                j = int(np.searchsorted(atr_t, seg_end[k], side="right")) - 1
+                a = atr_v[j] if j >= 0 else float("nan")
+                trail = a * m.trail_atr_mult if m.trail_atr_mult is not None and a == a else None
+                price = closes[k] if side is Side.BUY else closes[k] + spr
+                new = managed_sl(side, entry, sig.sl, sl, price, m.breakeven_at_r, trail, m.trail_after_r)
+                if new is not None:
+                    sl = spec.round_price(new)
         if sig.expires_at is None:
             last, last_t = sd.bars.iloc[-1], sd.bars.index[-1].to_pydatetime() + self.tf
             t = self._tick(sym, float(last["close"]), float(last["spread"]), last_t)
-            return t.time, t.price_for(sig.side, closing=True), "end"
+            return t.time, t.price_for(side, closing=True), "end", mfe, mae
         # time exit at the close of the strategy bar that ends at expires_at (or the last bar before it)
         j = max(sd.bars.index.searchsorted(pd.Timestamp(sig.expires_at - self.tf), side="right") - 1, 0)
         t = self._tick(sym, float(sd.bars["close"].iat[j]), float(sd.bars["spread"].iat[j]), sig.expires_at)
         slip = costs.slippage_points * spec.point
-        return sig.expires_at, spec.round_price(t.price_for(sig.side, closing=True) - sig.side.sign * slip), "time"
+        return (sig.expires_at, spec.round_price(t.price_for(side, closing=True) - side.sign * slip), "time",
+                mfe, mae)
 
     def run(self, data: dict[str, SymbolData], start: datetime | None = None,
             end: datetime | None = None) -> BacktestResult:
@@ -174,7 +213,8 @@ class Backtester:
                              "commission": round(commission, 2), "swap": round(swap, 2),
                              "r_multiple": round(r_multiple(side, o.open_price, o.exit_price, o.signal.sl), 3),
                              "close_reason": o.exit_reason, "spread_at_entry": o.spread_pts,
-                             "signal_reason": o.signal.reason})
+                             "signal_reason": o.signal.reason, "mfe_r": round(o.mfe_r, 3),
+                             "mae_r": round(o.mae_r, 3)})
 
         for t, sym, i in cands:
             close_t = (t + self.tf).to_pydatetime()
@@ -214,15 +254,15 @@ class Backtester:
             sig = decision.signal
             slip = self.costs(sym).slippage_points * spec.point
             price = spec.round_price(tick.price_for(sig.side) + sig.side.sign * slip)
-            ex_time, ex_price, ex_reason = self._simulate_exit(sym, sd, sig, close_t)
+            ex_time, ex_price, ex_reason, mfe, mae = self._simulate_exit(sym, sd, sig, close_t, price)
             open_[sym] = _Open(sym, sig, risk.volume, close_t, price, spread_points(tick, spec), ex_time, ex_price,
-                               ex_reason)
+                               ex_reason, mfe, mae)
             heapq.heappush(exits, (ex_time, seq, sym))
             seq += 1
             trades_today[sym] += 1
 
         realize_until(datetime.max.replace(tzinfo=close_t.tzinfo) if cands else datetime.max)
-        trades = pd.DataFrame(rows, columns=TRADE_COLUMNS)
+        trades = pd.DataFrame(rows, columns=[*TRADE_COLUMNS, *EXCURSION_COLUMNS])
         result.trades = trades
         result.metrics = summarize(trades, self.starting_equity)
         return result

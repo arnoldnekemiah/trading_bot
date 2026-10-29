@@ -60,6 +60,7 @@ class AccountState:
     trades_today: dict[str, int] = field(default_factory=dict)
     bot_pnl_today: float | None = None  # the bot's net result today: trades closed today + floating on its positions
     bot_drawdown: float | None = None  # money below the peak of the bot's cumulative net result (incl. floating)
+    open_positions: list[tuple[str, str]] = field(default_factory=list)  # (symbol, side) of the bot's open trades
 
     @property
     def daily_loss_pct(self) -> float:
@@ -172,6 +173,26 @@ def entry_guards(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, 
     return None
 
 
+def currency_legs(symbol: str, side: str) -> dict[str, int]:
+    """+1 long / -1 short per currency of a trade: EURUSD sell = short EUR, long USD; XAUUSD buy = long XAU."""
+    base, quote = symbol[:3], symbol[3:6]
+    sign = 1 if side == "buy" else -1
+    return {base: sign, quote: -sign} if len(symbol) >= 6 else {symbol: sign}
+
+
+def exposure_block(symbol: str, side: str, open_positions: list[tuple[str, str]], cap: int | None) -> str | None:
+    """Why a new trade breaks the currency exposure cap, else None: `cap` open bot trades already hold one of its
+    currencies in the same direction (EURUSD sell + GBPUSD sell are both long USD)."""
+    if not cap:
+        return None
+    for cur, d in currency_legs(symbol, side).items():
+        same = [s for s, sd in open_positions if currency_legs(s, sd).get(cur) == d]
+        if len(same) >= cap:
+            return (f"{'long' if d > 0 else 'short'} {cur} already held by {', '.join(same)} "
+                    f"(max {cap} per currency direction)")
+    return None
+
+
 def check_entry(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, state: AccountState, now: datetime,
                 news: NewsCalendar | None = None, loss_per_lot: float | None = None,
                 atr_ratio: float | None = None) -> RiskDecision:
@@ -190,6 +211,9 @@ def check_entry(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, s
     guard = entry_guards(signal, spec, tick, cfg, now, news, state.trades_today.get(signal.symbol, 0), strict=True)
     if guard:
         return RiskDecision(Verdict.BLOCK, guard)
+    exposure = exposure_block(signal.symbol, signal.side.value, state.open_positions, cfg.max_same_currency_direction)
+    if exposure:
+        return RiskDecision(Verdict.BLOCK, exposure)
     risk_pct = effective_risk_pct(lim.risk_per_trade_pct, state.drawdown_pct, atr_ratio, cfg.adaptive)
     size = size_position(state.equity, risk_pct, signal.entry, signal.sl, spec, loss_per_lot)
     if size.volume <= 0:

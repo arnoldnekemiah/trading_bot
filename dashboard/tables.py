@@ -146,7 +146,8 @@ def strategy_monitor(state: dict, configs: dict[str, list[str]]) -> pd.DataFrame
 
 
 AI_RESULT_TONE = (("traded", "green"), ("sent for", "blue"), ("not traded", "red"), ("idea refused", "orange"),
-                  ("error", "red"), ("no trade", "gray"), ("skipped", "gray"))
+                  ("paper", "violet"), ("not tracked", "orange"), ("error", "red"), ("no trade", "gray"),
+                  ("skipped", "gray"))
 
 
 def ai_result_tone(text: str) -> str:

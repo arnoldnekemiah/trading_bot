@@ -131,10 +131,20 @@ scripts/status.sh
 5. **Choose the mode** on the dashboard Live page (http://127.0.0.1:8501, user `owner`) or in Telegram, and
    switch the **AI scanner** on with `/ai on` if you want it (demo account only; off again after every restart).
    Every hour, 2 minutes past, it reads each open market's chart (London/New York hours; BTC 07:00-21:00 UTC) and
-   picks its best trade (graded strong/moderate/weak, stop 0.5-4 x ATR(H1), reward:risk >= 1.2): in Auto the bot
-   trades it by itself, in Approve it comes with Yes/No. It skips a pair that has a position or a trade today, is
-   near high-impact news, has a wide spread, or where a tested strategy signals now. `/ai` shows the last scan.
-   These trades are the strategy `ai_chart` on the Analytics page. Modes:
+   picks its best trade (graded strong/moderate/weak, stop 0.5-4 x ATR(H1), reward:risk >= 1.2). Its discipline
+   (since 28 Oct, when one scan opened three correlated trades):
+   - at most one idea is acted on per scan, the best by grade, and never more than 2 AI trades open;
+   - in Auto it trades by itself only moderate/strong ideas on XAUUSD, BTCUSD and USDJPY: in the AI replay
+     (`docs/ai-replay-report.md`) its rule-passing ideas won there and lost on EURUSD/GBPUSD; weak ideas ask Yes/No;
+   - the idea must go with the H1 trend and not against the H4 trend, and must not double a currency bet an open
+     bot trade already holds;
+   - no AI entries from 2 h before high-impact news on the pair's currencies;
+   - every idea it does not take is tracked as a paper trade (Analytics: paper, `ai_chart`), so you can see whether
+     its ideas really have an edge.
+
+   In Approve every acted-on idea comes with Yes/No. It skips a pair that has a position or a trade today, has a
+   wide spread, or where a tested strategy signals now. `/ai` and the dashboard show the last scan. These trades are
+   the strategy `ai_chart` on the Analytics page. Modes:
    - `/watch`: analyses every closed candle and records paper trades, sends no orders. Run this first for a few
      sessions and compare on the **Backtest vs live** page.
    - `/approve`: every signal arrives on Telegram and the Live page with Yes/No buttons and a 5-minute window
@@ -401,6 +411,18 @@ Engines compared by the lab (all share the live bot's sizing, risk guards and ex
   (a newly enabled symbol needs a max spread, your value; `--from-yaml` copies the lab's overrides).
 - News: the live bot uses Forex Factory's weekly calendar and archives every week it fetches to
   `research/data/news/forexfactory.csv`, which future backtests can use.
+- Refine lab (`.venv/bin/python -u -m research.refine --workers 12`, about an hour): tests trade management
+  (break-even / trailing, `management.*` on every engine, simulated identically in backtests, paper trades and
+  live) and the bigger-trend filter (`htf_trend: h1 | h4`) on the profiles' settings, adopts a variant only by its
+  fixed rule (sum R and PF up, >= 60% of settings better, every year better, drawdown at most 20% worse), measures
+  the currency exposure cap on the portfolio and rewrites `config/profiles/*.yaml` (previous kept as `*_v1.yaml`).
+  Report: `docs/refine-report.md`. Apply with `scripts/set_profile.py active`.
+- AI replay (`.venv/bin/python -u -m research.ai_replay --n 400 --max-usd 10`): the scanner's model, prompt and
+  chart on 400 past moments (dates hidden from the model), each idea traded with the live exits and compared with
+  its mirror trade; stops at the spending cap; continues where it stopped when run again. Report:
+  `docs/ai-replay-report.md`.
+- Currency exposure cap: `max_same_currency_direction` in the risk config (Settings; null = off). EURUSD sell +
+  GBPUSD sell are both long USD: with 1, the second is refused.
 - `research.run_backtest --synthetic --risk-pct 1.0` is a plumbing check on synthetic data (numbers mean nothing).
 
 ## Try everything without MT5

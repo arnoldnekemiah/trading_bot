@@ -155,7 +155,10 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 
 - FR-11 Send market orders with SL and TP; magic number per strategy; comment carries signal ID.
 - FR-12 Handle requotes and rejections with bounded retries; log every MT5 return code.
-- FR-13 Break-even and trailing stop rules per strategy; Close all.
+- FR-13 Break-even and trailing stop rules per strategy (`management`: `breakeven_at_r`, `trail_atr_mult`,
+  `trail_after_r`) on every engine, applied identically live, in paper trades and in backtests
+  (`bot/fills.managed_sl`: the stop is checked first, then moved after each M1 bar; it only moves in the trade's
+  favour; R is measured against the initial stop; exits `be` / `trail`); Close all.
 
 **Data layer (PostgreSQL + Redis)**
 
@@ -243,9 +246,16 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   FR-33 (one retry with the failed check). Auto on a demo account: `AI_TRADE auto=true`, which the bot accepts only
   with the scanner on, mode Auto and a demo account, then trades with the normal risk check, sizing, SL/TP and the
   8 h time exit. Approve: the idea comes with Yes/No (expires after 15 min); Yes sends `AI_TRADE` as the owner.
-  Skipped without a model call: a bot position open on it, a trade on it today, all open-trade slots used, the news
-  blackout on or within 15 min of starting, spread above its cap, an idea on it waiting for Yes/No, or a tested
-  strategy signalling on it now. `/ai` shows the last scan per instrument.
+  Skipped without a model call: a bot position open on it, a trade on it today, all open-trade slots used, a
+  high-impact event on its currencies within 2 h ahead (or just released), spread above its cap, an idea on it
+  waiting for Yes/No, or a tested strategy signalling on it now. Discipline (after 28 Oct 2026, when one scan opened
+  three correlated trades): all ideas are collected first and at most one is acted on per scan, the best by grade;
+  in Auto only strong/moderate ideas on the pairs where the AI replay found its rule-passing ideas profitable
+  (`AUTO_SYMBOLS`: XAUUSD, BTCUSD, USDJPY) trade by themselves (weak ones ask Yes/No; other pairs are paper-tracked)
+  and never beyond 2 open AI trades (also refused by the bot); an idea against the H1 trend or the H4 trend, or betting a currency direction an open
+  bot trade already holds, is not traded. Every idea not acted on becomes a paper trade (`AI_PAPER`, strategy
+  `ai_chart`, kind paper) so the AI's ideas are measured without risk. `/ai` and the dashboard show the last scan
+  per instrument (stored on the bus).
 - FR-37 Strategy profiles: named sets of strategy/instrument settings in `config/profiles/<name>.yaml`, written by
   `research/profiles.py` from the lab results and applied with `scripts/set_profile.py NAME` (a new config version
   per strategy with the evidence in the comment; strategies not named get no instruments; all checked before any is
@@ -253,6 +263,15 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   instrument, the most active grid setting that lost nothing over the whole history and nothing in the holdout year
   with at least 0.5 trades a week (about 3.6 trades a weekday with one trade per instrument per day, roughly
   break-even; an in-sample choice, not an independent test).
+- FR-38 Result improvements, decided by evidence: (a) `research/refine.py` backtests the profiles' settings with
+  trade management (FR-13) and a bigger-trend filter (`htf_trend: none | h1 | h4`: trade only in the direction of
+  the last closed H1/H4 bar against its EMA(50), no look-ahead) and adopts a variant only by a rule fixed before the
+  run (sum R and PF up, >= 60% of settings better, every calendar year better, max drawdown at most 20% worse), then
+  rewrites the profiles (previous kept as `*_v1.yaml`); report `docs/refine-report.md`. (b) `research/ai_replay.py`
+  replays the AI scanner (same model, prompt, chart, checks) on past moments with the dates hidden from the model,
+  trades each idea with the live exits and compares it with its mirror trade; capped spend; report
+  `docs/ai-replay-report.md`. (c) Currency exposure cap `max_same_currency_direction` in the risk config (owner's
+  value, null = off): no new entry while that many open bot trades hold the same currency in the same direction.
 
 ## Non-functional requirements
 

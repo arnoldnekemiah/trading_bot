@@ -18,7 +18,7 @@ from bot.config import SessionBreakoutParams, StrategyConfig
 from bot.domain import Side, Signal, Timeframe
 from bot.indicators import atr
 from bot.strategies.base import Decision, MarketData
-from bot.strategies.structure import clock_minutes, ema, minutes
+from bot.strategies.structure import clock_minutes, ema, htf_bars, htf_block, htf_trend, minutes
 
 
 class SessionBreakout:
@@ -42,7 +42,7 @@ class SessionBreakout:
         p = self.params(config, symbol)
         per_day = 86400 // Timeframe(config.timeframe).seconds
         warm = 3 * p.ema_period if p.trend_filter == "ema" else 5 * p.atr_period
-        return 2 * per_day + warm
+        return 2 * per_day + max(warm, htf_bars(p.htf_trend, self._tf(config)))
 
     def _entry_mask(self, close_mod: np.ndarray | int, p: SessionBreakoutParams):
         """Closed bars ending in (range_end, entry_end]: the bar ending exactly at range_end is part of the range."""
@@ -64,6 +64,7 @@ class SessionBreakout:
         f = pd.DataFrame(index=bars.index)
         f["atr"] = atr(bars, p.atr_period)
         f["ema"] = ema(bars["close"], p.ema_period)
+        f["htf"] = htf_trend(bars, p.htf_trend, self._tf(config))
         return f
 
     def generate_signal(self, data: MarketData, config: StrategyConfig) -> Signal | None:
@@ -121,7 +122,8 @@ class SessionBreakout:
     def context(self, bars: pd.DataFrame, features: pd.DataFrame) -> dict:
         return {"index": bars.index, "h": bars["high"].to_numpy(float), "l": bars["low"].to_numpy(float),
                 "c": bars["close"].to_numpy(float), "atr": features["atr"].to_numpy(float),
-                "ema": features["ema"].to_numpy(float)}
+                "ema": features["ema"].to_numpy(float),
+                "htf": features["htf"].to_numpy(float) if "htf" in features else np.zeros(len(bars))}
 
     def evaluate(self, data: MarketData, config: StrategyConfig) -> Decision:
         """Live path: decide on the last closed bar of `data.bars`."""
@@ -176,6 +178,9 @@ class SessionBreakout:
                 return Decision(None, "EMA warming up")
             if (side is Side.BUY and c[i] <= e) or (side is Side.SELL and c[i] >= e):
                 return Decision(None, "against the EMA trend")
+        why = htf_block(p.htf_trend, side.sign, x["htf"][i])
+        if why:
+            return Decision(None, why)
         if side is Side.BUY:
             entry = tick.ask
             sl = {"range_mid": mid, "range_opposite": rl, "atr": entry - p.sl_atr_mult * av}[p.sl]

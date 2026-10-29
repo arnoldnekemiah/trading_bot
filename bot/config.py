@@ -162,6 +162,9 @@ class RiskConfig(BaseModel):
     # The drawdown limit measures from the equity peak since this ISO-8601 instant (UTC). The owner sets it after a
     # demo balance reset or deposit, so an old, higher peak cannot keep the bot in Off. Null = all-time peak.
     drawdown_peak_since: str | None = None
+    # Currency exposure cap (owner's choice, null = off): no new entry when this many open bot trades already hold
+    # the same currency in the same direction (EURUSD sell + GBPUSD sell are both long USD).
+    max_same_currency_direction: int | None = Field(None, ge=1)
     news: NewsGuard = NewsGuard()
     weekend: WeekendGuard = WeekendGuard()
     adaptive: AdaptiveRisk = AdaptiveRisk()
@@ -229,10 +232,16 @@ class ExitRules(BaseModel):
 
 
 class Management(BaseModel):
+    """Open-trade management (FR-13), the same live, in paper trades and in backtests: move the stop to the entry
+    once the trade is breakeven_at_r R in profit; trail it trail_atr_mult x ATR (strategy timeframe) behind the
+    price, starting once the trade is trail_after_r R in profit (at once when null). The stop only ever moves in
+    the trade's favour; R is always measured against the initial stop."""
+
     model_config = ConfigDict(extra="forbid")
 
     breakeven_at_r: float | None = Field(None, gt=0)
     trail_atr_mult: float | None = Field(None, gt=0)
+    trail_after_r: float | None = Field(None, gt=0)
 
 
 class QuietRangeParams(BaseModel):
@@ -285,6 +294,10 @@ class SessionWindow(BaseModel):
         return validate_tz(v)
 
 
+# Bigger-trend filter: trade only in the direction of the last CLOSED H1 / H4 bar against its EMA(50).
+HtfTrend = Literal["none", "h1", "h4"]
+
+
 class TradeExit(BaseModel):
     """Exits shared by the price-action engines: TP as an R multiple, time stop, no swap by default."""
 
@@ -323,8 +336,10 @@ class ZoneParams(BaseModel):
     confirm: Literal["touch", "rejection"] = "touch"  # enter on the touch, or only when price closes back out
     trend_filter: Literal["none", "ema"] = "ema"
     ema_period: int = Field(200, ge=5)
+    htf_trend: HtfTrend = "none"
     session: SessionWindow = SessionWindow()
     exit: TradeExit = TradeExit()
+    management: Management = Management()
 
 
 class SessionBreakoutParams(BaseModel):
@@ -345,6 +360,8 @@ class SessionBreakoutParams(BaseModel):
     rr: float = Field(1.5, gt=0)
     trend_filter: Literal["none", "ema"] = "none"
     ema_period: int = Field(200, ge=5)
+    htf_trend: HtfTrend = "none"
+    management: Management = Management()
 
     @field_validator("range_start_utc", "range_end_utc", "entry_end_utc", "exit_utc")
     @classmethod
@@ -393,8 +410,10 @@ class VolumeProfileParams(BaseModel):
     retest_atr: float = Field(0.3, ge=0)  # breakout: the pullback comes within this many ATR of the broken edge
     max_setup_bars: int = Field(32, ge=3)  # breakout: break -> retest -> new high within this many candles
     poc_trend: Literal["none", "sequence"] = "none"  # sequence: rising POCs longs only, falling shorts only
+    htf_trend: HtfTrend = "none"
     session: SessionWindow = SessionWindow()
     exit: TradeExit = TradeExit()
+    management: Management = Management()
 
     @field_validator("profile_start_utc", "profile_end_utc")
     @classmethod

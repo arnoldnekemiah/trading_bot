@@ -1,4 +1,5 @@
-"""SL/TP exit resolution shared by the backtester, the paper tracker and the mock broker.
+"""SL/TP exit resolution and open-trade management shared by the backtester, the paper tracker, the mock broker and
+the live bot (managed_sl).
 
 Bars carry bid prices (MT5 convention). Buys exit at bid, sells at ask = bid + spread.
 When SL and TP are both inside one bar we assume SL first (conservative).
@@ -66,3 +67,32 @@ def r_multiple(side: Side, entry: float, exit_price: float, initial_sl: float) -
     if risk == 0:
         return 0.0
     return (exit_price - entry) * side.sign / risk
+
+
+def managed_sl(side: Side, entry: float, initial_sl: float, current_sl: float, price: float,
+               breakeven_at_r: float | None, trail_distance: float | None,
+               trail_after_r: float | None = None) -> float | None:
+    """New SL for break-even / trailing rules (FR-13), only ever moving in the trade's favour; else None.
+    `price` is the closing price (bid for a buy, ask for a sell); trailing starts once the trade is trail_after_r R
+    in profit (at once when None). Shared by the live bot, the paper tracker and the backtester."""
+    risk = abs(entry - initial_sl)
+    if risk <= 0:
+        return None
+    profit_r = (price - entry) * side.sign / risk
+    candidates = []
+    if breakeven_at_r is not None and profit_r >= breakeven_at_r:
+        candidates.append(entry)
+    if trail_distance is not None and (trail_after_r is None or profit_r >= trail_after_r):
+        candidates.append(price - side.sign * trail_distance)
+    if not candidates:
+        return None
+    best = max(candidates) if side is Side.BUY else min(candidates)
+    improves = best > current_sl if side is Side.BUY else best < current_sl
+    return best if improves else None
+
+
+def exit_label(side: Side, entry: float, initial_sl: float, sl: float) -> str:
+    """Why a stop-out happened: the original stop ("sl"), the stop moved to the entry ("be") or a trailed stop."""
+    if sl == initial_sl:
+        return "sl"
+    return "be" if sl == entry else "trail"

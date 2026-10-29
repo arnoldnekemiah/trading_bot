@@ -25,7 +25,16 @@ from bot.config import StrategyConfig, ZoneParams
 from bot.domain import Side, Signal, Timeframe
 from bot.indicators import atr
 from bot.strategies.base import Decision, MarketData
-from bot.strategies.structure import clock_minutes, confirmed_swings, ema, exit_time, in_window
+from bot.strategies.structure import (
+    clock_minutes,
+    confirmed_swings,
+    ema,
+    exit_time,
+    htf_bars,
+    htf_block,
+    htf_trend,
+    in_window,
+)
 
 OB_LOOKBACK = 5  # how far back from the impulse to look for the opposite candle
 
@@ -59,7 +68,7 @@ class _ZoneStrategy:
     def history_bars(self, config: StrategyConfig, symbol: str) -> int:
         p = self.params(config, symbol)
         warm = 3 * p.ema_period if p.trend_filter == "ema" else 0
-        return p.lookback_bars + max(warm, 5 * p.atr_period) + 10
+        return p.lookback_bars + max(warm, 5 * p.atr_period, htf_bars(p.htf_trend, self._tf(config))) + 10
 
     def wants(self, bar_open: datetime, config: StrategyConfig, symbol: str) -> bool:
         p = self.params(config, symbol)
@@ -76,6 +85,7 @@ class _ZoneStrategy:
         f = pd.DataFrame(index=bars.index)
         f["atr"] = atr(bars, p.atr_period)
         f["ema"] = ema(bars["close"], p.ema_period)
+        f["htf"] = htf_trend(bars, p.htf_trend, self._tf(config))
         sh, sl = confirmed_swings(bars["high"].to_numpy(float), bars["low"].to_numpy(float), p.swing_len)
         f["swing_high"], f["swing_low"] = sh, sl
         o, c = bars["open"].to_numpy(float), bars["close"].to_numpy(float)
@@ -100,7 +110,8 @@ class _ZoneStrategy:
         return {"index": bars.index, "o": o, "h": h, "l": lo_, "c": c, "body": c - o, "range": h - lo_,
                 "atr": features["atr"].to_numpy(float), "ema": features["ema"].to_numpy(float),
                 "sh": features["swing_high"].to_numpy(float), "sl": features["swing_low"].to_numpy(float),
-                "impulse": features["impulse"].to_numpy(bool)}
+                "impulse": features["impulse"].to_numpy(bool),
+                "htf": features["htf"].to_numpy(float) if "htf" in features else np.zeros(len(bars))}
 
     def evaluate(self, data: MarketData, config: StrategyConfig) -> Decision:
         """Live path: decide on the last closed bar of `data.bars`."""
@@ -149,6 +160,9 @@ class _ZoneStrategy:
                 return Decision(None, "EMA warming up")
             if (z.side is Side.BUY and c[i] <= e) or (z.side is Side.SELL and c[i] >= e):
                 return Decision(None, "against the EMA trend")
+        why = htf_block(p.htf_trend, z.side.sign, x["htf"][i])
+        if why:
+            return Decision(None, why)
 
         buf = p.exit.sl_buffer_atr * a[i]
         if z.side is Side.BUY:

@@ -38,6 +38,41 @@ def ema(close: pd.Series, period: int) -> pd.Series:
     return close.ewm(span=period, adjust=False, min_periods=period).mean()
 
 
+HTF_RULE = {"h1": "1h", "h4": "4h"}
+HTF_PERIOD = 50
+
+
+def htf_trend(bars: pd.DataFrame, rule: str, bar_tf: timedelta, period: int = HTF_PERIOD) -> np.ndarray:
+    """Bigger-trend filter: +1 / -1 when the close of the last CLOSED higher-timeframe bar (H1 / H4, resampled from
+    `bars`) is above / below its EMA(period); 0 while warming up. A bar sees only higher-timeframe bars that closed
+    by its own close, so the value at t never uses later data."""
+    if rule == "none" or len(bars) == 0:
+        return np.zeros(len(bars))
+    freq = HTF_RULE[rule]
+    htf = bars["close"].resample(freq, label="left", closed="left").last().dropna()
+    d = np.sign(htf - ema(htf, period))
+    known = pd.Series(d.to_numpy(float), index=htf.index + pd.Timedelta(freq))  # known when the HTF bar closes
+    close_t = bars.index + pd.Timedelta(bar_tf)
+    out = known.reindex(known.index.union(close_t)).ffill().reindex(close_t)
+    return np.nan_to_num(out.to_numpy(float), nan=0.0)
+
+
+def htf_bars(rule: str, bar_tf: timedelta, period: int = HTF_PERIOD) -> int:
+    """Strategy bars needed to warm the higher-timeframe EMA up (3 x its period)."""
+    if rule == "none":
+        return 0
+    return int(3 * period * pd.Timedelta(HTF_RULE[rule]) / pd.Timedelta(bar_tf))
+
+
+def htf_block(rule: str, side_sign: int, value: float) -> str | None:
+    """Why a signal is skipped by the bigger-trend filter, else None."""
+    if rule == "none":
+        return None
+    if value == 0:
+        return f"{rule.upper()} trend warming up"
+    return None if value == side_sign else f"against the {rule.upper()} trend"
+
+
 def confirmed_swings(high: np.ndarray, low: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
     """Level of the most recent CONFIRMED swing high / low at each bar (NaN before the first).
 

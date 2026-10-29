@@ -16,6 +16,7 @@ from loguru import logger
 
 from bot import retcodes as rc
 from bot.domain import Filling, OrderAction, OrderRequest, OrderResult, Position, Side, Signal, SymbolSpec, Tick
+from bot.fills import managed_sl  # noqa: F401  (re-exported: the live manage loop and tests import it here)
 from bot.mt5_client import MT5Client
 
 STRATEGY_PREFIX = {"quiet_range": "qr"}
@@ -192,19 +193,3 @@ class OrderManager:
         return [(p, self.close(p, signal_id_from_comment(p.comment))) for p in positions]
 
 
-def managed_sl(side: Side, entry: float, initial_sl: float, current_sl: float, price: float,
-               breakeven_at_r: float | None, trail_distance: float | None) -> float | None:
-    """New SL for break-even / trailing rules (FR-13), only ever moving in the trade's favour; else None."""
-    risk = abs(entry - initial_sl)
-    if risk <= 0:
-        return None
-    candidates = []
-    if breakeven_at_r is not None and (price - entry) * side.sign / risk >= breakeven_at_r:
-        candidates.append(entry)
-    if trail_distance is not None:
-        candidates.append(price - side.sign * trail_distance)
-    if not candidates:
-        return None
-    best = max(candidates) if side is Side.BUY else min(candidates)
-    improves = best > current_sl if side is Side.BUY else best < current_sl
-    return best if improves else None

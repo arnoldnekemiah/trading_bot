@@ -35,6 +35,7 @@ AI_STRATEGY = "ai_chart"
 AI_MAGIC = 260198
 AI_MIN_STOP_ATR, AI_MAX_STOP_ATR, AI_MIN_RR = 0.5, 4.0, 1.2
 AI_MAX_HOLD_MINUTES = 8 * 60  # AI trades close after 8 h, and before the daily rollover
+AI_MAX_OPEN = 2  # the AI scanner never holds more AI trades than this at once (FR-36)
 
 
 def forex_open(now: datetime) -> bool:

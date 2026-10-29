@@ -58,6 +58,7 @@ class CommandType(StrEnum):
     AI_TRADE = "ai_trade"  # args: symbol, side, sl, tp, reasoning[, auto]: an AI chart idea the owner confirmed,
     # or (auto=true) one the AI scanner trades by itself: demo account, Auto, scanner switched on (FR-36)
     AI_AUTO = "ai_auto"  # args: enabled: the owner switches the AI scanner on/off (off at every boot)
+    AI_PAPER = "ai_paper"  # args: symbol, side, sl, tp, reasoning, why: an AI idea not traded, tracked as paper
     PING = "ping"
 
 

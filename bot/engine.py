@@ -23,6 +23,7 @@ from bot.adapters.base import AdapterError
 from bot.analysis import (
     AI_MAGIC,
     AI_MAX_HOLD_MINUTES,
+    AI_MAX_OPEN,
     AI_STRATEGY,
     ANALYSIS_TIMEFRAMES,
     check_ai_trade,
@@ -99,6 +100,7 @@ class Engine:
         self.modes = ModeController(bus, repo, precondition=self._mode_precondition)
         self.orders = OrderManager(client, record=repo.add_order, sleep=order_sleep)
         self.paper = PaperTracker(client, repo, bus)
+        self.paper.management = self._management
         self.candles = CandleTracker()
         self.t = Timers()
         self.risk_cfg: RiskConfig = load_risk_config(settings.config_dir)
@@ -390,7 +392,7 @@ class Engine:
         return AccountState(equity=acc.equity, day_start_equity=self._day_start_equity or acc.equity,
                             peak_equity=self._peak_equity or acc.equity, open_total=len(positions),
                             open_by_symbol=by_sym, trades_today=today, bot_pnl_today=pnl_today,
-                            bot_drawdown=drawdown)
+                            bot_drawdown=drawdown, open_positions=[(p.symbol, p.side.value) for p in positions])
 
     def bot_pnl(self, now: datetime, positions: list[Position]) -> tuple[float, float]:
         """(today's net result, drawdown in money) of the bot's OWN trades: closed live trades plus the floating
@@ -771,6 +773,10 @@ class Engine:
         if auto and not (self.ai_auto and self.modes.mode is Mode.AUTO and self._demo()):
             return False, ("AI idea not traded by itself: that needs the AI scanner on (/ai on), mode Auto and a "
                            "demo account; it needs your Yes otherwise")
+        if auto:
+            n_ai = sum(1 for p in self.client.positions({AI_MAGIC}) if p.magic == AI_MAGIC)
+            if n_ai >= AI_MAX_OPEN:
+                return False, f"AI idea not traded: {n_ai} AI trades already open (max {AI_MAX_OPEN})"
         try:
             side = Side(str(a.get("side", "")).lower())
             sl, tp = float(a["sl"]), float(a["tp"])
@@ -798,6 +804,31 @@ class Engine:
             return False, f"AI idea refused: {e}"
         m15 = closed_bars(self.client, symbol, "M15", 120, now)
         return self.take_signal(sig, actor, None, m15 if len(m15) else None)
+
+    def ai_paper(self, a: dict) -> tuple[bool, str]:
+        """AI_PAPER: an AI scanner idea that was not traded (lower-ranked, weak, against the trend, ...) becomes a
+        paper trade of strategy ai_chart, so the AI's ideas are measured without risk (FR-36). Any mode."""
+        symbol = str(a.get("symbol", "")).upper().replace("/", "").strip()
+        if not self.client.connected:
+            return False, "MT5 not connected"
+        try:
+            side = Side(str(a.get("side", "")).lower())
+            sl, tp = float(a["sl"]), float(a["tp"])
+            spec, tick = self.client.spec(symbol), self.client.tick(symbol)
+        except (KeyError, TypeError, ValueError, AdapterError) as e:
+            return False, f"bad AI paper request: {e}"
+        now = self.now()
+        entry = tick.price_for(side)
+        if (entry - sl) * side.sign <= 0 or (tp - entry) * side.sign <= 0:
+            return False, "AI paper idea: price already beyond its stop or target"
+        why = (f"AI chart idea (untested), paper ({str(a.get('why', 'not traded'))[:80]}): "
+               f"{str(a.get('reasoning', ''))[:240]}")
+        until = exit_time(now, AI_MAX_HOLD_MINUTES, True, self.risk_cfg.rollover_utc)
+        sig = Signal(AI_STRATEGY, symbol, side, spec.round_price(entry), spec.round_price(sl), spec.round_price(tp),
+                     why, now, until, 0, timeframe="H1", created_at=tick.time)
+        self.repo.add_signal(sig, self.modes.mode.value, "paper")
+        self.paper.open(sig, tick, spread_points(tick, spec), risk_version=self.risk_cfg.version)
+        return True, f"AI idea on {symbol} tracked as a paper trade"
 
     # ------------------------------------------------------------------ trade plan (zones being watched)
 
@@ -932,7 +963,7 @@ class Engine:
             cfg = self.strat_cfgs.get(self.magics.get(p.magic, ""))
             if cfg is None:
                 continue
-            mgmt = getattr(cfg.params_for(p.symbol), "management", None)  # zone/breakout engines have none
+            mgmt = getattr(cfg.params_for(p.symbol), "management", None)
             if mgmt is None or (mgmt.breakeven_at_r is None and mgmt.trail_atr_mult is None):
                 continue
             trail = None
@@ -941,11 +972,23 @@ class Engine:
                 trail = float(atr(bars).iloc[-1]) * mgmt.trail_atr_mult if len(bars) > 20 else None
             tick = self.client.tick(p.symbol)
             new_sl = managed_sl(p.side, p.price_open, t.initial_sl, p.sl, tick.price_for(p.side, closing=True),
-                                mgmt.breakeven_at_r, trail)
+                                mgmt.breakeven_at_r, trail, mgmt.trail_after_r)
             if new_sl is not None:
                 out = self.orders.modify(p, new_sl, p.tp, t.signal_id)
                 if out.ok:
                     self.repo.update_trade(t.id, sl=self.client.spec(p.symbol).round_price(new_sl))
+
+    def _management(self, strategy: str, symbol: str) -> tuple | None:
+        """(Management, ATR of the strategy timeframe) for paper trades of a strategy with break-even/trailing."""
+        cfg = self.strat_cfgs.get(strategy)
+        m = getattr(cfg.params_for(symbol), "management", None) if cfg is not None else None
+        if m is None or (m.breakeven_at_r is None and m.trail_atr_mult is None):
+            return None
+        a = None
+        if m.trail_atr_mult is not None:
+            bars = closed_bars(self.client, symbol, cfg.timeframe, 50, self.now())
+            a = float(atr(bars).iloc[-1]) if len(bars) > 20 else None
+        return m, a
 
     def close_position(self, p: Position, reason: str) -> bool:
         out = self.orders.close(p, signal_id_from_comment(p.comment))
@@ -1126,6 +1169,8 @@ class Engine:
             return self.ai_trade(a, cmd.actor)
         if cmd.type is CommandType.AI_AUTO:
             return self.set_ai_auto(bool(a.get("enabled")), cmd.actor, cmd.source)
+        if cmd.type is CommandType.AI_PAPER:
+            return self.ai_paper(a)
         if cmd.type is CommandType.PING:
             return True, "pong"
         return False, f"unknown command {cmd.type}"
