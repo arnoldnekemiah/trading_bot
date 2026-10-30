@@ -45,7 +45,11 @@ include = ["bot*", "db*", "api*", "dashboard*", "research*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
-filterwarnings = ["ignore::DeprecationWarning:streamlit.*"]
+filterwarnings = [
+    "ignore::DeprecationWarning:streamlit.*",
+    # starlette's TestClient prefers the httpx2 package; with plain httpx it warns. `pip install httpx2` removes this.
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated:UserWarning",
+]
 
 [tool.ruff]
 line-length = 120

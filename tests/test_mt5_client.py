@@ -81,3 +81,38 @@ def test_order_send_maps_symbols_both_ways(client, broker):
     (pos,) = client.positions({7})
     assert pos.symbol == "EURUSD"
     assert client.positions({8}) == []
+
+
+def test_positions_and_time_are_read_once_per_step_and_after_each_order(client, broker):
+    from bot.orders import OrderManager
+
+    t = client.tick("EURUSD")
+    broker.inject_position("EURUSDm", Side.BUY, 0.1, t.bid - 0.002, t.bid + 0.002, magic=7)
+    client.positions()
+    client.positions()
+    assert client.calls["positions_get"] == 2  # outside a step nothing is cached
+    client.begin_step()
+    (p,) = client.positions()
+    client.positions({7})
+    client.server_time()
+    client.server_time()
+    assert client.calls["positions_get"] == 3 and client.calls["server_time"] == 1
+    assert OrderManager(client, sleep=lambda s: None).close(p).ok
+    assert client.positions() == []  # an order_send clears the step's snapshot
+    assert client.calls["positions_get"] == 4
+    client.end_step()
+
+
+def test_call_summary_is_logged_each_minute(client, monkeypatch):
+    from loguru import logger
+
+    from bot import mt5_client as mod
+
+    lines = []
+    sink = logger.add(lambda m: lines.append(str(m)), level="INFO", format="{message}")
+    try:
+        monkeypatch.setattr(mod, "CALL_SUMMARY_S", 0.0)
+        client.server_time()
+    finally:
+        logger.remove(sink)
+    assert any(line.startswith("mt5 calls in the last") and "server_time 1 (p95" in line for line in lines)

@@ -138,14 +138,20 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 - FR-4 Strategy plug-in interface: `generate_signal(data, config) -> Signal | None` with side, entry, SL, TP and reason
   text.
 - FR-5 Mode controller (Off / Watch / Approve / Auto) read from Redis; boots in Off.
-- FR-6 Reconciler: every loop, compare MT5 positions with the database and fix or flag drift.
-- FR-7 Heartbeat to Redis every 5 s.
+- FR-6 Reconciler: every loop, compare MT5 positions with the database and fix or flag drift. A bot position whose
+  order result was lost (bridge timeout after the fill, journal write failed) is adopted from the signal named in its
+  order comment (status `unknown` until then); only positions it cannot match are "unexplained" and force Off.
+- FR-7 Heartbeat to Redis every 5 s. Optional dead-man's switch: `HEALTHCHECK_URL` is pinged every minute while the
+  loop, Redis and Postgres are healthy, so an outside service warns when the whole host is down.
 
 **Risk manager**
 
 - FR-8 Position size from % risk per trade and SL distance, using symbol tick value.
 - FR-9 Limits: max daily loss, max drawdown, max open trades (per symbol and total), max spread, news blackout, weekend
-  rule for forex, crypto swap check.
+  rule for forex, crypto swap check. The news calendar survives a failing feed (the archived week is read back at
+  start-up) and reports itself stale after 12 h without an answer: a warning to the owner, entries are not blocked
+  (owner decision 2026-10-30). A strategy that raises on 3 candles in a row is switched off for that pair; the other
+  pairs keep trading.
 - FR-10 Any breached limit blocks new orders and can force Off. The daily-loss and drawdown limits measure only the
   bot's own trades (closed live trades plus the floating result of its open positions; drawdown from the peak of
   their cumulative result since `drawdown_peak_since`), relative to equity: manual trades, deposits, withdrawals and
@@ -183,12 +189,15 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 - FR-21 Journal page: each trade on a price chart with entry, exit and the signal's reason.
 - FR-22 Settings page: edit strategy and risk parameters with validation; show diff against the current version before
   saving.
-- FR-23 Backtest vs live page: same metrics side by side, with drift flagged.
+- FR-23 Backtest vs live page: same metrics side by side, with drift flagged. Daily drift check per strategy/pair
+  (live and paper, last 90 days, against that pair's newest single-engine backtest, at least 20 trades): Telegram
+  lists the pairs outside `drift_tolerance` with a switch-off button; nothing is switched off automatically.
 
 **Alerts (Telegram)**
 
 - FR-24 Trade opened/closed, approval requests, mode changes, limit breaches, errors, daily summary; accepts the control
-  commands listed under Bot control.
+  commands listed under Bot control. Events are also kept in a capped Redis stream read with Telegram's own cursor
+  (nothing is lost while it restarts; stale ones are dropped); a command answered after its timeout is reported late.
 
 **Multi-account product (hosted for clients; plan approved 2026-10-24)**
 
@@ -279,16 +288,22 @@ The bot must fail safe: any failure leaves it in Off with positions protected by
 
 - **NFR-1 Fail safe:** every order carries SL and TP at the broker, so a crashed bot or sleeping Mac never leaves a
   position unprotected.
-- **NFR-2 Recovery:** on restart the bot boots in Off, reconciles with MT5 and reports what it found.
+- **NFR-2 Recovery:** on restart the bot boots in Off, reconciles with MT5 and reports what it found. When the owner's
+  last own choice was a trading mode (or the AI scanner on), Telegram offers a "Resume" button (valid 12 h); the tap is
+  the owner's mode change. Redis/Postgres outages: `infra_grace_seconds` in the risk config (default 0 = Off at once)
+  keeps the mode that long without new entries.
 - **NFR-3 Portability:** all host-specific values (MT5 path, DB URL, credentials) live in `.env`; moving to a Windows VPS
   requires no code change.
 - **NFR-4 Secrets:** MT5 password, Telegram token and JWT secret never committed; `.env` in `.gitignore`.
 - **NFR-5 Access:** dashboard and API bind to the VM only during development; login required even locally.
-- **NFR-6 Logging:** structured logs (`loguru`, JSON) rotated daily; every MT5 call and return code logged.
+- **NFR-6 Logging:** structured logs (`loguru`, JSON) rotated daily and at 200 MB; every MT5 call and return code
+  logged at DEBUG, with a per-minute INFO summary (calls and p95 latency per MT5 call).
 - **NFR-7 Testing:** unit tests for risk sizing, signal logic and order handling; a mock MT5 client so tests run without
   a terminal.
 - **NFR-8 Time:** all timestamps stored in UTC; dashboard shows Kampala time (UTC+3) and broker server time.
-- **NFR-9 Performance:** strategy evaluation and order send within 2 s of candle close on M5 and higher.
+- **NFR-9 Performance:** strategy evaluation and order send within 2 s of candle close on M5 and higher. The loop reads
+  positions and server time once per step and bars only when a candle can have closed (an idle step: 5-6 MT5 calls,
+  guarded by a test).
 - **NFR-10 Reproducibility:** each trade records the strategy config version that produced it.
 
 ## Workplan
@@ -350,14 +365,21 @@ and the bridge uses plain rpyc because mt5linux 1.x became a container runtime).
 
 ## Open decisions
 
-These must be answered before the MVP plan is final.
+Decided (kept here with the date, details in README):
 
-- [ ] Goal: trade it ourselves, sell it like Forex Fury, or both?
-- [ ] MVP symbols: which 2–3 forex majors plus BTCUSD?
-- [ ] Exness account type: Standard, Raw Spread or Zero (spread vs commission changes the strategy's economics).
-- [ ] Risk limits: risk per trade, max daily loss, max drawdown before the bot switches Off.
+- [x] Goal (2026-10-24): trade it ourselves first, then a hosted multi-client product (Phase 10, demo testers first).
+- [x] Symbols (2026-10-28): XAUUSD, GBPUSD, EURUSD, USDJPY and BTCUSD; the research lab decides each pair's engine.
+- [x] Exness account type: Standard (the research data and spread caps are Standard).
+- [x] Risk limits (2026-10-18): 0.5% per trade, 2% daily loss, 10% max drawdown (bot trades only), 1 trade per
+  symbol, 4 in total.
+- [x] Bridge: plain rpyc to Windows Python inside MT5's Wine on the Mac; `MT5_BRIDGE=native` on a Windows VPS.
+- [x] News calendar: Forex Factory weekly feed (unofficial, archived) plus `config/news.csv`; a stale feed warns, it
+  does not block (2026-10-30).
+- [x] Telegram alerts go to the owner's chat; with the Mac off the bot is down and positions keep their broker-side
+  SL/TP; the optional `HEALTHCHECK_URL` dead-man's switch warns from outside (2026-10-30); always-on hosting:
+  `docs/deploy-contabo.md`.
+- [x] Code: the owner with Claude Code.
+
+Still open:
+
 - [ ] Success criteria: confirm or change the targets under Goals and scope.
-- [ ] Bridge: Wine Python (mt5linux) or the EA file bridge, decided by the Phase 2 test; Parallels VM only if both fail.
-- [ ] News calendar source for the blackout filter (free or paid API).
-- [ ] Who receives Telegram alerts and what happens if the Mac is off during a trading window.
-- [ ] Who writes and maintains the code: the owner with Claude Code, a hired developer, or both.

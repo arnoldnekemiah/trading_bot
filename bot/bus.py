@@ -2,7 +2,10 @@
 
 - keys: mode (written only by the bot), heartbeat (FR-7), state snapshot, per-strategy/symbol switches,
   pending approvals (TTL = approval timeout);
-- channels: commands (API/Telegram -> bot), acks (bot -> sender), events (bot -> dashboard/Telegram).
+- channels: commands (API/Telegram -> bot), acks (bot -> sender), events (bot -> dashboard/Telegram);
+- every event except STATE is also appended to a capped stream that Telegram reads with its own cursor, so nothing
+  the bot says while Telegram restarts is lost; every ack is also kept as a key for 10 minutes, so a sender that
+  timed out can still learn what the bot did.
 
 Commands are fire-and-forget pub/sub on purpose: a command sent while the bot is down is lost, so a
 restarted bot can never pick up a stale "auto" and must boot in Off.
@@ -30,6 +33,8 @@ OWNER_ACCOUNT = 1
 CENTRAL_NS = "central"
 FEED_STREAM = "signals:published"
 FEED_MAXLEN = 10_000
+EVENT_STREAM_MAXLEN = 1_000
+ACK_TTL_S = 600
 
 # the owner namespace's names (kept for scripts and tests that address account 1 directly)
 MODE_KEY = "bot:mode"
@@ -124,6 +129,8 @@ class Bus:
                                                                          f"{ns}:approvals")
         self.cmd_channel, self.ack_channel, self.event_channel = (f"{ns}:commands", f"{ns}:acks", f"{ns}:events")
         self.feed_cursor_key = f"{ns}:feed_cursor"
+        self.event_stream = f"{ns}:events:log"
+        self.owner_choice_key = f"{ns}:owner_choice"
         self.ai_scan_key = f"{ns}:ai:last_scan"
 
     @classmethod
@@ -166,6 +173,15 @@ class Bus:
     def read_mode(self) -> Mode:
         raw = self.r.get(self.mode_key)
         return Mode(raw) if raw else Mode.OFF
+
+    def remember_owner_choice(self, **choice: Any) -> None:
+        """The owner's last own choice of mode / AI scanner (never the bot's automatic fall-backs): what a
+        restarted bot offers to resume. Only offered: the bot still boots in Off."""
+        self.r.set(self.owner_choice_key, json.dumps({**(self.owner_choice() or {}), **choice}))
+
+    def owner_choice(self) -> dict | None:
+        raw = self.r.get(self.owner_choice_key)
+        return json.loads(raw) if raw else None
 
     def write_state(self, state: dict) -> None:
         self.r.set(self.state_key, json.dumps(state, default=str))
@@ -236,8 +252,40 @@ class Bus:
     # ------------------------------------------------------------------ events / commands
 
     def publish_event(self, type_: EventType, data: dict | None = None) -> None:
-        self.r.publish(self.event_channel, json.dumps({"type": type_.value, "ts": time.time(), "data": data or {}},
-                                                 default=str))
+        raw = json.dumps({"type": type_.value, "ts": time.time(), "data": data or {}}, default=str)
+        self.r.publish(self.event_channel, raw)
+        if type_ is not EventType.STATE:  # the 1 s state pulse is for live views only
+            self.r.xadd(self.event_stream, {"data": raw}, maxlen=EVENT_STREAM_MAXLEN, approximate=True)
+
+    def events_cursor_key(self, consumer: str) -> str:
+        return f"{self.event_stream}:cursor:{consumer}"
+
+    def events_cursor(self, consumer: str) -> str:
+        """A consumer's last handled event id. First use starts at the current end (no replay of old events)."""
+        key = self.events_cursor_key(consumer)
+        cur = self.r.get(key)
+        if cur:
+            return cur
+        last = self.r.xrevrange(self.event_stream, count=1)
+        cur = last[0][0] if last else "0-0"
+        self.r.set(key, cur)
+        return cur
+
+    def read_events(self, consumer: str, count: int = 50, block_ms: int | None = None) -> list[tuple[str, dict]]:
+        """Events after the consumer's cursor, oldest first. The cursor is NOT advanced: the consumer calls
+        set_events_cursor after handling each one (at-least-once)."""
+        res = self.r.xread({self.event_stream: self.events_cursor(consumer)}, count=count, block=block_ms)
+        out = []
+        for _stream, entries in res or []:
+            for entry_id, fields in entries:
+                try:
+                    out.append((entry_id, json.loads(fields["data"])))
+                except (KeyError, ValueError):
+                    out.append((entry_id, {}))
+        return out
+
+    def set_events_cursor(self, consumer: str, entry_id: str) -> None:
+        self.r.set(self.events_cursor_key(consumer), entry_id)
 
     def subscribe_commands(self) -> redis.client.PubSub:
         ps = self.r.pubsub(ignore_subscribe_messages=True)
@@ -258,8 +306,18 @@ class Bus:
                     continue
         return out
 
+    def ack_key(self, command_id: str) -> str:
+        return f"{self.ack_channel}:{command_id}"
+
     def ack(self, ack: Ack) -> None:
-        self.r.publish(self.ack_channel, json.dumps(asdict(ack), default=str))
+        raw = json.dumps(asdict(ack), default=str)
+        self.r.set(self.ack_key(ack.id), raw, ex=ACK_TTL_S)
+        self.r.publish(self.ack_channel, raw)
+
+    def late_ack(self, command_id: str) -> Ack | None:
+        """The bot's ack of a command whose sender timed out (kept ACK_TTL_S), else None."""
+        raw = self.r.get(self.ack_key(command_id))
+        return Ack(**json.loads(raw)) if raw else None
 
     def send_command(self, cmd: Command, timeout: float = 5.0) -> Ack | None:
         """Publish a command and wait for the bot's ack (None on timeout)."""
@@ -274,7 +332,7 @@ class Bus:
                     d = json.loads(msg["data"])
                     if d.get("id") == cmd.id:
                         return Ack(**d)
-            return None
+            return self.late_ack(cmd.id)  # answered just as the wait ended
         finally:
             ps.close()
 

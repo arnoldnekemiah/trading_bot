@@ -116,6 +116,14 @@ class Repo:
         with self.session() as s:
             return self._mine(s.get(SignalRow, signal_id))
 
+    def signal_reasons(self, ids: list[str]) -> dict[str, str]:
+        """signal id -> reason, for the given ids (the AI scorecard reads the grade from it)."""
+        if not ids:
+            return {}
+        q = self._scope(sa.select(SignalRow.id, SignalRow.reason).where(SignalRow.id.in_(set(ids))), SignalRow)
+        with self.session() as s:
+            return {i: r for i, r in s.execute(q).all()}
+
     def signals(self, limit: int = 200, status: str | None = None, symbol: str | None = None) -> list[SignalRow]:
         q = self._scope(sa.select(SignalRow).order_by(SignalRow.created_at.desc()).limit(limit), SignalRow)
         if status:
@@ -196,6 +204,13 @@ class Repo:
             TradeRow.symbol == symbol, TradeRow.open_time >= since, TradeRow.kind.in_(kinds)), TradeRow)
         with self.session() as s:
             return s.scalar(q) or 0
+
+    def count_trades_by_symbol(self, since: datetime, kinds: tuple[str, ...] = ("live",)) -> dict[str, int]:
+        """Trades opened since `since` per symbol, in one query (the loop reads this every second)."""
+        q = self._scope(sa.select(TradeRow.symbol, sa.func.count(TradeRow.id)).where(
+            TradeRow.open_time >= since, TradeRow.kind.in_(kinds)).group_by(TradeRow.symbol), TradeRow)
+        with self.session() as s:
+            return {sym: n for sym, n in s.execute(q).all()}
 
     def bot_closed_pnl(self, since: datetime | None = None) -> list[tuple[datetime, float]]:
         """(close time, net result) of the bot's closed live trades, oldest first: the loss limits' input

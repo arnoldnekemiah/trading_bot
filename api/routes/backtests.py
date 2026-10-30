@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from api.auth import current_user
 from api.deps import repo
 from bot.analytics.metrics import compare, summarize
+from bot.analytics.scorecards import ai_scorecard_from_repo, drift_check
 from bot.config import RiskConfig, load_risk_config
 from db.repo import row_to_dict
 
@@ -51,3 +52,20 @@ def compare_run(run_id: int, request: Request, kind: str = "live", config_versio
     return {"run": row_to_dict(run, exclude=("config",)), "live": _headline(live),
             "backtest": _headline(run.metrics), "drift": compare(live, run.metrics, risk.drift_tolerance),
             "live_by_symbol": live.get("by_symbol", {}), "backtest_by_symbol": run.metrics.get("by_symbol", {})}
+
+
+def _risk(request: Request) -> RiskConfig:
+    active = repo(request).active_config("risk")
+    return RiskConfig.model_validate(active[1]) if active else load_risk_config(request.app.state.settings.config_dir)
+
+
+@router.get("/scorecards/drift")
+def drift(request: Request, days: int = 90) -> list[dict]:
+    """FR-23: closed live/paper results per strategy/pair against that pair's newest backtest."""
+    return drift_check(repo(request), _risk(request).drift_tolerance, datetime.now(UTC), days)
+
+
+@router.get("/scorecards/ai")
+def ai_scorecard(request: Request, days: int = 30) -> list[dict]:
+    """FR-36: the AI scanner's ideas by symbol and grade, live and paper."""
+    return ai_scorecard_from_repo(repo(request), datetime.now(UTC), days)

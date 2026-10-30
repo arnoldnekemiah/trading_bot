@@ -1,7 +1,9 @@
 """Reconciler (FR-6, NFR-2): every loop, compare MT5 positions with the bot's open trades in the database.
 
 - trade open in DB but gone at the broker (SL/TP hit, closed manually, stop-out) -> close it from deal history;
-- position with one of our magic numbers but no DB trade -> unexplained (the engine falls back to Off);
+- position with one of our magic numbers but no DB trade -> adopted when its comment names a signal of ours (the
+  order's result was lost: a bridge timeout after the fill, or the DB write after it failed), else unexplained (the
+  engine falls back to Off);
 - SL/TP changed at the broker (e.g. by hand) -> DB updated and reported;
 - positions with other magic numbers are manual trades: reported, never touched.
 """
@@ -17,6 +19,7 @@ from bot.domain import DealEntry, DealReason, Position, Side
 from bot.fills import r_multiple
 from bot.market import chart_payload
 from bot.mt5_client import MT5Client
+from bot.orders import signal_id_from_comment
 
 REASONS = {DealReason.SL: "sl", DealReason.TP: "tp", DealReason.STOP_OUT: "stop_out", DealReason.CLIENT: "manual",
            DealReason.EXPERT: "expert", DealReason.OTHER: "unknown"}
@@ -30,16 +33,40 @@ class ReconcileReport:
     manual: list[Position] = field(default_factory=list)
     stops_changed: list[dict] = field(default_factory=list)
     awaiting_history: list[int] = field(default_factory=list)
+    adopted: list[dict] = field(default_factory=list)
 
     def summary(self) -> str:
         return (f"{self.matched} open trade(s) matched, {len(self.closed)} closed at broker, "
-                f"{len(self.unexplained)} unexplained, {len(self.manual)} manual position(s)")
+                + (f"{len(self.adopted)} adopted, " if self.adopted else "")
+                + f"{len(self.unexplained)} unexplained, {len(self.manual)} manual position(s)")
 
 
 class Reconciler:
     def __init__(self, client: MT5Client, repo, magics: set[int]):
         self.client, self.repo, self.magics = client, repo, magics
         self.pending_reasons: dict[int, str] = {}  # ticket -> reason for closes the bot itself sent
+        self.risk_version: int | None = None  # the active risk config, recorded on adopted trades
+
+    def adopt(self, p: Position) -> dict | None:
+        """Journal a bot position that has no trade row from the signal its comment names (None if none matches):
+        the broker filled the order but its result never reached the journal."""
+        sid = signal_id_from_comment(p.comment)
+        sig = self.repo.get_signal(sid) if sid else None
+        if sig is None or sig.symbol != p.symbol or sig.side != p.side.value:
+            return None
+        spec = self.client.spec(p.symbol)
+        trade_id = self.repo.open_trade(
+            kind="live", signal_id=sig.id, strategy=sig.strategy, config_version=sig.config_version,
+            risk_config_version=self.risk_version, symbol=p.symbol, side=p.side.value, magic=p.magic,
+            position_ticket=p.ticket, volume=p.volume, open_time=p.time, open_price=p.price_open,
+            requested_price=sig.entry, sl=p.sl, tp=p.tp, initial_sl=spec.round_price(sig.sl),
+            expires_at=sig.expires_at,
+            slippage_points=round((p.price_open - sig.entry) * p.side.sign / spec.point, 1))
+        self.repo.set_signal_status(sig.id, "filled", f"ticket {p.ticket} (adopted: the order result was lost)")
+        logger.warning("adopted position {} as trade {} (signal {} {} {})", p.ticket, trade_id, sig.id, sig.strategy,
+                       p.symbol)
+        return {"trade_id": trade_id, "signal_id": sig.id, "strategy": sig.strategy, "symbol": p.symbol,
+                "side": p.side.value, "ticket": p.ticket, "volume": p.volume, "price": p.price_open}
 
     def finalize(self, trade, now: datetime, reason: str | None = None) -> dict | None:
         """Close a DB trade from MT5 deal history. None if the broker has no exit deal (yet)."""
@@ -74,7 +101,12 @@ class Reconciler:
         for p in ours:
             t = by_ticket.get(p.ticket)
             if t is None:
-                rep.unexplained.append(p)
+                adopted = self.adopt(p)
+                if adopted is None:
+                    rep.unexplained.append(p)
+                else:
+                    rep.adopted.append(adopted)
+                    rep.matched += 1
                 continue
             rep.matched += 1
             if abs((p.sl or 0) - (t.sl or 0)) > 1e-9 or abs((p.tp or 0) - (t.tp or 0)) > 1e-9:

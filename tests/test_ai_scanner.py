@@ -285,3 +285,27 @@ def test_no_new_ai_trade_beyond_the_open_limit():
     sc, sent, _ = multi({"XAUUSD": {"side": "buy", "grade": "strong"}}, state(positions=ai))
     assert run(sc.scan(NOW))["XAUUSD"] == "paper: 2 AI trades already open (max 2)"
     assert _types(sent) == [(CommandType.AI_PAPER, "XAUUSD")]
+
+
+def test_a_timed_out_ai_trade_reports_the_late_answer():
+    import asyncio
+
+    sc, sent, notes, _ = scanner(LLM(json.dumps(GOOD)), state())
+
+    async def no_answer(cmd):
+        sent.append(cmd)
+        return None
+
+    async def late(cid):
+        return Ack(cid, True, "sent, 0.05 lots") if cid == sent[0].id else None
+
+    sc.command, sc.late_ack, sc.late_ack_wait_s = no_answer, late, 0
+
+    async def go():
+        out = await sc.scan(NOW)
+        await asyncio.gather(*sc.follow_ups)
+        return out
+
+    out = run(go())
+    assert out["XAUUSD"].startswith("not traded: no answer from the bot yet")
+    assert "✅ traded after all: sent, 0.05 lots" in notes[-1][0]

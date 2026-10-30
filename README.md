@@ -163,7 +163,7 @@ scripts/status.sh
    around high-impact events; forex weekend rule; no crypto entries held over rollover.
 
 7. **When "nothing trades"**, read the dashboard **Signals** page (every signal with its status and reason: paper,
-   blocked, pending, expired, failed, filled), **Errors & modes** (every fall-back to Off with its reason) or
+   blocked, pending, expired, failed, unknown, filled), **Errors & modes** (every fall-back to Off with its reason) or
    `scripts/status.sh` (last signal, last error, last mode change). The usual reasons: outside the engine's session,
    no signal yet (the XAUUSD engine produced about one trade a month in the holdout), spread above the cap, already
    traded that symbol today, news blackout, weekend rule, Algo Trading off, a risk setting missing.
@@ -213,8 +213,9 @@ scripts/start.sh
   change, last signal, last error), supervisor and launchd agents.
 - `stop.sh`: switches the bot to Off and stops it and the bridge (`--all` also stops Docker). Open positions keep their
   broker-side SL/TP.
-- Logs: `logs/bot.jsonl` (structured, INFO, daily rotation, gzipped; `LOG_FILE_LEVEL=DEBUG` in `.env` logs every
-  MT5 call), `logs/bot.err.log`, `logs/bridge.out.log`, `logs/supervise.log` (restarts and liveness checks).
+- Logs: `logs/bot.jsonl` (structured, INFO, rotated daily or at 200 MB, gzipped; a line per minute sums up the MT5
+  calls and their p95 latency; `LOG_FILE_LEVEL=DEBUG` in `.env` logs every MT5 call), `logs/bot.err.log`,
+  `logs/bridge.out.log`, `logs/supervise.log` (restarts and liveness checks).
 - A lost MT5 link keeps your mode for `connection_grace_seconds` (risk config, 60 s) before falling back to Off;
   the supervisor restarts a bot whose heartbeat is older than 3 minutes (`bot/liveness.py`).
 - Dashboard (**Neketrader**, http://127.0.0.1:8501): light and dark themes that follow your computer (menu ⋮ >
@@ -246,6 +247,10 @@ scripts/start.sh
     entries pause); a warning arrives ~30 minutes before each high-impact event on an enabled instrument;
   - `/ai on|off` - the AI scanner (demo only, off after every restart): hourly AI read of each open market; in
     Auto the bot trades its idea by itself, in Approve it asks Yes/No; `/ai` shows the last scan;
+  - after a restart (the bot always boots in Off) a **Resume** button offers your last own choice of mode (and the
+    AI scanner, if it was on); it works for 12 hours, and nothing resumes without your tap;
+  - the daily summary also lists strategy/pairs whose results drift from their backtest (20+ trades, last 90 days)
+    with a switch-off button each; `/ai` also shows the AI scorecard (its ideas by pair and grade, live and paper);
   - `/briefing` - the morning briefing now; it also arrives daily at `BRIEFING_UTC` (06:00 UTC = 09:00 Kampala):
     sessions, today's high-impact news, each watchlist instrument's bias, nearest levels, plans and setups, with
     the gold and BTC charts (`WATCHLIST` in `.env`; weekends: crypto only);
@@ -270,6 +275,28 @@ scripts/start.sh
     config versions; enabling one first shows whether it passed testing on that symbol.
   - It cannot change risk limits, max spreads, credentials or live trading (dashboard and `.env` only).
   - `/new` starts a fresh conversation; without a key the bot answers commands only.
+
+## Reliability and monitoring
+
+- **Lost order results.** If the MT5 bridge fails while an order is sent (an rpyc timeout after the broker filled
+  it) or the journal write after a fill fails, the signal shows `unknown`; when the link is back the reconciler finds
+  the position by the signal id in its order comment and **adopts** it into the journal (Telegram: "Trade adopted").
+  Only positions it cannot match still switch the bot to Off. A failed `order_send` is never retried blindly.
+- **One faulty strategy** raising an error on a candle costs only that strategy/pair: after 3 in a row it is
+  switched off (Telegram tells you; switch it back on from the Live page), the other pairs keep trading.
+- **Redis or Postgres outages** switch the bot to Off at once, as before, unless you set `infra_grace_seconds` in
+  the risk config (Settings page; 0 by default, at most 600): then the mode is kept that long with no new entries,
+  then Off. Trade-off: while Redis is down neither the dashboard nor Telegram can send `/stop` (open trades keep their
+  broker-side SL/TP).
+- **News calendar.** A failing feed no longer empties the calendar after a restart (the archived week is read
+  back). After 12 h without a feed answer the bot warns once (Telegram, dashboard, `/news`); it keeps trading.
+- **Telegram never misses an event** while its container restarts: events are kept in a Redis stream and sent when it
+  is back (approval requests whose window has passed and old plans are dropped). A command answered after its
+  timeout gets a "Late answer" message instead of a silent "no answer".
+- **Dead-man's switch** (optional): `HEALTHCHECK_URL` in `.env` (see `.env.example`); an outside service warns you
+  when the Mac or VPS is down entirely.
+- **Less bridge load.** The loop reads positions and server time once per step and bars only when a candle can have
+  closed: an idle step costs 5-6 MT5 calls instead of 11-16 (a test keeps it that way).
 
 ## Performance reports (PDF)
 
@@ -444,6 +471,13 @@ setup.
 .venv/bin/ruff check .
 ```
 
+GitHub Actions (`.github/workflows/ci.yml`) runs both on every push, installing the versions pinned in
+`constraints.txt` (the Docker image uses them too). After upgrading packages and passing the tests, regenerate it:
+
+```bash
+(grep '^#' constraints.txt; .venv/bin/pip freeze --exclude-editable | grep -v '^trading-bot') > constraints.new && mv constraints.new constraints.txt
+```
+
 | Path | What |
 |---|---|
 | `bot/adapters/` | `mock` (replay broker), `mt5_api` (rpyc bridge + native), `ea_files` stub. Only place MT5 is imported |
@@ -453,9 +487,10 @@ setup.
 | `bot/orders.py` | SL/TP mandatory, filling fallback, bounded retries, break-even/trailing (FR-11 to FR-13) |
 | `bot/modes.py` | Off/Watch/Approve/Auto, boots Off, audited (FR-5) |
 | `bot/reconciler.py`, `bot/paper.py` | Broker vs DB reconciliation (FR-6); Watch-mode paper trades |
-| `bot/engine.py`, `bot/main.py` | The loop: commands, heartbeat (FR-7), fallbacks, strategies, management |
+| `bot/engine.py`, `bot/main.py` | The loop: commands, heartbeat (FR-7), fallbacks, strategies, management; `engine_analysis.py` (analysis, plans) and `engine_ai.py` (AI ideas) are its mixins |
 | `bot/bus.py` | Redis keys, commands, acks, events (FR-15) |
-| `bot/alerts.py` | Telegram process + heartbeat watchdog (FR-24) |
+| `bot/alerts.py` | Telegram process (FR-24); `telegram_text.py` (texts, buttons), `telegram_events.py` (event relay), `telegram_schedule.py` (watchdog, briefing, AI scan, daily summary, drift) |
+| `bot/analytics/` | Metrics shared with backtests; `scorecards.py`: drift per strategy/pair (FR-23), AI scorecard (FR-36) |
 | `bot/liveness.py` | Heartbeat check used by `ops/supervise.sh` to restart a hung bot |
 | `db/` | SQLAlchemy models, Alembic migrations, repository (FR-14) |
 | `api/` | FastAPI: JWT login, REST, WebSocket, audit (FR-16 to FR-18) |

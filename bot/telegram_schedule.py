@@ -1,0 +1,130 @@
+"""TelegramService mixin: the timed jobs. Heartbeat/MT5 watchdog and pre-news warnings, the morning briefing
+(FR-35), the hourly AI scanner (FR-36), the daily summary with its PDF and the drift check (FR-23).
+Part of bot.alerts.TelegramService.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from datetime import UTC, datetime, timedelta
+
+from loguru import logger
+
+from bot.analysis import forex_open
+from bot.news import pre_news_warnings
+from bot.telegram_text import briefing_text, chunks, format_daily_summary
+
+
+class ScheduleMixin:
+    async def watchdog(self, app, every_s: float = 10) -> None:
+        stale = False
+        while True:
+            await asyncio.sleep(every_s)
+            state = None
+            try:
+                age = await asyncio.to_thread(self.bus.heartbeat_age)
+                state = await asyncio.to_thread(self.bus.read_state)
+            except Exception as e:
+                age = None
+                logger.error("watchdog cannot read redis: {}", e)
+            alive = age is not None and age <= self.settings.heartbeat_stale_s
+            mt5 = self.mt5_watch.check(state, alive, time.time())
+            if mt5:
+                await self.send(app, mt5)
+            for key, text in pre_news_warnings(state, datetime.now(UTC), self.tz):
+                await self.send(app, text, key=key, window_s=3 * 3600)
+            is_stale = age is None or age > self.settings.heartbeat_stale_s
+            if is_stale and not stale:
+                await self.send(app, "🚨 Bot heartbeat lost"
+                                     f" ({'never seen' if age is None else f'{age:.0f}s'}). Positions keep their "
+                                     "broker-side SL/TP; the bot will boot in Off when it restarts.")
+            elif stale and not is_stale:
+                await self.send(app, "💚 Bot heartbeat is back (mode Off after a restart).")
+            stale = is_stale
+
+    async def send_briefing(self, app) -> None:
+        now = datetime.now(UTC)
+        state = await asyncio.to_thread(self.bus.read_state)
+        watch = list(getattr(self.settings, "watchlist_symbols", []))
+        analyses = [await self.analyze(sym) for sym in watch]
+        if not forex_open(now):
+            analyses = [a for a in analyses if a.get("market_open")]
+        for a in [a for a in analyses if not a.get("error")][:2]:  # the favourites' charts first
+            photo = await self.analysis_png(a)
+            if photo is not None:
+                await self.send(app, f"{a['symbol']} M15 this morning: bias {a['bias']}", photo=photo,
+                                key=f"briefing-chart:{a['symbol']}:{now:%Y%m%d}", window_s=3600)
+        for part in chunks(briefing_text(state, analyses, now, self.tz)):
+            await self.send(app, part, key=f"briefing:{now:%Y%m%d}:{part[:30]}", window_s=3600)
+
+    async def briefing(self, app) -> None:
+        hhmm = (getattr(self.settings, "briefing_utc", "") or "").strip()
+        if not hhmm:
+            return
+        h, m = (int(x) for x in hhmm.split(":"))
+        while True:
+            now = datetime.now(UTC)
+            nxt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            if nxt <= now:
+                nxt += timedelta(days=1)
+            await asyncio.sleep((nxt - now).total_seconds())
+            try:
+                await self.send_briefing(app)
+            except Exception as e:
+                logger.error("briefing failed: {}", e)
+
+    async def ai_scan(self, app) -> None:
+        from bot.ai_scanner import next_scan
+
+        every = max(15, int(self.settings.ai_scan_minutes))
+        while True:
+            now = datetime.now(UTC)
+            await asyncio.sleep((next_scan(now, every) - now).total_seconds())
+            try:
+                state = await asyncio.to_thread(self.bus.read_state)
+                if state and state.get("ai_auto") and state.get("mode") in ("approve", "auto"):
+                    at = datetime.now(UTC)
+                    results = await self.scanner.scan(at)
+                    await asyncio.to_thread(self.bus.write_ai_scan, at, results)
+            except Exception as e:
+                logger.error("ai scan failed: {}", e)
+
+    async def daily_summary(self, app) -> None:
+        from bot.analytics.metrics import summarize
+
+        h, m = (int(x) for x in self.summary_utc.split(":"))
+        while True:
+            now = datetime.now(UTC)
+            nxt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            if nxt <= now:
+                nxt += timedelta(days=1)
+            await asyncio.sleep((nxt - now).total_seconds())
+            start = nxt.replace(hour=0, minute=0)
+            try:
+                live = await asyncio.to_thread(self.repo.trades_frame, kind="live", status="closed", start=start)
+                paper = await asyncio.to_thread(self.repo.trades_frame, kind="paper", status="closed", start=start)
+                await self.send(app, format_daily_summary(summarize(live), summarize(paper), f"{start:%Y-%m-%d}"))
+                await self.send_report(app, start, nxt, "Daily report", f"Daily report {start:%Y-%m-%d}")
+            except Exception as e:
+                logger.error("daily summary failed: {}", e)
+            await self.send_drift(app)
+
+    def drift_tolerance(self) -> dict[str, float]:
+        from bot.config import RiskConfig, load_risk_config
+
+        active = self.repo.active_config("risk")
+        cfg = RiskConfig.model_validate(active[1]) if active else load_risk_config(self.settings.config_dir)
+        return cfg.drift_tolerance
+
+    async def send_drift(self, app) -> None:
+        """FR-23: the strategy/pairs whose results drift from their backtest, with a switch-off button each."""
+        from bot.analytics.scorecards import drift_check, format_drift
+
+        try:
+            rows = await asyncio.to_thread(drift_check, self.repo, self.drift_tolerance(), datetime.now(UTC))
+            out = format_drift(rows)
+            if out:
+                await self.send(app, out[0], buttons=out[1] or None)
+        except Exception as e:
+            logger.error("drift check failed: {}", e)

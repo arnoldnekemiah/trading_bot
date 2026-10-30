@@ -3,7 +3,10 @@
 - picks the adapter from MT5_BRIDGE, reconnects with exponential backoff, exposes connection state;
 - refuses non-demo accounts unless ALLOW_LIVE=true;
 - maps our symbol names (EURUSD) to broker names (EURUSDm) discovered each session, never hardcoded;
-- serializes every MT5 call (the MetaTrader5 package is not thread-safe) and logs each call + retcode.
+- serializes every MT5 call (the MetaTrader5 package is not thread-safe) and logs each call + retcode;
+- inside a loop step (begin_step) positions and server time are read once: the bridge answers each call over
+  Wine/rpyc, so the loop asks for the same snapshot only once per step (every order_send clears it);
+- counts calls and their latency per name; a summary is logged at INFO every CALL_SUMMARY_S.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
@@ -33,6 +37,8 @@ from bot.domain import (
     TerminalInfo,
     Tick,
 )
+
+CALL_SUMMARY_S = 60.0
 
 
 class ConnectionState(StrEnum):
@@ -78,11 +84,27 @@ class MT5Client:
         self._names: dict[str, str] = {}  # base -> broker
         self._bases: dict[str, str] = {}  # broker -> base
         self._specs: dict[str, SymbolSpec] = {}
+        self._step: dict[str, Any] | None = None  # per-step snapshot (positions, server time); None = no caching
+        self.calls: dict[str, int] = defaultdict(int)  # MT5 calls by name since start (budget tests, summaries)
+        self._window: dict[str, list[float]] = defaultdict(list)  # call latencies (ms) since the last summary
+        self._window_start = time.monotonic()
+
+    def begin_step(self) -> None:
+        """A new loop step: positions and server time are read again, once, for the whole step."""
+        self._step = {}
+
+    def end_step(self) -> None:
+        self._step = None
+
+    def _forget_step(self) -> None:
+        if self._step is not None:
+            self._step.clear()
 
     # ------------------------------------------------------------------ connection
 
     def _set_state(self, new: ConnectionState) -> None:
         old, self.state = self.state, new
+        self._forget_step()
         if old != new:
             logger.info("mt5 connection {} -> {}", old.value, new.value)
             if self._on_state_change:
@@ -149,6 +171,7 @@ class MT5Client:
         if not self.connected:
             raise NotConnected(f"{name}: not connected")
         t0 = time.perf_counter()
+        self.calls[name] += 1
         try:
             with self._lock:
                 result = fn(*args)
@@ -156,8 +179,25 @@ class MT5Client:
             logger.bind(mt5_call=name).error("mt5 {} failed: {}", name, e)
             self._set_state(ConnectionState.DISCONNECTED)
             raise
-        logger.bind(mt5_call=name, ms=round((time.perf_counter() - t0) * 1000, 1)).debug("mt5 {}", name)
+        ms = round((time.perf_counter() - t0) * 1000, 1)
+        logger.bind(mt5_call=name, ms=ms).debug("mt5 {}", name)
+        self._window[name].append(ms)
+        if time.monotonic() - self._window_start >= CALL_SUMMARY_S:
+            self._summarize()
         return result
+
+    def _summarize(self) -> None:
+        """One INFO line per minute: calls and p95 latency per MT5 call (DEBUG logs every single call)."""
+        secs = time.monotonic() - self._window_start
+        parts = []
+        for name, ms in sorted(self._window.items(), key=lambda kv: -len(kv[1])):
+            ms.sort()
+            parts.append(f"{name} {len(ms)} (p95 {ms[min(len(ms) - 1, int(len(ms) * 0.95))]:g} ms, "
+                         f"max {ms[-1]:g})")
+        if parts:
+            logger.bind(mt5_summary=True).info("mt5 calls in the last {:.0f} s: {}", secs, "; ".join(parts))
+        self._window.clear()
+        self._window_start = time.monotonic()
 
     # ------------------------------------------------------------------ symbols
 
@@ -198,11 +238,19 @@ class MT5Client:
     def ticks_range(self, base: str, start: datetime, end: datetime) -> pd.DataFrame:
         return self._call("copy_ticks_range", self.adapter.ticks_range, self.broker_name(base), start, end)
 
+    def _cached(self, key: str, name: str, fn: Callable[[], Any]) -> Any:
+        if self._step is not None and key in self._step:
+            return self._step[key]
+        out = self._call(name, fn)
+        if self._step is not None:
+            self._step[key] = out
+        return out
+
     def server_time(self) -> datetime:
-        return self._call("server_time", self.adapter.server_time)
+        return self._cached("server_time", "server_time", self.adapter.server_time)
 
     def positions(self, magics: set[int] | None = None) -> list[Position]:
-        out = self._call("positions_get", self.adapter.positions)
+        out = self._cached("positions", "positions_get", self.adapter.positions)
         return [replace(p, symbol=self.base_name(p.symbol)) for p in out if magics is None or p.magic in magics]
 
     def deals(self, start: datetime, end: datetime, position: int | None = None) -> list[Deal]:
@@ -226,7 +274,11 @@ class MT5Client:
         req = replace(request, symbol=self.broker_name(request.symbol))
         if self.account is not None:
             self.check_account(self.account)
-        res = self._call("order_send", self.adapter.order_send, req)
+        self._forget_step()  # positions change: the next read in this step goes to the terminal
+        try:
+            res = self._call("order_send", self.adapter.order_send, req)
+        finally:
+            self._forget_step()
         logger.bind(mt5_call="order_send", retcode=res.retcode).info(
             "order_send {} {} {} {} @ {} sl={} tp={} -> {} ({}) {}", req.action.value, req.side.value, req.volume,
             req.symbol, req.price, req.sl, req.tp, res.retcode, rc.name(res.retcode), res.comment)

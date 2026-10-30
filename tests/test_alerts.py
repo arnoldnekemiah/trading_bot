@@ -135,3 +135,143 @@ def test_trade_command_parsing():
     from bot.alerts import HELP, TELEGRAM_COMMANDS
 
     assert "trade" in TELEGRAM_COMMANDS and "/trade SYMBOL buy|sell" in HELP
+
+
+def test_events_published_while_telegram_was_down_are_relayed_later():
+    import asyncio
+    import time
+    from types import SimpleNamespace
+
+    import fakeredis
+
+    from bot.alerts import TelegramService, event_stale
+    from bot.bus import Bus, EventType
+
+    bus = Bus(fakeredis.FakeRedis(decode_responses=True))
+    svc = TelegramService(SimpleNamespace(telegram_chat_id=1), bus=bus, repo=None)
+    handled = []
+
+    async def handle(app, ev):
+        handled.append(ev["type"])
+
+    svc.handle_event = handle
+    assert asyncio.run(svc.relay_once(None)) == 0  # first run: cursor at the end
+    bus.publish_event(EventType.TRADE_OPENED, {"symbol": "XAUUSD"})  # Telegram is "down" now
+    bus.publish_event(EventType.APPROVAL_REQUEST, {"signal_id": "s1", "expires_in": 300})
+    assert asyncio.run(svc.relay_once(None)) == 2 and handled == ["trade_opened", "approval_request"]
+    assert asyncio.run(svc.relay_once(None)) == 0  # each event once
+
+    now = time.time()
+    assert event_stale({"type": "approval_request", "ts": now - 400, "data": {"expires_in": 300}}, now)
+    assert event_stale({"type": "plan", "ts": now - 1000, "data": {}}, now)
+    assert event_stale({"type": "trade_closed", "ts": now - 7 * 3600, "data": {}}, now)
+    assert event_stale({"type": "trade_closed", "ts": now - 3600, "data": {}}, now) is None
+
+
+def test_a_timed_out_command_gets_its_late_answer():
+    import asyncio
+    from types import SimpleNamespace
+
+    import fakeredis
+
+    from bot.alerts import TelegramService
+    from bot.bus import Ack, Bus, Command
+
+    bus = Bus(fakeredis.FakeRedis(decode_responses=True))
+    svc = TelegramService(SimpleNamespace(telegram_chat_id=1), bus=bus, repo=None)
+    sent = []
+
+    async def send(app, text, **kw):
+        sent.append(text)
+
+    svc.send = send
+    cmd = Command(CommandType.SET_MODE, {"mode": "auto"})
+    bus.ack(Ack(cmd.id, True, "mode auto"))
+    asyncio.run(svc.late_answer(None, cmd, wait_s=0))
+    other = Command(CommandType.CLOSE_ALL)
+    asyncio.run(svc.late_answer(None, other, wait_s=0))
+    assert sent == ["Late answer to set mode: ✅ mode auto", "⚠️ Still no answer to close all: check /status before "
+                                                           "repeating it."]
+
+
+def test_resume_buttons_send_the_owners_mode_change():
+    from bot.alerts import RESUME_VALID_S, resume_buttons, resume_command
+
+    text, buttons = format_event({"type": "alert", "data": {
+        "title": "Bot restarted in Off", "message": "tap to resume",
+        "resume": {"mode": "auto", "ai_auto": True, "at": 1000.0}}})
+    assert buttons == [("▶️ Resume AUTO", "rs:auto:1000"), ("🤖 AI scanner on", "rs:ai:1000")]
+    assert resume_buttons(None) is None and format_event({"type": "alert", "data": {"title": "x"}})[1] is None
+    c, why = resume_command("auto:1000", "telegram:arnold", 1060.0)
+    assert why == "" and c.type is CommandType.SET_MODE and c.args["mode"] == "auto" and c.actor == "telegram:arnold"
+    c, _ = resume_command("ai:1000", "telegram:arnold", 1060.0)
+    assert c.type is CommandType.AI_AUTO and c.args == {"enabled": True}
+    c, why = resume_command("auto:1000", "telegram:arnold", 1000.0 + RESUME_VALID_S + 1)
+    assert c is None and "expired" in why
+    assert resume_command("off:1000", "x", 1001.0)[0] is None
+
+
+def test_daily_drift_message_lists_drifting_pairs(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from bot.alerts import TelegramService
+    from bot.analytics import scorecards
+
+    svc = TelegramService(SimpleNamespace(telegram_chat_id=1), bus=None, repo=None)
+    svc.drift_tolerance = lambda: {"win_rate": 0.1}
+    sent = []
+
+    async def send(app, text, buttons=None, **kw):
+        sent.append((text, buttons))
+
+    svc.send = send
+    row = {"kind": "live", "strategy": "order_block", "symbol": "GBPUSD", "trades": 25, "enough": True,
+           "drift": [{"metric": "win_rate", "live": 0.3, "backtest": 0.55}]}
+    monkeypatch.setattr(scorecards, "drift_check", lambda repo, tol, now: [row])
+    asyncio.run(svc.send_drift(None))
+    (text, buttons), = sent
+    assert "win_rate 0.30 vs 0.55" in text and buttons == [("⏸ Switch off order block GBPUSD",
+                                                             "so:order_block:GBPUSD")]
+    monkeypatch.setattr(scorecards, "drift_check", lambda repo, tol, now: [{**row, "drift": []}])
+    asyncio.run(svc.send_drift(None))
+    assert len(sent) == 1  # nothing drifting: no message
+
+
+def test_event_relay_sends_approvals_with_buttons_and_trade_reports():
+    import asyncio
+    from types import SimpleNamespace
+
+    from bot.alerts import TelegramService
+
+    svc = TelegramService(SimpleNamespace(telegram_chat_id=1), bus=None, repo=None)
+    sent, reports, plans = [], [], []
+
+    async def send(app, text, buttons=None, photo=None, **kw):
+        sent.append((text, buttons, photo))
+
+    async def trade_report(app, trade_id):
+        reports.append(trade_id)
+
+    async def plan(app, d):
+        plans.append(d["reason"])
+
+    svc.send, svc.send_trade_report, svc.send_plan = send, trade_report, plan
+    approval = {"type": "approval_request", "data": {
+        "signal_id": "abc", "symbol": "EURUSD", "side": "buy", "volume": 0.5, "entry": 1.085, "sl": 1.083,
+        "tp": 1.087, "reason": "fade", "risk": "0.5 lots", "expires_in": 60}}
+    asyncio.run(svc.handle_event(None, approval))
+    assert sent[-1][1] == [("✅ Yes, trade", "ap:abc"), ("❌ No", "rj:abc")]
+    asyncio.run(svc.handle_event(None, {"type": "trade_closed", "data": {
+        "trade_id": 7, "symbol": "EURUSD", "side": "buy", "close_reason": "tp", "close_price": 1.087,
+        "profit": 10.0, "commission": 0.0, "swap": 0.0, "r_multiple": 1.0}}))
+    assert reports == [7]
+    asyncio.run(svc.handle_event(None, {"type": "plan", "data": {"reason": "mode", "items": []}}))
+    assert plans == ["mode"]
+    blocked = {"type": "signal_blocked", "data": {"signal_id": "s1", "symbol": "XAUUSD", "side": "buy",
+                                                  "entry": 1.0, "sl": 0.9, "tp": 1.2, "mode": "auto",
+                                                  "strategy": "order_block", "reason": "spread"}}
+    n = len(sent)
+    asyncio.run(svc.handle_event(None, blocked))
+    asyncio.run(svc.handle_event(None, blocked))
+    assert len(sent) == n + 2  # send() itself dedupes by key; both calls reach it with the same key

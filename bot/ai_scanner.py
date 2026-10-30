@@ -21,6 +21,7 @@ or a tested strategy signals on it now (the rules take that trade).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -39,6 +40,7 @@ CRYPTO_HOURS_UTC = (7, 21)
 SCAN_SESSIONS = ("London", "New York")
 NEWS_BUFFER_MIN = 120  # no AI entry this long before a high-impact event on the pair's currencies
 IDEA_TTL_S = 900  # a Yes/No idea expires after 15 minutes (price moves on)
+LATE_ACK_WAIT_S = 60  # an AI_TRADE that timed out: look for the bot's answer again after this long
 SCAN_OFFSET_MIN = 2  # scan just after the hour's candle has closed
 MAX_AI_PER_SCAN = 1  # ideas acted on (traded or asked) per scan; the rest are paper-tracked
 AUTO_GRADES = ("strong", "moderate")  # grades the scanner may trade by itself in Auto; weak ones ask Yes/No
@@ -226,12 +228,34 @@ class AiScanner:
     def __init__(self, llm, *, symbols: list[str], read_state: Callable[[], Awaitable[dict | None]],
                  analyze: Callable[[str], Awaitable[dict]], chart: Callable[[dict], Awaitable[bytes | None]],
                  command: Callable[[Command], Awaitable[Ack | None]],
-                 notify: Callable[..., Awaitable[None]], clock: Callable[[], float] = time.time):
+                 notify: Callable[..., Awaitable[None]], clock: Callable[[], float] = time.time,
+                 late_ack: Callable[[str], Awaitable[Ack | None]] | None = None,
+                 late_ack_wait_s: float = LATE_ACK_WAIT_S):
         self.llm, self.symbols = llm, symbols
         self.read_state, self.analyze, self.chart = read_state, analyze, chart
         self.command, self.notify = command, notify
         self.clock = clock
+        self.late_ack, self.late_ack_wait_s = late_ack, late_ack_wait_s
         self.ideas: dict[str, Idea] = {}  # waiting for Yes/No (Approve)
+        self.follow_ups: set[asyncio.Task] = set()
+
+    def _follow_up(self, cmd: Command, head: str) -> None:
+        """A trade command that timed out may still have been carried out: report it when the late ack arrives."""
+        if self.late_ack is None:
+            return
+
+        async def check() -> None:
+            await asyncio.sleep(self.late_ack_wait_s)
+            ack = await self.late_ack(cmd.id)
+            if ack is None:
+                text = f"{head}\n⚠️ still no answer from the bot: check /status and the Journal"
+            else:
+                text = f"{head}\n{'✅ traded after all' if ack.ok else '❌ not traded'}: {ack.message}"
+            await self.notify(text, key=f"ai-late:{cmd.id}", window_s=3 * 3600)
+
+        task = asyncio.create_task(check())
+        self.follow_ups.add(task)
+        task.add_done_callback(self.follow_ups.discard)
 
     def _expire(self) -> None:
         now = self.clock()
@@ -311,9 +335,11 @@ class AiScanner:
         return results
 
     async def trade(self, c: Candidate) -> str:
-        ack = await self.command(Command(CommandType.AI_TRADE, {**c.args, "auto": True}, actor="ai-scanner",
-                                         source="telegram"))
-        result = "no answer from the bot" if ack is None else ack.message
+        cmd = Command(CommandType.AI_TRADE, {**c.args, "auto": True}, actor="ai-scanner", source="telegram")
+        ack = await self.command(cmd)
+        if ack is None:
+            self._follow_up(cmd, c.head)
+        result = "no answer from the bot yet (its answer follows)" if ack is None else ack.message
         ok = ack is not None and ack.ok
         await self.notify(f"{c.head}\n{'✅ traded' if ok else '❌ not traded'}: {result}",
                           key=f"ai:{c.symbol}:{result if not ok else self.clock()}", window_s=3 * 3600)
@@ -341,7 +367,11 @@ class AiScanner:
             return "This idea expired or was answered already."
         if not yes:
             return "Skipped."
-        ack = await self.command(Command(CommandType.AI_TRADE, idea.args, actor=actor, source="telegram"))
+        cmd = Command(CommandType.AI_TRADE, idea.args, actor=actor, source="telegram")
+        ack = await self.command(cmd)
         if ack is None:
-            return "No answer from the bot (timeout)."
+            a = idea.args
+            self._follow_up(cmd, f"🤖 AI idea {str(a.get('side', '')).upper()} {idea.symbol} SL {a.get('sl')} "
+                                 f"TP {a.get('tp')}")
+            return "No answer from the bot yet (timeout); its answer follows."
         return ("✅ " if ack.ok else "❌ ") + ack.message

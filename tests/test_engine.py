@@ -517,7 +517,7 @@ def test_switch_enabling_symbol_without_spread_falls_back_to_off(env, risk_cfg_c
 def test_blocked_signal_in_auto_is_logged_and_published(env, monkeypatch):
     env.complete_risk()
     assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
-    monkeypatch.setattr(env.repo, "count_trades_since", lambda *a, **k: 1)  # "already traded today"
+    monkeypatch.setattr(env.repo, "count_trades_by_symbol", lambda *a, **k: {"EURUSD": 1})  # "already traded today"
     events = []
     monkeypatch.setattr(env.bus, "publish_event", lambda t, d=None: events.append((t, d)))
     messages = []
@@ -708,3 +708,340 @@ def test_manual_trade_obeys_the_risk_guards(env, risk_cfg_complete):
     assert not ack.ok and "max_spread_points" in ack.message and env.broker.sent == []
     ack = env.engine.handle_command(cmd("manual_trade", symbol="NOPE", side="buy"))
     assert not ack.ok and "NOPE" in ack.message
+
+
+def _safe_tick(env, minutes=5, wall_s=6.0):
+    """One loop step as run_forever runs it (errors caught, as in production)."""
+    env.clock.advance(minutes * 60)
+    env.wall.t += wall_s
+    env.engine._safe_step()
+
+
+def _fill_then_fail(env, monkeypatch):
+    """order_send reaches the broker and fills, then the bridge call fails (an rpyc 'result expired')."""
+    real = env.broker.order_send
+
+    def send(req):
+        res = real(req)
+        if req.action is OrderAction.OPEN:
+            raise AdapterError("bridge call order_send failed: result expired")
+        return res
+
+    monkeypatch.setattr(env.broker, "order_send", send)
+
+
+def test_lost_order_result_is_adopted_after_reconnect(env, monkeypatch):
+    env.complete_risk(connection_grace_seconds=60)
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    _fill_then_fail(env, monkeypatch)
+    _safe_tick(env)
+    (sig,) = env.repo.signals()
+    assert sig.status == "unknown" and not env.repo.open_trades("live")
+    assert len(env.broker.positions()) == 1 and not env.client.connected
+    for _ in range(3):  # the bot reconnects and reconciles; the position is adopted, not "unexplained"
+        _safe_tick(env, minutes=0, wall_s=6)
+    assert env.client.connected and env.engine.modes.mode is Mode.AUTO
+    (trade,) = env.repo.open_trades("live")
+    assert trade.signal_id == sig.id and trade.position_ticket == env.broker.positions()[0].ticket
+    assert trade.initial_sl == pytest.approx(sig.sl) and trade.risk_config_version is not None
+    assert env.repo.get_signal(sig.id).status == "filled"
+    assert any("adopted" in e.message for e in env.repo.errors())
+
+
+def test_order_send_bridge_failure_is_never_retried(env, monkeypatch):
+    env.complete_risk(connection_grace_seconds=60)
+    env.engine.handle_command(cmd("set_mode", mode="auto"))
+    _fill_then_fail(env, monkeypatch)
+    _safe_tick(env)
+    assert len([r for r in env.broker.sent if r.action is OrderAction.OPEN]) == 1
+    (row,) = [o for o in env.repo.orders() if o.retcode == rc.LOCAL_UNKNOWN]
+    assert "result unknown" in row.result_comment
+
+
+def test_failed_journal_write_after_fill_is_adopted(env, monkeypatch):
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="auto"))
+    real = env.repo.open_trade
+    state = {"calls": 0}
+
+    def flaky(**fields):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise RuntimeError("database write failed")
+        return real(**fields)
+
+    monkeypatch.setattr(env.repo, "open_trade", flaky)
+    _safe_tick(env)
+    assert env.engine.modes.mode is Mode.OFF  # an engine error still falls back to Off
+    assert not env.repo.open_trades("live") and len(env.broker.positions()) == 1
+    _safe_tick(env, minutes=0)
+    (trade,) = env.repo.open_trades("live")
+    assert trade.position_ticket == env.broker.positions()[0].ticket
+    assert not env.engine.last_report.unexplained and env.engine.last_report.matched == 1
+
+
+class Broken(Counter):
+    """A strategy whose code raises on every candle."""
+
+    def evaluate(self, data, config):
+        raise ZeroDivisionError("division by zero in the strategy")
+
+
+def test_a_failing_strategy_is_isolated_and_switched_off(env):
+    eng = env.engine
+    env.complete_risk()
+    assert eng.handle_command(cmd("set_mode", mode="watch")).ok
+    healthy = Counter()
+    eng.strategies.update(quiet_range=healthy, order_block=Broken())
+    eng.strat_cfgs["order_block"] = eng.strat_cfgs["quiet_range"].model_copy(update={"name": "order_block"})
+    _safe_tick(env)  # order_block's baseline candle
+    for _ in range(3):
+        _safe_tick(env)
+    assert eng.modes.mode is Mode.WATCH  # the bot keeps running
+    assert len(healthy.seen) == 4  # the other strategy saw every candle
+    assert not env.bus.is_enabled("order_block", "EURUSD") and env.bus.is_enabled("quiet_range", "EURUSD")
+    assert len([e for e in env.repo.errors() if e.component == "strategy"]) == 3
+    assert eng._decisions["order_block:EURUSD"]["reason"].startswith("error: division by zero")
+    assert env.repo.audit_log(action="strategy_switched_off")
+
+
+def test_a_strategy_that_recovers_resets_its_fault_count(env):
+    eng = env.engine
+    env.complete_risk()
+    eng.handle_command(cmd("set_mode", mode="watch"))
+    flaky = Counter()
+    calls = {"n": 0}
+    real = flaky.evaluate
+
+    def sometimes(data, config):
+        calls["n"] += 1
+        if calls["n"] % 2:
+            raise ValueError("bad bar")
+        return real(data, config)
+
+    flaky.evaluate = sometimes
+    eng.strategies["quiet_range"] = flaky
+    for _ in range(6):
+        _safe_tick(env)
+    assert env.bus.is_enabled("quiet_range", "EURUSD") and eng.modes.mode is Mode.WATCH
+
+
+def test_restart_offers_the_owners_last_choice_but_stays_off(env, settings):
+    env.complete_risk()
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    env.engine.ai_auto = False
+    env.bus.remember_owner_choice(ai_auto=True)
+    env.engine.modes.force_off("bot shutting down")  # an automatic fall-back is not the owner's choice
+    assert env.bus.owner_choice() == {"mode": "auto", "ai_auto": True}
+    cursor = env.bus.read_events("watch")
+    eng2 = Engine(settings, MT5Client(env.broker, sleep=lambda s: None), env.repo, env.bus,
+                  strategies={"quiet_range": OneShot()}, wall=env.wall, order_sleep=lambda s: None)
+    eng2.boot(connect_attempts=1)
+    assert eng2.modes.mode is Mode.OFF and not eng2.ai_auto  # nothing resumes by itself
+    (offer,) = [e["data"] for _, e in env.bus.read_events("watch")[len(cursor):] if e["data"].get("resume")]
+    assert offer["resume"]["mode"] == "auto" and offer["resume"]["ai_auto"] is True
+
+
+def test_an_owner_stop_is_not_offered_again(env, settings):
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="watch"))
+    env.engine.handle_command(cmd("stop"))
+    assert env.bus.owner_choice()["mode"] == "off"
+    eng2 = Engine(settings, MT5Client(env.broker, sleep=lambda s: None), env.repo, env.bus,
+                  strategies={"quiet_range": OneShot()}, wall=env.wall, order_sleep=lambda s: None)
+    before = len(env.bus.read_events("w2"))
+    eng2.boot(connect_attempts=1)
+    assert not [e for _, e in env.bus.read_events("w2")[before:] if e["data"].get("resume")]
+
+
+def _redis_down(env, monkeypatch):
+    import redis as redis_lib
+
+    def boom(*a, **k):
+        raise redis_lib.exceptions.ConnectionError("Error 61 connecting to localhost:6380. Connection refused.")
+
+    monkeypatch.setattr(env.bus, "poll_commands", boom)
+    monkeypatch.setattr(env.bus, "beat", boom)
+
+
+def test_redis_blip_inside_the_infra_grace_keeps_the_mode_and_places_no_entries(env, monkeypatch):
+    env.complete_risk(infra_grace_seconds=30)
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    with monkeypatch.context() as m:
+        _redis_down(env, m)
+        _safe_tick(env, wall_s=6)
+        assert env.engine.modes.mode is Mode.AUTO and env.engine.infra_down
+        assert env.repo.signals() == [] and env.strat.fired == 0  # no new entries during the blip
+        _safe_tick(env, minutes=0, wall_s=6)
+        assert env.engine.modes.mode is Mode.AUTO
+    _safe_tick(env, minutes=0, wall_s=6)  # Redis answers again
+    assert not env.engine.infra_down and env.engine.modes.mode is Mode.AUTO
+    _safe_tick(env)
+    assert env.strat.fired == 1  # entries resume
+
+
+def test_redis_outage_beyond_the_infra_grace_falls_back_to_off(env, monkeypatch):
+    env.complete_risk(infra_grace_seconds=30)
+    env.engine.handle_command(cmd("set_mode", mode="approve"))
+    _redis_down(env, monkeypatch)
+    _safe_tick(env, wall_s=6)
+    _safe_tick(env, minutes=0, wall_s=31)
+    assert env.engine.modes.mode is Mode.OFF
+    assert "redis" in env.repo.mode_changes()[0].reason and "more than 30 s" in env.repo.mode_changes()[0].reason
+
+
+def test_without_infra_grace_a_redis_failure_falls_back_at_once(env, monkeypatch):
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="watch"))
+    _redis_down(env, monkeypatch)
+    _safe_tick(env)
+    assert env.engine.modes.mode is Mode.OFF and "redis" in env.repo.mode_changes()[0].reason
+
+
+def test_database_error_mid_step_uses_the_infra_grace(env, monkeypatch):
+    from sqlalchemy import exc as sa_exc
+
+    env.complete_risk(infra_grace_seconds=30)
+    env.engine.handle_command(cmd("set_mode", mode="auto"))
+
+    def down(*a, **k):
+        raise sa_exc.OperationalError("SELECT 1", {}, Exception("connection to server at 127.0.0.1 failed"))
+
+    monkeypatch.setattr(env.repo, "open_trades", down)
+    _safe_tick(env, wall_s=6)
+    assert env.engine.modes.mode is Mode.AUTO and env.engine.infra_down
+    _safe_tick(env, minutes=0, wall_s=31)
+    assert env.engine.modes.mode is Mode.OFF and "database" in env.repo.mode_changes()[0].reason
+
+
+def test_healthcheck_ping_runs_off_the_loop_and_only_when_configured(env, monkeypatch):
+    import threading
+
+    pinged = []
+    done = threading.Event()
+
+    def pinger(url):
+        pinged.append((url, threading.current_thread().name))
+        done.set()
+
+    env.engine.pinger = pinger
+    env.engine.heartbeat(force=True)
+    assert pinged == []  # HEALTHCHECK_URL empty: nothing is sent
+    env.engine.settings = env.engine.settings.model_copy(update={"healthcheck_url": "https://hc.example/ping/x"})
+    env.wall.t += 61
+    env.engine.heartbeat(force=True)
+    assert done.wait(2)
+    assert pinged == [("https://hc.example/ping/x", "healthcheck")]
+    env.wall.t += 5
+    env.engine.heartbeat(force=True)  # at most once a minute
+    assert len(pinged) == 1
+    monkeypatch.setattr(env.repo, "ping", lambda: False)
+    env.wall.t += 61
+    env.engine.heartbeat(force=True)  # unhealthy: no ping, so the outside service raises the alarm
+    assert len(pinged) == 1
+
+
+def test_idle_step_mt5_call_budget(env):
+    """Between candle closes a step reads the terminal only for what changes every step (Phase 2 budget: the
+    bridge answers every call over Wine/rpyc). Before: 15.5 calls per idle Auto step on these 4 symbols."""
+    env.complete_risk()
+    eng = env.engine
+    eng.handle_command(cmd("set_mode", mode="auto"))
+    for _ in range(3):
+        _safe_tick(env, minutes=0.01, wall_s=0.5)
+    before = dict(env.client.calls)
+    n = 20
+    for _ in range(n):
+        _safe_tick(env, minutes=0.01, wall_s=0.5)
+    used = {k: v - before.get(k, 0) for k, v in env.client.calls.items() if v - before.get(k, 0)}
+    assert used.get("copy_rates_from_pos", 0) == 0  # no bar can have closed: no bar reads
+    assert used["positions_get"] == n and used["server_time"] == n  # one snapshot per step
+    assert sum(used.values()) <= 6 * n
+
+
+def test_candles_are_still_detected_once_per_close(env):
+    env.complete_risk()
+    eng = env.engine
+    eng.handle_command(cmd("set_mode", mode="watch"))
+    counter = Counter()
+    eng.strategies["quiet_range"] = counter
+    for _ in range(int(3 * 5 * 60 / 30)):  # 3 M5 candles in 30 s steps
+        _safe_tick(env, minutes=0.5, wall_s=1)
+    assert len(counter.seen) in (2, 3) and len(set(counter.seen)) == len(counter.seen)
+
+
+def test_trades_today_are_counted_per_symbol_in_one_query(env):
+    now = env.clock.now()
+    _closed_bot_trade(env.repo, now, 5.0, symbol="GBPUSD")
+    _closed_bot_trade(env.repo, now, 5.0, symbol="GBPUSD")
+    _closed_bot_trade(env.repo, now - timedelta(days=2), 5.0, symbol="EURUSD")
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    assert env.repo.count_trades_by_symbol(day) == {"GBPUSD": 2}
+    st = env.engine.account_state(now, "GBPUSD")
+    assert st.trades_today["GBPUSD"] == 2 and st.trades_today["EURUSD"] == 0
+
+
+def test_live_break_even_moves_the_stop_at_the_broker(env, monkeypatch):
+    eng = env.engine
+    env.complete_risk()
+    data = eng.strat_cfgs["quiet_range"].model_dump()
+    data["defaults"]["management"] = {"breakeven_at_r": 0.5, "trail_atr_mult": None, "trail_after_r": None}
+    env.repo.save_config("quiet_range", data, "owner")
+    eng.load_configs()
+    eng.handle_command(cmd("set_mode", mode="auto"))
+    _safe_tick(env)
+    (trade,) = env.repo.open_trades("live")
+    (pos,) = env.client.positions()
+    assert pos.sl == pytest.approx(trade.initial_sl)
+    _shift_market(env, monkeypatch, 0.0015)  # the stop is 20 pips: 15 pips in profit is past 0.5R
+    _safe_tick(env, minutes=0, wall_s=1)
+    (pos,) = env.client.positions()
+    assert pos.sl == pytest.approx(pos.price_open) and pos.sl > trade.initial_sl
+    (trade,) = env.repo.open_trades("live")
+    assert trade.sl == pytest.approx(pos.price_open) and trade.initial_sl < trade.sl  # R stays on the initial stop
+    assert [o.action for o in env.repo.orders()][0] == "modify"
+
+
+def test_stops_changed_by_hand_at_the_broker_are_synced(env):
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="auto"))
+    _safe_tick(env)
+    (pos,) = env.client.positions()
+    env.broker._positions[pos.ticket].sl = round(pos.sl - 0.0005, 5)  # the owner widened it in MT5
+    _safe_tick(env, minutes=0, wall_s=1)
+    (trade,) = env.repo.open_trades("live")
+    assert trade.sl == pytest.approx(pos.sl - 0.0005)
+    assert env.engine.last_report.stops_changed and env.engine.modes.mode is Mode.AUTO
+
+
+def test_approval_refused_when_price_crossed_the_target_meanwhile(env, monkeypatch):
+    env.complete_risk(max_entry_drift_r=5.0)
+    env.engine.handle_command(cmd("set_mode", mode="approve"))
+    _safe_tick(env)
+    (pending,) = env.bus.pending_approvals()
+    _shift_market(env, monkeypatch, 0.0025)  # past the 20-pip target
+    ack = env.engine.handle_command(cmd("approve", signal_id=pending["signal_id"]))
+    assert not ack.ok and "crossed the stop or target" in ack.message
+    assert env.repo.get_signal(pending["signal_id"]).status == "rejected" and env.client.positions() == []
+
+
+def test_approval_blocked_by_a_limit_reached_meanwhile(env):
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="approve"))
+    _safe_tick(env)
+    (pending,) = env.bus.pending_approvals()
+    _closed_bot_trade(env.repo, env.clock.now(), -400.0)  # the bot lost 4% today meanwhile (limit 3%)
+    env.engine._pnl_cache = None
+    ack = env.engine.handle_command(cmd("approve", signal_id=pending["signal_id"]))
+    assert not ack.ok and "daily loss" in ack.message
+    assert env.engine.modes.mode is Mode.OFF and env.repo.get_signal(pending["signal_id"]).status == "blocked"
+
+
+def test_owner_rejects_an_approval(env):
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="approve"))
+    _safe_tick(env)
+    (pending,) = env.bus.pending_approvals()
+    assert env.engine.handle_command(cmd("reject", signal_id=pending["signal_id"])).ok
+    assert env.repo.get_signal(pending["signal_id"]).status == "rejected" and env.bus.pending_approvals() == []
+    assert not env.engine.handle_command(cmd("reject", signal_id=pending["signal_id"])).ok  # answered once only

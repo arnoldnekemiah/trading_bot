@@ -3,31 +3,33 @@
 Each step: handle owner commands -> heartbeat -> connection/limit/spread checks (auto fall-back to Off) ->
 strategies on newly closed candles -> paper trades -> position management + time exits -> reconcile ->
 expire approvals -> equity snapshot -> publish state.
+
+The analysis and trade plans (bot/engine_analysis.py) and the AI chart ideas (bot/engine_ai.py) are mixins of the
+same Engine: one object, one MT5 owner, split into files by subject.
 """
 
 from __future__ import annotations
 
 import math
 import os
+import threading
 import time
+import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
+import redis
 from loguru import logger
+from sqlalchemy import exc as sa_exc
 
 from bot import retcodes as rc
 from bot.adapters.base import AdapterError
 from bot.analysis import (
     AI_MAGIC,
-    AI_MAX_HOLD_MINUTES,
-    AI_MAX_OPEN,
     AI_STRATEGY,
-    ANALYSIS_TIMEFRAMES,
-    check_ai_trade,
-    market_view,
 )
 from bot.bus import Ack, Bus, Command, CommandType, EventType
 from bot.config import (
@@ -39,13 +41,15 @@ from bot.config import (
     uses_trade_exit,
     validate_config,
 )
-from bot.domain import AccountTradeMode, Mode, Position, Side, Signal
+from bot.domain import Mode, Position, Side, Signal
+from bot.engine_ai import AiMixin
+from bot.engine_analysis import AnalysisMixin
 from bot.feed import SignalFeed
 from bot.indicators import atr
 from bot.market import CandleTracker, closed_bars
 from bot.modes import ModeController
 from bot.mt5_client import MT5Client
-from bot.news import event_dict, symbol_currencies
+from bot.news import event_dict, feed_text, symbol_currencies
 from bot.orders import OrderManager, managed_sl, signal_id_from_comment
 from bot.paper import PaperTracker
 from bot.reconciler import Reconciler
@@ -57,11 +61,9 @@ from bot.risk import (
     account_breach,
     check_entry,
     entry_guards,
-    size_position,
     spread_points,
 )
 from bot.strategies import STRATEGIES, MarketData, Strategy
-from bot.strategies.structure import exit_time
 
 # Owner-triggered test trade (Telegram /trade): a Signal like any other, so it passes the same risk checks, sizing,
 # SL/TP rules, approval flow, journal, Telegram messages and reconciliation as a strategy signal.
@@ -69,8 +71,19 @@ MANUAL_STRATEGY = "manual"
 MANUAL_MAGIC = 260199
 MANUAL_STOP_PCT = 0.25  # stop distance as % of price when the owner gives no points (clears spreads and noise)
 MANUAL_HOLD_MINUTES = 30  # time exit, so a test never lingers
-NEAR_TRIGGER_ATR = 0.3  # "setup forming": price this close (in ATR) to a strategy's trigger inside its entry hours
-TRIGGER_LEVELS = {"buy above", "sell below", "VAH", "VAL", "POC"}  # plan levels that are entry triggers
+STRATEGY_MAX_FAILURES = 3  # a strategy/pair that raises on this many candles in a row is switched off
+# Redis or Postgres unreachable (not a bug in a query): handled with the risk config's infra_grace_seconds
+INFRA_ERRORS = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, sa_exc.OperationalError,
+                sa_exc.InterfaceError, sa_exc.TimeoutError)
+HEALTHCHECK_EVERY_S = 60
+
+
+def http_ping(url: str) -> None:
+    """One GET to the dead-man's-switch URL (run in a thread: the loop never waits on the network)."""
+    try:
+        urllib.request.urlopen(url, timeout=10).close()  # noqa: S310
+    except Exception as e:
+        logger.warning("healthcheck ping failed: {}", e)
 
 
 @dataclass
@@ -78,16 +91,15 @@ class Timers:
     heartbeat: float = 0.0
     health: float = 0.0
     reconnect: float = 0.0
+    healthcheck: float = 0.0
+    peak: float = 0.0
+    calendar: float = 0.0
     equity: float = 0.0
     state: float = 0.0
     account: float = 0.0
 
 
-def _zone_key(z: dict) -> tuple:
-    return z["side"], z["low"], z["high"]
-
-
-class Engine:
+class Engine(AnalysisMixin, AiMixin):
     def __init__(self, settings: Settings, client: MT5Client, repo, bus: Bus, *, news: NewsCalendar | None = None,
                  strategies: dict[str, Strategy] | None = None, wall: Callable[[], float] = time.time,
                  order_sleep: Callable[[float], None] = time.sleep, feed: SignalFeed | None = None):
@@ -121,7 +133,13 @@ class Engine:
         # "strategy:symbol" -> the latest check on a closed candle (why there is or is not a trade), in the state
         self._decisions: dict[str, dict] = {}
         self._near_sent: set[tuple] = set()  # (day, strategy, symbol, level) already announced as "setup forming"
+        self._strategy_failures: dict[tuple[str, str], int] = {}  # (strategy, symbol) -> faults in a row
         self.ai_auto = False  # AI scanner (FR-36): off at every boot, like the mode; only the owner switches it on
+        self._news_stale = False  # the owner was told that the calendar feed is stale
+        self._calendar: list[dict] | None = None  # calendar_events() of the last minute
+        self._infra_since: float | None = None  # wall time Redis/Postgres were first seen unreachable
+        self._infra_failed_now = False  # an infra failure in the current step
+        self.pinger: Callable[[str], None] = http_ping
         self.last_report = None
 
     # ------------------------------------------------------------------ config
@@ -134,10 +152,12 @@ class Engine:
             _, data = self.repo.seed_config(name, load_strategy_config(name, self.settings.config_dir).model_dump())
             self.strat_cfgs[name] = validate_config(name, data)  # type: ignore[assignment]
         self.reconciler.magics = {c.magic for c in self.strat_cfgs.values()} | {MANUAL_MAGIC, AI_MAGIC}
+        self.reconciler.risk_version = self.risk_cfg.version
         self.news = self._news_source if self.risk_cfg.news.enabled else None  # the active (DB) risk config decides
         if hasattr(self._news_source, "use_feed"):  # the calendar is still shown (state, Telegram) with the guard off
             self._news_source.use_feed = self.risk_cfg.news.feed
         self._peak_equity = 0.0  # re-read with the (possibly new) drawdown_peak_since on the next refresh
+        self.t.peak = 0.0
         self._pnl_cache = None
         for name, cfg in self.strat_cfgs.items():  # zone time exits must stay ahead of the broker rollover
             if uses_trade_exit(name):
@@ -181,6 +201,10 @@ class Engine:
     # ------------------------------------------------------------------ lifecycle
 
     def boot(self, connect_attempts: int | None = None) -> None:
+        try:
+            choice = self.bus.owner_choice() or {}
+        except Exception:
+            choice = {}
         self.modes.boot()  # Off before anything else
         for sid in self.bus.clear_approvals():
             self.repo.set_signal_status(sid, "expired", "bot restarted before an answer")
@@ -193,6 +217,19 @@ class Engine:
         self.paper_resume()
         self.heartbeat(force=True)
         self.publish_state(force=True)
+        self._offer_resume(choice)
+
+    def _offer_resume(self, choice: dict) -> None:
+        """After a restart: offer the owner's last choice back (Telegram buttons). Nothing resumes by itself."""
+        mode = choice.get("mode") if choice.get("mode") in ("watch", "approve", "auto") else None
+        ai = bool(choice.get("ai_auto")) and mode in ("approve", "auto")
+        if mode is None:
+            return
+        self.bus.publish_event(EventType.ALERT, {
+            "title": "Bot restarted in Off",
+            "message": f"Before the restart you had chosen {mode.upper()}" + (" with the AI scanner on" if ai else "")
+                       + ". Nothing resumes by itself: tap to resume.",
+            "resume": {"mode": mode, "ai_auto": ai, "at": time.time()}})
 
     def _on_connected(self, title: str = "MT5 reconnected (mode Off)") -> None:
         acc = self.client.account
@@ -205,9 +242,10 @@ class Engine:
         msg = f"boot reconcile: {report.summary()}"
         logger.info(msg)
         self.repo.audit("system", "bot", "reconcile_boot", {
-            "summary": report.summary(), "closed": report.closed,
+            "summary": report.summary(), "closed": report.closed, "adopted": [a["ticket"] for a in report.adopted],
             "unexplained": [p.ticket for p in report.unexplained], "manual": [p.ticket for p in report.manual]})
         self.bus.publish_event(EventType.ALERT, {"title": title, "message": msg})
+        self._announce_adopted(report.adopted)
         for sym in self.enabled_symbols():
             for name, cfg in self.strat_cfgs.items():
                 if sym in cfg.symbols:
@@ -238,15 +276,39 @@ class Engine:
         logger.info("bot stopped")
 
     def _safe_step(self) -> None:
+        self._infra_failed_now = False
         try:
             self.step()
         except AdapterError as e:  # an MT5 call failed mid-step: the client is disconnected now; the grace decides
             logger.warning("step interrupted by an MT5 error: {}", e)
             self._error("mt5", str(e))
+        except INFRA_ERRORS as e:  # Redis/Postgres unreachable: infra_grace_seconds decides
+            self._infra_down("redis" if isinstance(e, redis.exceptions.RedisError) else "database", e)
         except Exception as e:  # never die silently with trading on
             logger.exception("step failed: {}", e)
             self._error("engine", str(e))
             self.modes.force_off(f"engine error: {e}")
+        if not self._infra_failed_now and self._infra_since is not None:
+            logger.info("redis and database reachable again after {:.0f} s", self.wall() - self._infra_since)
+            self._infra_since = None
+
+    def _infra_down(self, what: str, e: Exception) -> None:
+        """Redis or Postgres failed. With infra_grace_seconds the owner's mode is kept that long (no new entries
+        meanwhile), then the bot falls back to Off; with 0 it falls back at once."""
+        self._infra_failed_now = True
+        w = self.wall()
+        grace = self.risk_cfg.infra_grace_seconds
+        if self._infra_since is None:
+            self._infra_since = w
+            logger.error("{} unreachable: {}", what, e)
+            if self.modes.trading and grace:
+                logger.warning("keeping mode {} for up to {} s (no new entries)", self.modes.mode.value, grace)
+        if self.modes.trading and w - self._infra_since >= grace:
+            self.modes.force_off(f"{what} unreachable" + (f" for more than {grace} s" if grace else "") + f": {e}")
+
+    @property
+    def infra_down(self) -> bool:
+        return self._infra_since is not None
 
     def end_session(self) -> Path | None:
         """After every bot run: write the session's performance PDF and announce it (Telegram sends it too)."""
@@ -283,6 +345,13 @@ class Engine:
     # ------------------------------------------------------------------ the loop
 
     def step(self) -> None:
+        self.client.begin_step()  # positions and server time: one read per step
+        try:
+            self._step()
+        finally:
+            self.client.end_step()
+
+    def _step(self) -> None:
         self.process_commands()
         self.heartbeat()
         if not self.check_connection():
@@ -293,7 +362,8 @@ class Engine:
         self.refresh_account(now)
         self.check_limits()
         self.check_spreads(now)
-        self.collect_signals(now)
+        if not self.infra_down:  # Redis/Postgres just failed: no new entries until they answer again
+            self.collect_signals(now)
         self.paper.update(now)
         self.manage_positions(now)
         self.reconcile(now)
@@ -308,14 +378,27 @@ class Engine:
         if not force and w - self.t.heartbeat < self.settings.heartbeat_interval_s:
             return
         self.t.heartbeat = w
+        healthy = True
         try:
             self.bus.beat(pid=os.getpid(), mode=self.modes.mode.value, connected=self.client.connected,
                           bridge=self.client.adapter.name)
         except Exception as e:
             logger.error("heartbeat to redis failed: {}", e)
-            self.modes.force_off("heartbeat to redis failed")
+            self._infra_down("redis heartbeat", e)
+            healthy = False
         if not self.repo.ping():
-            self.modes.force_off("database unavailable (heartbeat)")
+            self._infra_down("database", RuntimeError("ping failed"))
+            healthy = False
+        if healthy:
+            self.ping_healthcheck(w)
+
+    def ping_healthcheck(self, w: float) -> None:
+        """Dead-man's switch (HEALTHCHECK_URL): one ping a minute while the loop, Redis and Postgres are healthy."""
+        url = getattr(self.settings, "healthcheck_url", "")
+        if not url or w - self.t.healthcheck < HEALTHCHECK_EVERY_S:
+            return
+        self.t.healthcheck = w
+        threading.Thread(target=self.pinger, args=(url,), name="healthcheck", daemon=True).start()
 
     def check_connection(self) -> bool:
         """Health-check the MT5 link. A lost link keeps the owner's mode for `connection_grace_seconds` (no
@@ -343,7 +426,17 @@ class Engine:
         return False
 
     def calendar_events(self, hours: float = 48) -> list[dict]:
-        """Upcoming medium/high events for the currencies the bot trades (the feed loads even with the guard off)."""
+        """Upcoming medium/high events for the currencies the bot trades (the feed loads even with the guard off).
+        The state carries it every second; it is rebuilt once a minute."""
+        w = self.wall()
+        if hours == 48 and w - self.t.calendar < 60 and self._calendar is not None:
+            return self._calendar
+        events = self._calendar_events(hours)
+        if hours == 48:
+            self.t.calendar, self._calendar = w, events
+        return events
+
+    def _calendar_events(self, hours: float) -> list[dict]:
         source = self._news_source
         if source is None or not hasattr(source, "upcoming"):
             return []
@@ -365,6 +458,21 @@ class Engine:
             refresh()
         except Exception as e:
             logger.warning("news refresh failed: {}", e)
+        status = self.news_status()
+        if status is None or bool(status["stale"]) == self._news_stale:
+            return
+        self._news_stale = bool(status["stale"])
+        if self._news_stale:
+            self._error("news", "calendar feed stale: " + feed_text(status), status)
+            self.bus.publish_event(EventType.ALERT, {"title": "News calendar feed is stale",
+                                                     "message": feed_text(status)})
+        else:
+            self.bus.publish_event(EventType.ALERT, {"title": "News calendar feed is back",
+                                                     "message": f"{status['events']} events loaded."})
+
+    def news_status(self) -> dict | None:
+        status = getattr(self._news_source, "status", None)
+        return status() if status is not None else None
 
     def refresh_account(self, now: datetime) -> None:
         acc = self.client.account_info()
@@ -376,8 +484,12 @@ class Engine:
             self._day = day
             start = datetime(day.year, day.month, day.day, tzinfo=UTC)
             self._day_start_equity = self.repo.first_equity_since(start) or acc.equity
-        since = self.risk_cfg.drawdown_peak_since_dt
-        self._peak_equity = max(self._peak_equity, self.repo.peak_equity(since) or 0.0, acc.equity)
+        w = self.wall()
+        if w - self.t.peak >= 60:  # the recorded peak only grows with the 60 s equity snapshots
+            self.t.peak = w
+            self._peak_equity = max(self._peak_equity, self.repo.peak_equity(self.risk_cfg.drawdown_peak_since_dt)
+                                    or 0.0)
+        self._peak_equity = max(self._peak_equity, acc.equity)
 
     def account_state(self, now: datetime, extra_symbol: str | None = None) -> AccountState:
         acc = self.client.account
@@ -387,7 +499,8 @@ class Engine:
             by_sym[p.symbol] = by_sym.get(p.symbol, 0) + 1
         start = datetime(now.year, now.month, now.day, tzinfo=UTC)
         syms = set(self.enabled_symbols()) | ({extra_symbol} if extra_symbol else set())
-        today = {s: self.repo.count_trades_since(s, start, ("live",)) for s in syms}
+        counts = self.repo.count_trades_by_symbol(start, ("live",))
+        today = {s: counts.get(s, 0) for s in syms}
         pnl_today, drawdown = self.bot_pnl(now, positions)
         return AccountState(equity=acc.equity, day_start_equity=self._day_start_equity or acc.equity,
                             peak_equity=self._peak_equity or acc.equity, open_total=len(positions),
@@ -473,61 +586,58 @@ class Engine:
                 bar_open = self.candles.new_closed(self.client, sym, cfg.timeframe, now, name)
                 if bar_open is None or not self.modes.trading or not self.bus.is_enabled(name, sym):
                     continue
-                zones = hasattr(strat, "active_zones")
-                wants = strat.wants(bar_open, cfg, sym)
-                if not wants:
-                    self._note_decision(name, sym, bar_open, "outside its entry hours")
-                if not wants and not zones:
+                try:  # a fault in one strategy's code costs that strategy/pair only, not the whole bot
+                    decision, bars, tick = self._evaluate(name, cfg, strat, sym, bar_open, now)
+                except AdapterError:
+                    raise  # MT5 failed: the connection grace decides, as for any MT5 call
+                except Exception as e:
+                    self._strategy_failed(name, sym, bar_open, e)
                     continue
-                bars = closed_bars(self.client, sym, cfg.timeframe, strat.history_bars(cfg, sym), now)
-                if zones:  # zones form at any hour; they are traded inside the session
-                    self.announce_new_zones(name, cfg, sym, bars, now)
-                if not wants:
+                self._strategy_failures.pop((name, sym), None)
+                if decision is None:
                     continue
-                tick = self.client.tick(sym)
-                decision = strat.evaluate(MarketData(sym, bars, tick, self.client.spec(sym)), cfg)
-                logger.debug("{} {} {}: {}", name, sym, bar_open, decision.reason)
-                self._note_decision(name, sym, bar_open, decision.reason, decision.signal is not None)
                 if decision.signal is not None:
                     self.handle_signal(decision.signal, cfg, bars)
                 else:
                     self.setup_forming(name, cfg, sym, bars, tick, now)
 
-    def setup_forming(self, name: str, cfg: StrategyConfig, sym: str, bars: pd.DataFrame, tick, now: datetime) -> None:
-        """Inside the entry hours with no signal yet: tell the owner when price is within NEAR_TRIGGER_ATR of a
-        trigger level (breakout buy/sell trigger, VAH/VAL/POC) or of a fresh zone's entry, once per level per day."""
-        strat = self.strategies[name]
-        if len(bars) < 50:
+    def _evaluate(self, name: str, cfg: StrategyConfig, strat: Strategy, sym: str, bar_open: datetime,
+                  now: datetime) -> tuple:
+        """(decision or None outside the entry hours, bars, tick) for one strategy on a newly closed candle."""
+        zones = hasattr(strat, "active_zones")
+        wants = strat.wants(bar_open, cfg, sym)
+        if not wants:
+            self._note_decision(name, sym, bar_open, "outside its entry hours")
+            if not zones:
+                return None, None, None
+        bars = closed_bars(self.client, sym, cfg.timeframe, strat.history_bars(cfg, sym), now)
+        if zones:  # zones form at any hour; they are traded inside the session
+            self.announce_new_zones(name, cfg, sym, bars, now)
+        if not wants:
+            return None, bars, None
+        tick = self.client.tick(sym)
+        decision = strat.evaluate(MarketData(sym, bars, tick, self.client.spec(sym)), cfg)
+        logger.debug("{} {} {}: {}", name, sym, bar_open, decision.reason)
+        self._note_decision(name, sym, bar_open, decision.reason, decision.signal is not None)
+        return decision, bars, tick
+
+    def _strategy_failed(self, name: str, sym: str, bar_open: datetime, e: Exception) -> None:
+        """Record a strategy fault; after STRATEGY_MAX_FAILURES in a row the pair is switched off (the owner switches
+        it back on), and every other strategy/pair keeps trading."""
+        n = self._strategy_failures.get((name, sym), 0) + 1
+        self._strategy_failures[(name, sym)] = n
+        logger.opt(exception=e).error("{} {} failed on the {} candle ({} in a row)", name, sym, bar_open, n)
+        self._note_decision(name, sym, bar_open, f"error: {e}")
+        self._error("strategy", f"{name} {sym} failed ({n} in a row): {e}", {"strategy": name, "symbol": sym})
+        if n < STRATEGY_MAX_FAILURES:
             return
-        try:
-            a = float(atr(bars).iloc[-1])
-            mid = (tick.bid + tick.ask) / 2
-            spec = self.client.spec(sym)
-            near: list[tuple[str, float]] = []
-            if hasattr(strat, "plan_levels"):
-                lv = strat.plan_levels(bars, cfg, sym, spec)["levels"]
-                near = [(k, v) for k, v in lv.items() if k in TRIGGER_LEVELS]
-            elif hasattr(strat, "active_zones"):
-                item = self.plan_item(name, cfg, sym, bars) or {}
-                near = [(f"{z['side']} zone {z['low']}-{z['high']}", z["entry"]) for z in item.get("zones", [])]
-        except Exception as e:
-            logger.error("setup check {} {} failed: {}", name, sym, e)
-            return
-        day = now.date()
-        self._near_sent = {k for k in self._near_sent if k[0] == day}
-        for label, level in near:
-            dist = abs(mid - level) / a if a > 0 else None
-            key = (day, name, sym, label)
-            if dist is None or dist > NEAR_TRIGGER_ATR or key in self._near_sent:
-                continue
-            self._near_sent.add(key)
-            where = "above" if mid > level else "below"
-            self.bus.publish_event(EventType.ALERT, {
-                "title": f"Setup forming: {sym} {name.replace('_', ' ')}",
-                "message": f"Price {spec.round_price(mid)} is {dist:.2f} ATR {where} {label} "
-                           f"{spec.round_price(level)}. The rules decide on the next closed {cfg.timeframe} candle"
-                           + (" (Approve: you get Yes/No; Auto: it trades)." if self.modes.places_orders
-                              else " (Watch: paper trade only).")})
+        self.bus.set_switch(name, sym, False)
+        self._strategy_failures.pop((name, sym), None)
+        self.repo.audit("system", "bot", "strategy_switched_off", {"strategy": name, "symbol": sym, "error": str(e)})
+        self.bus.publish_event(EventType.ALERT, {
+            "title": f"{name.replace('_', ' ')} {sym} switched off",
+            "message": f"It failed on {n} candles in a row ({e}). The other strategies keep trading. Switch it back "
+                       "on from the dashboard Live page once the cause is fixed."})
 
     def _note_decision(self, name: str, sym: str, bar_open: datetime, reason: str, signal: bool = False) -> None:
         self._decisions[f"{name}:{sym}"] = {"candle_utc": f"{bar_open:%Y-%m-%d %H:%M}", "reason": reason,
@@ -633,66 +743,7 @@ class Engine:
         self.repo.set_signal_status(signal.id, "blocked", reason)
         self.bus.publish_event(EventType.SIGNAL_BLOCKED, {**event, "reason": reason})
 
-    # ------------------------------------------------------------------ analysis on demand (FR-32, FR-33)
-
-    def analyze(self, symbol: str) -> dict:
-        """ANALYZE: the chart in numbers (trend per timeframe, levels, sessions, spread, news) plus every
-        strategy's verdict on the last closed candle, its plan, and the exact trade where the rules trigger now."""
-        symbol = symbol.upper().replace("/", "").strip()
-        if not self.client.connected:
-            return {"symbol": symbol, "error": "MT5 not connected"}
-        try:
-            spec, tick = self.client.spec(symbol), self.client.tick(symbol)
-        except Exception as e:
-            return {"symbol": symbol, "error": f"symbol not available at the broker ({e})"}
-        now = self.now()
-        frames = {tf: closed_bars(self.client, symbol, tf, n, now) for tf, n in ANALYSIS_TIMEFRAMES}
-        view = market_view(symbol, frames, tick.bid, tick.ask, spec.point, spec.digits, now,
-                           self.risk_cfg.symbol(symbol).max_spread_points, spec.is_crypto)
-        source = self._news_source
-        view["events"] = ([event_dict(e) for e in source.upcoming(now, 24, symbol_currencies(symbol))]
-                          if source is not None and hasattr(source, "upcoming") else [])
-        view["strategies"] = [self._strategy_view(name, cfg, symbol, spec, tick, now)[0]
-                              for name, cfg in self.strat_cfgs.items()]
-        view["mode"] = self.modes.mode.value
-        m15 = frames.get("M15")
-        view["chart"] = chart_from_bars(m15, "M15", last=120) if m15 is not None and len(m15) else None
-        return view
-
-    def _strategy_view(self, name: str, cfg: StrategyConfig, sym: str, spec, tick,
-                       now: datetime) -> tuple[dict, Signal | None, pd.DataFrame | None]:
-        """One strategy on one instrument now (enabled there or not): verdict, plan, signal."""
-        strat = self.strategies[name]
-        out: dict = {"strategy": name, "timeframe": cfg.timeframe,
-                     "enabled": sym in cfg.symbols and self.bus.is_enabled(name, sym)}
-        try:
-            bars = closed_bars(self.client, sym, cfg.timeframe, strat.history_bars(cfg, sym), now)
-            if len(bars) < 50:
-                out["decision"] = "not enough history"
-                return out, None, None
-            signal = None
-            if strat.wants(bars.index[-1].to_pydatetime(), cfg, sym):
-                d = strat.evaluate(MarketData(sym, bars, tick, spec), cfg)
-                out["decision"], signal = d.reason, d.signal
-            else:
-                out["decision"] = "outside its entry hours"
-            if signal is not None:
-                out["signal"] = {"side": signal.side.value, "entry": signal.entry, "sl": signal.sl, "tp": signal.tp,
-                                 "rr": round(abs(signal.tp - signal.entry) / signal.risk_distance, 2)
-                                 if signal.risk_distance else None, "reason": signal.reason}
-            if hasattr(strat, "plan_levels"):
-                lv = strat.plan_levels(bars, cfg, sym, spec)
-                out["plan"] = lv["lines"]
-                out["levels"] = {k: spec.round_price(v) for k, v in lv["levels"].items()}
-            elif hasattr(strat, "active_zones"):
-                zones = (self.plan_item(name, cfg, sym, bars) or {}).get("zones", [])[:3]
-                out["plan"] = [f"{z['side'].upper()} zone {z['low']}-{z['high']}: entry ~{z['entry']} SL {z['sl']} "
-                               f"TP {z['tp']} ({z['distance_atr']} ATR away)" for z in zones]
-            return out, signal, bars
-        except Exception as e:
-            logger.error("analysis {} {} failed: {}", name, sym, e)
-            out["decision"] = f"error: {e}"
-            return out, None, None
+    # ------------------------------------------------------------------ owner-confirmed trades (FR-32, FR-33)
 
     def take_signal(self, signal: Signal, actor: str, cfg: StrategyConfig | None = None,
                     bars: pd.DataFrame | None = None) -> tuple[bool, str]:
@@ -722,196 +773,6 @@ class Engine:
         ok = self.execute(signal, decision.volume, self._magic_for(signal.strategy), actor)
         return ok, f"{head}: " + (f"sent, {decision.reason}" if ok else "order failed (see errors)")
 
-    def execute_setup(self, symbol: str, strategy: str, actor: str) -> tuple[bool, str]:
-        """EXECUTE_SETUP: re-run the strategy on the last closed candle; trade only if it still signals."""
-        symbol = symbol.upper().replace("/", "").strip()
-        if not self.client.connected:
-            return False, "MT5 not connected"
-        if not self.modes.places_orders:
-            return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
-        cfg = self.strat_cfgs.get(strategy)
-        if cfg is None:
-            return False, f"unknown strategy {strategy}"
-        try:
-            spec, tick = self.client.spec(symbol), self.client.tick(symbol)
-        except Exception as e:
-            return False, f"symbol {symbol} not available ({e})"
-        view, signal, bars = self._strategy_view(strategy, cfg, symbol, spec, tick, self.now())
-        if signal is None:
-            return False, f"no {strategy} setup on {symbol} now: {view.get('decision')}"
-        if not view["enabled"]:
-            signal = replace(signal, reason=f"{signal.reason} [owner-confirmed; strategy not enabled on {symbol}]")
-        return self.take_signal(signal, actor, cfg, bars)
-
-    def _demo(self) -> bool:
-        acc = self.client.account
-        return acc is not None and acc.trade_mode is AccountTradeMode.DEMO
-
-    def set_ai_auto(self, enabled: bool, actor: str, source: str) -> tuple[bool, str]:
-        """AI_AUTO: the owner switches the AI scanner on or off (FR-36). On a demo account in Auto its ideas trade
-        by themselves; in Approve (or on a live account) they come as Yes/No. Never on outside a demo account."""
-        if enabled and not self._demo():
-            return False, "the AI scanner trades by itself only on a demo account; this one is not (or MT5 is down)"
-        was, self.ai_auto = self.ai_auto, enabled
-        self.repo.audit(actor, source, "ai_auto", {"from": was, "to": enabled, "mode": self.modes.mode.value})
-        what = ("on: every hour it reads each open market's chart; in Auto it trades its best idea itself (demo), "
-                "in Approve it asks Yes/No") if enabled else "off: AI ideas only when you ask, and only with Confirm"
-        self.bus.publish_event(EventType.ALERT, {"title": f"AI scanner {'ON' if enabled else 'OFF'}",
-                                                 "message": f"{what} (by {actor})"})
-        return True, f"AI scanner {what}"
-
-    def ai_trade(self, a: dict, actor: str) -> tuple[bool, str]:
-        """AI_TRADE: an AI chart idea the owner confirmed, or (auto=true) one the AI scanner trades by itself, which
-        needs the scanner on, mode Auto and a demo account. Checked again here (sides, 0.5-4 ATR stop, RR), then
-        the normal risk check and sizing; closes after AI_MAX_HOLD_MINUTES and before the daily rollover."""
-        symbol = str(a.get("symbol", "")).upper().replace("/", "").strip()
-        if not self.client.connected:
-            return False, "MT5 not connected"
-        if not self.modes.places_orders:
-            return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
-        auto = bool(a.get("auto"))
-        if auto and not (self.ai_auto and self.modes.mode is Mode.AUTO and self._demo()):
-            return False, ("AI idea not traded by itself: that needs the AI scanner on (/ai on), mode Auto and a "
-                           "demo account; it needs your Yes otherwise")
-        if auto:
-            n_ai = sum(1 for p in self.client.positions({AI_MAGIC}) if p.magic == AI_MAGIC)
-            if n_ai >= AI_MAX_OPEN:
-                return False, f"AI idea not traded: {n_ai} AI trades already open (max {AI_MAX_OPEN})"
-        try:
-            side = Side(str(a.get("side", "")).lower())
-            sl, tp = float(a["sl"]), float(a["tp"])
-            spec, tick = self.client.spec(symbol), self.client.tick(symbol)
-        except (KeyError, TypeError, ValueError, AdapterError) as e:
-            return False, f"bad AI trade request: {e}"
-        now = self.now()
-        h1 = closed_bars(self.client, symbol, "H1", 60, now)
-        a_h1 = float(atr(h1).iloc[-1]) if len(h1) > 20 else None
-        entry = tick.price_for(side)
-        problem = check_ai_trade(side.value, entry, sl, tp, a_h1)
-        if problem:
-            return False, f"AI idea refused: {problem}"
-        until = exit_time(now, AI_MAX_HOLD_MINUTES, True, self.risk_cfg.rollover_utc)
-        if until - now < timedelta(minutes=60):
-            return False, ("AI idea refused: less than an hour before the daily rollover "
-                           f"({self.risk_cfg.rollover_utc} UTC)")
-        how = "traded by the AI scanner (demo, Auto)" if auto else f"confirmed by {actor}"
-        why = f"AI chart idea (untested), {how}: {str(a.get('reasoning', ''))[:300]}"
-        sig = Signal(AI_STRATEGY, symbol, side, spec.round_price(entry), spec.round_price(sl), spec.round_price(tp),
-                     why, now, until, 0, timeframe="H1", created_at=tick.time)
-        try:
-            sig.validate()
-        except ValueError as e:
-            return False, f"AI idea refused: {e}"
-        m15 = closed_bars(self.client, symbol, "M15", 120, now)
-        return self.take_signal(sig, actor, None, m15 if len(m15) else None)
-
-    def ai_paper(self, a: dict) -> tuple[bool, str]:
-        """AI_PAPER: an AI scanner idea that was not traded (lower-ranked, weak, against the trend, ...) becomes a
-        paper trade of strategy ai_chart, so the AI's ideas are measured without risk (FR-36). Any mode."""
-        symbol = str(a.get("symbol", "")).upper().replace("/", "").strip()
-        if not self.client.connected:
-            return False, "MT5 not connected"
-        try:
-            side = Side(str(a.get("side", "")).lower())
-            sl, tp = float(a["sl"]), float(a["tp"])
-            spec, tick = self.client.spec(symbol), self.client.tick(symbol)
-        except (KeyError, TypeError, ValueError, AdapterError) as e:
-            return False, f"bad AI paper request: {e}"
-        now = self.now()
-        entry = tick.price_for(side)
-        if (entry - sl) * side.sign <= 0 or (tp - entry) * side.sign <= 0:
-            return False, "AI paper idea: price already beyond its stop or target"
-        why = (f"AI chart idea (untested), paper ({str(a.get('why', 'not traded'))[:80]}): "
-               f"{str(a.get('reasoning', ''))[:240]}")
-        until = exit_time(now, AI_MAX_HOLD_MINUTES, True, self.risk_cfg.rollover_utc)
-        sig = Signal(AI_STRATEGY, symbol, side, spec.round_price(entry), spec.round_price(sl), spec.round_price(tp),
-                     why, now, until, 0, timeframe="H1", created_at=tick.time)
-        self.repo.add_signal(sig, self.modes.mode.value, "paper")
-        self.paper.open(sig, tick, spread_points(tick, spec), risk_version=self.risk_cfg.version)
-        return True, f"AI idea on {symbol} tracked as a paper trade"
-
-    # ------------------------------------------------------------------ trade plan (zones being watched)
-
-    def plan_item(self, name: str, cfg: StrategyConfig, sym: str, bars: pd.DataFrame) -> dict | None:
-        """Fresh zones of a zone engine on one symbol with planned entry/SL/TP and size (all, nearest first)."""
-        strat = self.strategies[name]
-        if not hasattr(strat, "active_zones") or len(bars) < 50:
-            return None
-        spec, tick = self.client.spec(sym), self.client.tick(sym)
-        x = strat.context(bars, strat.prepare(bars, cfg, sym))
-        i = len(bars) - 1
-        p = strat.params(cfg, sym)
-        a = float(x["atr"][i])
-        mid = (tick.bid + tick.ask) / 2
-        acc = self.client.account
-        risk_pct = self.risk_cfg.limits.risk_per_trade_pct or 0.0
-        zones = []
-        for z in strat.active_zones(x, i, sym, cfg):
-            size = size_position(acc.equity if acc else 0.0, risk_pct, z["entry"], z["sl"], spec)
-            zones.append({**{k: spec.round_price(z[k]) for k in ("low", "high", "entry", "sl", "tp")},
-                          "side": z["side"], "trend_ok": z["trend_ok"], "formed": z["formed"].isoformat(),
-                          "valid_until": z["valid_until"].isoformat(), "lots": size.volume,
-                          "risk": round(size.risk_amount, 2),
-                          "distance_atr": round(abs(z["entry"] - mid) / a, 1) if a > 0 else None})
-        zones.sort(key=lambda z: z["distance_atr"] if z["distance_atr"] is not None else 1e9)
-        return {"symbol": sym, "strategy": name, "timeframe": cfg.timeframe, "bid": tick.bid, "ask": tick.ask,
-                "atr": round(a, spec.digits), "session": f"{p.session.start_utc}-{p.session.end_utc} UTC",
-                "confirm": p.confirm, "rr": p.exit.rr, "trend_filter": p.trend_filter, "zones": zones,
-                "chart": chart_from_bars(bars, cfg.timeframe)}
-
-    def levels_item(self, name: str, cfg: StrategyConfig, sym: str, bars: pd.DataFrame) -> dict | None:
-        """Trade plan of a level-based engine (breakout, volume profile): what it waits for, with its levels."""
-        strat = self.strategies[name]
-        if not hasattr(strat, "plan_levels") or len(bars) < 50:
-            return None
-        spec, tick = self.client.spec(sym), self.client.tick(sym)
-        lv = strat.plan_levels(bars, cfg, sym, spec)
-        return {"kind": "levels", "symbol": sym, "strategy": name, "timeframe": cfg.timeframe, "bid": tick.bid,
-                "ask": tick.ask, "lines": lv["lines"],
-                "levels": {k: spec.round_price(v) for k, v in lv["levels"].items()},
-                "last_decision": self._decisions.get(f"{name}:{sym}"), "chart": chart_from_bars(bars, cfg.timeframe)}
-
-    def publish_plan(self, reason: str) -> list[dict]:
-        """The trade plan of every enabled engine/symbol as one PLAN event (Telegram /plan, mode changes): fresh
-        zones for zone engines, levels and triggers for the breakout and volume profile."""
-        now = self.now()
-        items = []
-        for name, cfg in self.strat_cfgs.items():
-            strat = self.strategies[name]
-            if not (hasattr(strat, "active_zones") or hasattr(strat, "plan_levels")):
-                continue
-            for sym in cfg.symbols:
-                if not self.bus.is_enabled(name, sym):
-                    continue
-                bars = closed_bars(self.client, sym, cfg.timeframe, strat.history_bars(cfg, sym), now)
-                if hasattr(strat, "active_zones"):
-                    item = self.plan_item(name, cfg, sym, bars)
-                    if item is not None:
-                        self._zones_seen[(name, sym)] = {_zone_key(z) for z in item["zones"]}
-                else:
-                    item = self.levels_item(name, cfg, sym, bars)
-                if item is not None:
-                    items.append(item)
-        self.bus.publish_event(EventType.PLAN, {"reason": reason, "time": now.isoformat(), "items": items})
-        return items
-
-    def announce_new_zones(self, name: str, cfg: StrategyConfig, sym: str, bars: pd.DataFrame, now: datetime) -> None:
-        """After a closed bar while trading: publish zones that were not there before ("new zone")."""
-        try:
-            item = self.plan_item(name, cfg, sym, bars)
-        except Exception as e:
-            logger.error("plan {} {} failed: {}", name, sym, e)
-            return
-        if item is None:
-            return
-        keys = {_zone_key(z) for z in item["zones"]}
-        seen = self._zones_seen.get((name, sym))
-        self._zones_seen[(name, sym)] = keys
-        new = keys - seen if seen is not None else set()  # first look after start-up: remember, don't announce
-        if new:
-            item["zones"] = [z for z in item["zones"] if _zone_key(z) in new]
-            self.bus.publish_event(EventType.PLAN, {"reason": "new zone", "time": now.isoformat(), "items": [item]})
-
     def _loss_per_lot(self, signal: Signal) -> float | None:
         try:
             return self.client.loss_per_lot(signal.symbol, signal.side.value, signal.entry, signal.sl)
@@ -923,6 +784,14 @@ class Engine:
             self.repo.set_signal_status(signal.id, "blocked", f"mode is {self.modes.mode.value}")
             return False
         out = self.orders.open(signal, volume, magic)
+        if out.unknown:  # the bridge failed during order_send: the reconciler adopts the position if it exists
+            self.repo.set_signal_status(signal.id, "unknown", out.message)
+            self._error("orders", f"open {signal.symbol}: {out.message}", {"signal_id": signal.id})
+            self.bus.publish_event(EventType.ALERT, {
+                "title": f"Order result unknown: {signal.side.value.upper()} {signal.symbol}",
+                "message": "The MT5 bridge failed while sending the order. The bot checks with the broker when the "
+                           "link is back: a filled order is adopted into the journal, otherwise nothing was opened."})
+            return False
         if not out.ok:
             logger.warning("signal {} {} {} {}: order failed: {}", signal.id, signal.strategy, signal.symbol,
                            signal.side.value, out.message)
@@ -932,7 +801,10 @@ class Engine:
                 self.modes.force_off(f"terminal refuses trading ({rc.name(out.retcode)}): enable Algo Trading")
             return False
         spec = self.client.spec(signal.symbol)
-        tick = self.client.tick(signal.symbol)
+        try:  # the order is filled: a failing quote must not keep it out of the journal
+            spread = spread_points(self.client.tick(signal.symbol), spec)
+        except AdapterError:
+            spread = None
         slippage = round((out.price - signal.entry) * signal.side.sign / spec.point, 1)
         trade_id = self.repo.open_trade(
             kind="live", signal_id=signal.id, strategy=signal.strategy, config_version=signal.config_version,
@@ -940,7 +812,7 @@ class Engine:
             symbol=signal.symbol, side=signal.side.value, magic=magic, position_ticket=out.ticket, volume=out.volume,
             open_time=self.now(), open_price=out.price, requested_price=signal.entry, sl=spec.round_price(signal.sl),
             tp=spec.round_price(signal.tp), initial_sl=spec.round_price(signal.sl), expires_at=signal.expires_at,
-            spread_at_entry=spread_points(tick, spec), slippage_points=slippage)
+            spread_at_entry=spread, slippage_points=slippage)
         self.repo.set_signal_status(signal.id, "filled", f"ticket {out.ticket}", decided_by=actor)
         self.bus.publish_event(EventType.TRADE_OPENED, {
             "trade_id": trade_id, "signal_id": signal.id, "symbol": signal.symbol, "side": signal.side.value,
@@ -1007,6 +879,7 @@ class Engine:
     def reconcile(self, now: datetime) -> None:
         rep = self.reconciler.run(now)
         self.last_report = rep
+        self._announce_adopted(rep.adopted)
         for info in rep.closed:
             self.bus.publish_event(EventType.TRADE_CLOSED, info)
             if info.get("signal_id"):
@@ -1015,6 +888,15 @@ class Engine:
             tickets = [p.ticket for p in rep.unexplained]
             self._error("reconciler", f"unexplained positions {tickets}")
             self.modes.force_off(f"reconciler found positions it cannot explain: {tickets}")
+
+    def _announce_adopted(self, adopted: list[dict]) -> None:
+        for a in adopted:
+            self._error("reconciler", f"adopted position {a['ticket']} ({a['strategy']} {a['symbol']}): its order "
+                                      "result was lost", a)
+            self.bus.publish_event(EventType.ALERT, {
+                "title": f"Trade adopted: {a['side'].upper()} {a['symbol']} ({a['strategy']})",
+                "message": f"Position {a['ticket']} ({a['volume']} lots @ {a['price']}) was filled at the broker but "
+                           "its order result was lost; it is now in the journal with its SL/TP and managed as usual."})
 
     # ------------------------------------------------------------------ approvals
 
@@ -1087,7 +969,7 @@ class Engine:
             commands = self.bus.poll_commands(self._ps)
         except Exception as e:
             logger.error("command poll failed: {}", e)
-            self.modes.force_off("redis command channel failed")
+            self._infra_down("redis command channel", e)
             return
         for cmd in commands:
             self.handle_command(cmd)
@@ -1230,6 +1112,7 @@ class Engine:
                        "connection_grace_s": self.risk_cfg.connection_grace_seconds,
                        "decisions": dict(self._decisions), "enabled_symbols": self.enabled_symbols(),
                        "calendar": self.calendar_events(), "news_guard": self.risk_cfg.news.model_dump(),
+                       "news_status": self.news_status(),
                        "watchlist": self._watchlist(), "ai_auto": self.ai_auto}
         if self.client.connected and self.client.account is not None:
             try:

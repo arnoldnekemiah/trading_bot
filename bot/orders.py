@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from loguru import logger
 
 from bot import retcodes as rc
+from bot.adapters.base import AdapterError
 from bot.domain import Filling, OrderAction, OrderRequest, OrderResult, Position, Side, Signal, SymbolSpec, Tick
 from bot.fills import managed_sl  # noqa: F401  (re-exported: the live manage loop and tests import it here)
 from bot.mt5_client import MT5Client
@@ -38,6 +39,11 @@ class OrderOutcome:
     @property
     def needs_owner(self) -> bool:
         return self.retcode in rc.NEEDS_OWNER
+
+    @property
+    def unknown(self) -> bool:
+        """order_send failed in the bridge: the order may still have been executed (the reconciler finds out)."""
+        return self.retcode == rc.LOCAL_UNKNOWN
 
 
 PROBE_MIN_POINTS = 300
@@ -128,7 +134,13 @@ class OrderManager:
                         self.sleep(self.retry_delay_s * attempt)
                         continue
                     break
-            res = self.client.order_send(req)
+            try:
+                res = self.client.order_send(req)
+            except AdapterError as e:  # never retried: a second send could double the position
+                res = OrderResult(rc.LOCAL_UNKNOWN, f"result unknown, the bridge failed: {e}")
+                self._log(req, res, attempt, signal_id)
+                logger.error("order_send {} {}: {}", req.action.value, req.symbol, res.comment)
+                return OrderOutcome(False, res.retcode, f"{rc.name(res.retcode)}: {res.comment}", attempt)
             self._log(req, res, attempt, signal_id)
             if res.retcode in rc.SUCCESS:
                 return OrderOutcome(True, res.retcode, res.comment, attempt, ticket=res.order or req.position,

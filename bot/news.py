@@ -3,7 +3,9 @@ morning briefing, the assistant and the dashboard all read the events the bot pu
 
 Interim: a manual CSV (config/news.csv: time_utc,currency,impact,title) plus, optionally, a free weekly
 calendar JSON feed. The feed is unofficial and may change or disappear: failures are logged and the bot keeps
-the last good copy. Backtests use a curated CSV of historical high-impact events in the same format.
+the last good copy, which also survives a restart (every fetched week is archived and read back at start-up).
+When the feed has not answered for FEED_STALE_S the calendar reports itself stale: the owner is warned, entries
+are not blocked. Backtests use a curated CSV of historical high-impact events in the same format.
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ def event_dict(e: NewsEvent) -> dict:
 
 IMPACT_ICON = {"high": "🔴", "medium": "🟠", "low": "⚪", "holiday": "🏖"}
 PRE_NEWS_LEAD_MIN = 30  # warn this long before a high-impact event that touches an enabled instrument
+FEED_STALE_S = 12 * 3600  # the feed has not answered for this long: the calendar may be missing events
 
 
 def _when(e: dict) -> datetime:
@@ -63,9 +66,23 @@ def guard_text(guard: dict | None) -> str:
             f"min after {icons} events on the affected instruments; open trades keep their SL/TP.")
 
 
+def feed_text(status: dict | None) -> str:
+    """A warning line when the calendar feed is stale, else ''."""
+    if not status or not status.get("stale"):
+        return ""
+    last = status.get("last_ok")
+    since = f"since {last[:16].replace('T', ' ')} UTC" if last else "since the bot started"
+    return (f"⚠️ The calendar feed has not answered {since}: only {status.get('source', 'cached')} events are known, "
+            "so news may be missing. The bot keeps trading; check the news yourself.")
+
+
 def format_calendar(events: list[dict], now: datetime, tz: str, hours: float = 48, guard: dict | None = None,
-                    symbols: list[str] | None = None, impacts: tuple[str, ...] = ("high", "medium")) -> str:
+                    symbols: list[str] | None = None, impacts: tuple[str, ...] = ("high", "medium"),
+                    status: dict | None = None) -> str:
     """Telegram text: the events of the next `hours`, grouped by local day, with UTC times and affected pairs."""
+    warn = feed_text(status)
+    if warn:
+        return warn + "\n\n" + format_calendar(events, now, tz, hours, guard, symbols, impacts)
     local = ZoneInfo(tz)
     hi = now + timedelta(hours=hours)
     rows = sorted((e for e in events if e.get("impact") in impacts and _when(e) <= hi
@@ -195,6 +212,18 @@ class LiveCalendar(StaticCalendar):
         self.refresh_s, self.timeout_s, self.retry_s = refresh_s, timeout_s, retry_s
         self._feed: list[NewsEvent] = []
         self._next_refresh = 0.0
+        self._started = time.time()
+        self.last_ok: float | None = None  # wall time of the last successful feed fetch
+        self.source = "manual CSV"
+        if use_feed and archive_path is not None:  # a restart while the feed fails must not lose the week
+            now = datetime.now(UTC)
+            try:
+                self._feed = [e for e in load_csv(archive_path) if abs(e.time - now) <= timedelta(days=8)]
+            except (OSError, ValueError, KeyError) as e:
+                logger.warning("news archive unreadable: {}", e)
+            if self._feed:
+                self.source = "archived"
+        self.events = sorted(load_csv(csv_path) + self._feed, key=lambda e: e.time)
 
     def refresh(self, force: bool = False) -> None:
         """Reload the CSV and the feed. A failed fetch is retried after `retry_s`, not after `refresh_s`."""
@@ -207,6 +236,7 @@ class LiveCalendar(StaticCalendar):
                 req = urllib.request.Request(WEEKLY_FEED_URL, headers={"User-Agent": FEED_USER_AGENT})
                 with urllib.request.urlopen(req, timeout=self.timeout_s) as r:  # noqa: S310
                     self._feed = parse_weekly_feed(r.read().decode())
+                self.last_ok, self.source = now, "feed"
                 logger.info("news feed: {} events this week", len(self._feed))
                 if self.archive_path is not None:
                     added = archive_events(self.archive_path, self._feed)
@@ -222,3 +252,12 @@ class LiveCalendar(StaticCalendar):
                  impacts: list[str]) -> str | None:
         self.refresh()
         return super().blackout(symbol, at, minutes_before, minutes_after, impacts)
+
+    def status(self, now: float | None = None) -> dict:
+        """Where the events come from and whether the feed is stale (FEED_STALE_S without an answer)."""
+        now = time.time() if now is None else now
+        silent = now - (self.last_ok if self.last_ok is not None else self._started)
+        return {"feed": self.use_feed, "source": self.source, "events": len(self.events),
+                "last_ok": (datetime.fromtimestamp(self.last_ok, UTC).isoformat() if self.last_ok is not None
+                            else None),
+                "stale": bool(self.use_feed and silent > FEED_STALE_S)}

@@ -249,3 +249,23 @@ def test_ai_scanner_switch_and_last_scan_in_status(stack):
     scan = client.get("/status", headers=h).json()["ai_scan"]
     assert scan == {"at": "2026-10-28T13:02:00+00:00", "results": {"XAUUSD": "traded: order sent"}}
     assert client.post("/ai-scanner", json={}, headers=h).status_code == 422
+
+
+def test_scorecard_routes(stack):
+    from datetime import UTC, datetime, timedelta
+
+    client, _, repo, _, _ = stack
+    now = datetime.now(UTC)
+    for i in range(3):
+        tid = repo.open_trade(kind="paper", signal_id=None, strategy="ai_chart", config_version=0, symbol="XAUUSD",
+                              side="buy", magic=0, position_ticket=None, volume=0.0,
+                              open_time=now - timedelta(hours=5 + i), open_price=1.1, requested_price=1.1, sl=1.09,
+                              tp=1.12, initial_sl=1.09, expires_at=None, spread_at_entry=1.0, slippage_points=0.0)
+        repo.update_trade(tid, status="closed", close_time=now - timedelta(hours=1), close_price=1.11,
+                          close_reason="tp", profit=0.0, commission=0.0, swap=0.0, r_multiple=1.0)
+    h = headers(client)
+    ai = client.get("/scorecards/ai", headers=h)
+    assert ai.status_code == 200 and ai.json()[0]["trades"] == 3 and ai.json()[0]["grade"] == "?"
+    drift = client.get("/scorecards/drift", headers=h)
+    assert drift.status_code == 200 and drift.json()[0]["kind"] == "paper" and drift.json()[0]["run_id"] is None
+    assert client.get("/scorecards/ai").status_code == 401

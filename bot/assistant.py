@@ -465,7 +465,7 @@ Yes/No. get_status shows whether it is on ("ai_auto").
         syms = sorted(set(state.get("enabled_symbols") or []) | set(state.get("watchlist") or []))
         tz = getattr(self.settings, "display_tz", "Africa/Kampala")
         return {"calendar": format_calendar(state.get("calendar") or [], datetime.now(UTC), tz, hours,
-                                            state.get("news_guard"), syms),
+                                            state.get("news_guard"), syms, status=state.get("news_status")),
                 "note": "Forex Factory weekly feed + config/news.csv; next week's events appear when the feed "
                         "rolls over at the weekend."}
 

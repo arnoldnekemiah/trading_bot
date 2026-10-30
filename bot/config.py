@@ -75,6 +75,9 @@ class Settings(BaseSettings):
     watchlist: str = "XAUUSD,BTCUSD,EURUSD,GBPUSD,USDJPY"
     briefing_utc: str = "06:00"  # Telegram morning briefing (09:00 Kampala); empty = no briefing
     ai_scan_minutes: int = 60  # AI scanner (FR-36, /ai on): minutes between scans of the watchlist
+    # dead-man's switch: the bot GETs this URL every minute while its loop, Redis and Postgres are healthy, so an
+    # outside service (e.g. healthchecks.io) warns the owner when the whole host is down. Empty = off.
+    healthcheck_url: str = ""
 
     @property
     def watchlist_symbols(self) -> list[str]:
@@ -152,6 +155,10 @@ class RiskConfig(BaseModel):
     # MT5 link lost while trading: keep the owner's mode (no orders can be sent anyway) for this long, then fall
     # back to Off with an alert. 0 = fall back at the first failed health check.
     connection_grace_seconds: int = Field(60, ge=0, le=3600)
+    # Redis or Postgres unreachable while trading: keep the owner's mode this long (no new entries meanwhile; open
+    # trades keep their broker-side SL/TP), then fall back to Off. 0 = fall back at the first failure. Trade-off:
+    # while Redis is down the dashboard and Telegram cannot send /stop either.
+    infra_grace_seconds: int = Field(0, ge=0, le=600)
     approval_timeout_seconds: int = Field(300, ge=5)
     # Approve flow: refuse the order if price moved more than this fraction of the stop distance since the signal
     # (scales with the trade: 20 points is nothing on gold), and optionally more than an absolute number of points.

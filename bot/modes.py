@@ -71,6 +71,11 @@ class ModeController:
             self.bus.write_mode(to)
         except Exception as e:
             logger.error("could not write mode to redis: {}", e)
+        if actor != "system" and old is not to:  # the owner's own choice, offered again after a restart
+            try:
+                self.bus.remember_owner_choice(mode=to.value)
+            except Exception as e:
+                logger.error("could not remember the owner's mode: {}", e)
         if old is not to or force_record:
             try:
                 self.repo.add_mode_change(old.value, to.value, actor, source, reason)

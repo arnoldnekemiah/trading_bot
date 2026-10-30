@@ -10,7 +10,7 @@ import pandas as pd
 import streamlit as st
 import yaml
 
-from bot.news import IMPACT_ICON, affected_symbols, guard_text
+from bot.news import IMPACT_ICON, affected_symbols, feed_text, guard_text
 from dashboard import charts, fmt, tables, ui
 from dashboard.client import Api, ApiError
 
@@ -102,6 +102,14 @@ def _ai_trades_today(_api: Api, key: tuple) -> list[dict]:
         return []
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _ai_scorecard(_api: Api, key: tuple) -> list[dict]:
+    try:
+        return _api.get("/scorecards/ai", days=30) or []
+    except ApiError:
+        return []
+
+
 def _k(api: Api) -> tuple:
     return (api.base, api.token)
 
@@ -180,6 +188,8 @@ def live() -> None:
                 st.progress(min(max(v or 0.0, 0.0), 1.0),
                             text=f"{label}: {fmt.pct(v) + ' used' if v is not None else 'not set'}")
             st.caption(guard_text(state.get("news_guard")))
+            if feed_text(state.get("news_status")):
+                st.warning(feed_text(state.get("news_status")), icon=":material/warning:")
         with right, ui.card("Next high-impact news"):
             st.markdown(_next_event(state))
             _last_result()
@@ -305,6 +315,15 @@ def _ai_panel(api: Api, state: dict, scan: dict | None) -> None:
         df = tables.ai_scan_frame(scan)
         st.dataframe(df.style.map(lambda v: ui.tone_css(tables.ai_result_tone(v)), subset=["result"]),
                      hide_index=True, column_config={"result": st.column_config.TextColumn(width="large")})
+    with ui.card("AI ideas, last 30 days · paper = ideas it did not trade"):
+        rows = _ai_scorecard(api, _k(api))
+        if not rows:
+            ui.empty("No closed AI trade or paper trade yet.", ":material/psychology:")
+        else:
+            st.dataframe(pd.DataFrame(rows), hide_index=True, column_config={
+                "win_rate": st.column_config.NumberColumn("win rate", format="percent"),
+                "avg_r": st.column_config.NumberColumn("avg R", format="%+.2f"),
+                "total_r": st.column_config.NumberColumn("total R", format="%+.2f")})
 
 
 def _events_panel(state: dict) -> None:

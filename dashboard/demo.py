@@ -181,6 +181,12 @@ class DemoApi:
                      "comment": f"profile active; {name} settings" if v == 9 else "strategy lab"} for v in (9, 8, 7)]
         if path.startswith("/configs/"):
             return self._cfg[path.split("/")[2]]
+        if path == "/scorecards/ai":
+            return [] if self.empty else [
+                {"kind": "live", "symbol": "XAUUSD", "grade": "moderate", "trades": 6, "win_rate": 0.5, "avg_r": 0.21,
+                 "total_r": 1.26},
+                {"kind": "paper", "symbol": "EURUSD", "grade": "strong", "trades": 9, "win_rate": 0.333,
+                 "avg_r": -0.18, "total_r": -1.62}]
         if path == "/trades":
             rows = [] if self.empty else demo_trades(now)
             if params.get("symbol"):

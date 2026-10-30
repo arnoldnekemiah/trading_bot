@@ -90,3 +90,9 @@ def test_login_page_and_the_shell():
     at.run()
     assert not at.exception
     assert at.text_input[0].label == "Username" and at.button  # the login form (form submit button)
+
+
+def test_live_ai_tab_shows_the_ai_scorecard():
+    at = _run("live")
+    frames = [d.value for d in at.dataframe]
+    assert any("grade" in f.columns and "total_r" in f.columns for f in frames)
