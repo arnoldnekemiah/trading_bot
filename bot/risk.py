@@ -89,8 +89,11 @@ class NewsCalendar(Protocol):
 
 
 def size_position(equity: float, risk_pct: float, entry: float, sl: float, spec: SymbolSpec,
-                  loss_per_lot: float | None = None) -> SizeResult:
-    """Lots so that hitting SL loses `risk_pct` of equity. Rounds DOWN to the volume step; never up."""
+                  loss_per_lot: float | None = None, min_lot_max_risk_pct: float | None = None) -> SizeResult:
+    """Lots so that hitting SL loses `risk_pct` of equity. Rounds DOWN to the volume step; never up.
+
+    Below the broker's minimum lot the signal is refused, unless the owner set `min_lot_max_risk_pct` (small
+    accounts): then the minimum lot is traded when its stop-out costs at most that % of equity; `reason` says so."""
     dist = abs(entry - sl)
     if dist <= 0:
         return SizeResult(0.0, 0.0, 0.0, "zero SL distance")
@@ -103,7 +106,15 @@ def size_position(equity: float, risk_pct: float, entry: float, sl: float, spec:
     vol = (Decimal(str(round(raw, 9))) / step).to_integral_value(rounding=ROUND_FLOOR) * step
     vol = min(vol, Decimal(str(spec.volume_max)))
     if vol < Decimal(str(spec.volume_min)):
-        return SizeResult(0.0, risk_amount, lpl, f"size {raw:.4f} lots is below the minimum {spec.volume_min}")
+        min_risk = spec.volume_min * lpl
+        if min_lot_max_risk_pct is not None and equity > 0 and min_risk <= equity * min_lot_max_risk_pct / 100:
+            return SizeResult(spec.volume_min, min_risk, lpl,
+                              f"minimum lot: {min_risk / equity * 100:.1f}% of equity at risk (cap "
+                              f"{min_lot_max_risk_pct:g}%)")
+        why = f"size {raw:.4f} lots is below the minimum {spec.volume_min}"
+        if min_lot_max_risk_pct is not None and equity > 0:
+            why += f" and the minimum lot would risk {min_risk / equity * 100:.1f}% (cap {min_lot_max_risk_pct:g}%)"
+        return SizeResult(0.0, risk_amount, lpl, why)
     return SizeResult(float(vol), risk_amount, lpl)
 
 
@@ -215,8 +226,12 @@ def check_entry(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, s
     if exposure:
         return RiskDecision(Verdict.BLOCK, exposure)
     risk_pct = effective_risk_pct(lim.risk_per_trade_pct, state.drawdown_pct, atr_ratio, cfg.adaptive)
-    size = size_position(state.equity, risk_pct, signal.entry, signal.sl, spec, loss_per_lot)
+    size = size_position(state.equity, risk_pct, signal.entry, signal.sl, spec, loss_per_lot,
+                         cfg.min_lot_max_risk_pct)
     if size.volume <= 0:
         return RiskDecision(Verdict.BLOCK, size.reason or "zero size", risk_pct=risk_pct)
+    if size.reason:  # the minimum lot of a small account: more than risk_pct is at risk
+        return RiskDecision(Verdict.ALLOW, f"{size.volume} lots risking {size.risk_amount:.2f} ({size.reason})",
+                            volume=size.volume, risk_pct=size.risk_amount / state.equity * 100)
     return RiskDecision(Verdict.ALLOW, f"{size.volume} lots risking {size.risk_amount:.2f} ({risk_pct:g}%)",
                         volume=size.volume, risk_pct=risk_pct)

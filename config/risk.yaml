@@ -23,6 +23,11 @@ symbols:                            # per-symbol max spread in POINTS (depends o
   BTCUSD: {max_spread_points: 7704}
   XAUUSD: {max_spread_points: 300}
 
+# Small accounts: when the 0.5%-risk size is below the broker's minimum lot (0.01), trade the minimum lot anyway if
+# one stop-out costs at most this % of equity (null = refuse such signals). Owner choice 2026-10-30 for the ~100 USD
+# demo (risk v11 in the database, set from the dashboard Settings page): 100, with both loss limits at 100%.
+min_lot_max_risk_pct: null
+
 spread_breach_seconds: 120          # spread above max for this long while trading -> fall back to Off
 connection_grace_seconds: 60        # MT5 link lost: keep the mode (no orders) this long, then fall back to Off
 approval_timeout_seconds: 300       # Approve mode: Yes/No expiry (5 minutes, enough to judge on a phone)

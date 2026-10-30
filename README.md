@@ -162,6 +162,12 @@ scripts/status.sh
    symbol per day (strategy, test, setup and AI trades together); per-symbol max spread; news blackout 30 minutes
    around high-impact events; forex weekend rule; no crypto entries held over rollover.
 
+   **Small balance (owner choice 2026-10-30, risk v11):** on the ~100 USD demo even 0.01 lot risks more than 0.5%,
+   so `min_lot_max_risk_pct: 100` lets the bot trade the minimum lot anyway (the decision then says "minimum lot: x%
+   of equity at risk"); one gold trade at 0.01 lot loses about 1 USD per 1 USD the price moves (roughly 8-15 USD on
+   a strategy stop, more on an AI idea). The daily loss and drawdown limits are set to 100% (only `/stop` stops it),
+   and `drawdown_peak_since` counts the bot's losses from the balance change on. Set them back on the Settings page.
+
 7. **When "nothing trades"**, read the dashboard **Signals** page (every signal with its status and reason: paper,
    blocked, pending, expired, failed, unknown, filled), **Errors & modes** (every fall-back to Off with its reason) or
    `scripts/status.sh` (last signal, last error, last mode change). The usual reasons: outside the engine's session,

@@ -146,7 +146,9 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 
 **Risk manager**
 
-- FR-8 Position size from % risk per trade and SL distance, using symbol tick value.
+- FR-8 Position size from % risk per trade and SL distance, using symbol tick value. Small accounts: with
+  `min_lot_max_risk_pct` set, a size below the minimum lot trades the minimum lot when one stop-out costs at most that
+  % of equity (owner choice 2026-10-30 on the ~100 USD demo: 100).
 - FR-9 Limits: max daily loss, max drawdown, max open trades (per symbol and total), max spread, news blackout, weekend
   rule for forex, crypto swap check. The news calendar survives a failing feed (the archived week is read back at
   start-up) and reports itself stale after 12 h without an answer: a warning to the owner, entries are not blocked

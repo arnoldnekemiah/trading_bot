@@ -162,3 +162,25 @@ def test_forex_factory_feed_parse_and_archive(tmp_path):
     cal = StaticCalendar(load_csv(path))
     assert "CPI" in cal.blackout("GBPUSD", datetime(2026, 10, 21, 6, 20, tzinfo=UTC), 30, 30, ["high"])
     assert cal.blackout("XAUUSD", datetime(2026, 10, 21, 6, 20, tzinfo=UTC), 30, 30, ["high"]) is None
+
+
+def test_small_account_trades_the_minimum_lot_only_when_the_owner_allows_it(eur):
+    # 99.85 USD, 0.5% = 0.50 USD; a 200-point stop costs 2 USD at 0.01 lot (2% of equity)
+    assert size_position(99.85, 0.5, 1.1000, 1.0980, eur).volume == 0  # default: refused
+    r = size_position(99.85, 0.5, 1.1000, 1.0980, eur, min_lot_max_risk_pct=100)
+    assert r.volume == eur.volume_min and r.risk_amount == pytest.approx(2.0) and "minimum lot: 2.0%" in r.reason
+    r = size_position(99.85, 0.5, 1.1000, 1.0980, eur, min_lot_max_risk_pct=1.5)
+    assert r.volume == 0 and "would risk 2.0% (cap 1.5%)" in r.reason
+    r = size_position(1.5, 0.5, 1.1000, 1.0980, eur, min_lot_max_risk_pct=100)
+    assert r.volume == 0  # one stop-out would cost more than the whole equity
+    assert size_position(10_000, 1.0, 1.1000, 1.0980, eur, min_lot_max_risk_pct=100).reason is None  # normal size
+
+
+def test_check_entry_reports_the_real_risk_of_a_minimum_lot(eur, risk_cfg_complete):
+    cfg = risk_cfg_complete.model_copy(update={"min_lot_max_risk_pct": 100.0})
+    small = state(equity=99.85, day_start_equity=99.85, peak_equity=99.85)
+    d = check_entry(sig(), eur, tick(), cfg, small, NOW - timedelta(hours=10))
+    assert d.allowed and d.volume == eur.volume_min and "minimum lot" in d.reason
+    assert d.risk_pct == pytest.approx(2.0 / 99.85 * 100)
+    d = check_entry(sig(), eur, tick(), risk_cfg_complete, small, NOW - timedelta(hours=10))
+    assert not d.allowed and "below the minimum" in d.reason

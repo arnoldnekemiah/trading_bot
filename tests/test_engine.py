@@ -1045,3 +1045,21 @@ def test_owner_rejects_an_approval(env):
     assert env.engine.handle_command(cmd("reject", signal_id=pending["signal_id"])).ok
     assert env.repo.get_signal(pending["signal_id"]).status == "rejected" and env.bus.pending_approvals() == []
     assert not env.engine.handle_command(cmd("reject", signal_id=pending["signal_id"])).ok  # answered once only
+
+
+def test_small_account_trades_minimum_lots_with_the_owners_settings(env):
+    """Owner choice 2026-10-30: a ~100 USD demo trades 0.01 lot (no cap) with the loss limits at 100%, and old
+    bot losses before drawdown_peak_since no longer count."""
+    _closed_bot_trade(env.repo, env.clock.now() - timedelta(days=2), -118.0)  # an old loss on the big balance
+    env.broker.balance = 99.85
+    env.complete_risk(min_lot_max_risk_pct=100.0, drawdown_peak_since=(env.clock.now() - timedelta(hours=1))
+                      .isoformat(), limits={"risk_per_trade_pct": 0.5, "max_daily_loss_pct": 100.0,
+                                            "max_drawdown_pct": 100.0, "max_open_trades_total": 4,
+                                            "max_open_trades_per_symbol": 1})
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    _safe_tick(env)
+    assert env.engine.modes.mode is Mode.AUTO
+    (trade,) = env.repo.open_trades("live")
+    assert trade.volume == env.client.spec("EURUSD").volume_min
+    # only the new position's spread counts: the old 118 USD loss is before the new start
+    assert env.engine.account_state(env.clock.now()).bot_drawdown < 1

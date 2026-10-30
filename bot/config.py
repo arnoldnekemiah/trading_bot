@@ -169,6 +169,10 @@ class RiskConfig(BaseModel):
     # The drawdown limit measures from the equity peak since this ISO-8601 instant (UTC). The owner sets it after a
     # demo balance reset or deposit, so an old, higher peak cannot keep the bot in Off. Null = all-time peak.
     drawdown_peak_since: str | None = None
+    # Small accounts (owner's choice, null = off): when the risk-based size is below the broker's minimum lot, trade
+    # the minimum lot anyway if it risks at most this % of equity (100 = always, as long as one stop-out cannot cost
+    # more than the whole equity). With null such signals are refused ("size below the minimum").
+    min_lot_max_risk_pct: float | None = Field(None, gt=0, le=100)
     # Currency exposure cap (owner's choice, null = off): no new entry when this many open bot trades already hold
     # the same currency in the same direction (EURUSD sell + GBPUSD sell are both long USD).
     max_same_currency_direction: int | None = Field(None, ge=1)

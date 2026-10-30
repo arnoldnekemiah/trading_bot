@@ -164,7 +164,8 @@ class AnalysisMixin:
         risk_pct = self.risk_cfg.limits.risk_per_trade_pct or 0.0
         zones = []
         for z in strat.active_zones(x, i, sym, cfg):
-            size = size_position(acc.equity if acc else 0.0, risk_pct, z["entry"], z["sl"], spec)
+            size = size_position(acc.equity if acc else 0.0, risk_pct, z["entry"], z["sl"], spec,
+                                 min_lot_max_risk_pct=self.risk_cfg.min_lot_max_risk_pct)
             zones.append({**{k: spec.round_price(z[k]) for k in ("low", "high", "entry", "sl", "tp")},
                           "side": z["side"], "trend_ok": z["trend_ok"], "formed": z["formed"].isoformat(),
                           "valid_until": z["valid_until"].isoformat(), "lots": size.volume,
