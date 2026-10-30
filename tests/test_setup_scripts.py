@@ -456,3 +456,18 @@ def test_node_keys_writes_a_private_key_once_and_prints_the_public_one(tmp_path,
     assert valid_public_key(public) and private not in printed
     assert unseal(seal("mt5-pw", public), private) == "mt5-pw"
     assert mod.main(["--out", str(out)]) == 1 and out.read_text().strip() == private  # never overwritten
+
+
+def test_the_installed_dashboard_package_carries_its_images(tmp_path):
+    """The Docker image imports `dashboard` from site-packages (a regular, non-editable install): a page that finds
+    its logo next to its own module needs dashboard/static in the built package."""
+    import subprocess
+    import zipfile
+
+    r = subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "-q",
+                        "-w", str(tmp_path), str(ROOT)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr[-2000:]
+    (wheel,) = tmp_path.glob("trading_bot-*.whl")
+    names = set(zipfile.ZipFile(wheel).namelist())
+    for f in (ROOT / "dashboard" / "static").iterdir():
+        assert f"dashboard/static/{f.name}" in names

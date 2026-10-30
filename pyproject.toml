@@ -43,6 +43,10 @@ dev = [
 [tool.setuptools.packages.find]
 include = ["bot*", "db*", "api*", "dashboard*", "research*"]
 
+[tool.setuptools.package-data]
+# the Docker image runs dashboard/app.py from /app but imports `dashboard` from site-packages: ship the images too
+dashboard = ["static/*.svg"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
