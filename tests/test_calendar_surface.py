@@ -137,6 +137,7 @@ def test_api_calendar_reads_the_state(settings):
 
     from api.auth import hash_password
     from api.main import create_app
+    from tests.api_helpers import login
 
     s = settings.model_copy(update={"owner_password_hash": hash_password("pw"), "owner_username": "owner"})
     bus = Bus(fakeredis.FakeRedis(decode_responses=True))
@@ -147,8 +148,7 @@ def test_api_calendar_reads_the_state(settings):
                                   event_dict(NewsEvent(late, "EUR", "high", "ECB"))],
                      "news_guard": GUARD, "enabled_symbols": ["EURUSD"], "watchlist": ["XAUUSD"]})
     client = TestClient(create_app(s, repo, bus))
-    token = client.post("/auth/login", json={"username": "owner", "password": "pw"}).json()["access_token"]
-    r = client.get("/calendar", params={"hours": 24}, headers={"Authorization": f"Bearer {token}"})
+    r = client.get("/calendar", params={"hours": 24}, headers=login(client))
     assert r.status_code == 200
     body = r.json()
     assert [e["title"] for e in body["events"]] == ["CPI"] and body["symbols"] == ["EURUSD", "XAUUSD"]

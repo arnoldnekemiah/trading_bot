@@ -21,7 +21,9 @@ from sqlalchemy.pool import StaticPool
 from bot.domain import Signal, utcnow
 from db.models import (
     AccountRow,
+    AccountSecretRow,
     AuditRow,
+    AuthFactorRow,
     BacktestRunRow,
     BacktestTradeRow,
     Base,
@@ -33,6 +35,7 @@ from db.models import (
     SignalRow,
     StrategyConfigRow,
     TradeRow,
+    UserRow,
 )
 
 
@@ -390,6 +393,120 @@ class Repo:
                     s.execute(sa.text("SELECT setval(pg_get_serial_sequence('accounts', 'id'), "
                                       "(SELECT MAX(id) FROM accounts))"))
             return row
+
+    def access_problem(self, account_id: int, now: datetime | None = None) -> str | None:
+        """Why this account may not trade now (missing, not active, its user suspended or past access_until), or
+        None. Executors check it at start and every minute (FR-28, FR-30)."""
+        now = now or utcnow()
+        with self.session() as s:
+            acct = s.get(AccountRow, account_id)
+            if acct is None:
+                return f"account {account_id} does not exist"
+            if acct.status != "active":
+                return f"account {account_id} is {acct.status}"
+            user = s.get(UserRow, acct.user_id) if acct.user_id is not None else None
+        if acct.user_id is not None and user is None:
+            return f"account {account_id}: user {acct.user_id} does not exist"
+        if user is not None and user.status != "active":
+            return f"user {user.email} is {user.status}"
+        if user is not None and user.access_until is not None and user.access_until <= now:
+            return f"access of {user.email} ended {user.access_until:%Y-%m-%d %H:%M} UTC"
+        return None
+
+    def set_account_secret(self, account_id: int, key_id: str, sealed: str) -> None:
+        """Store (or replace) an account's sealed MT5 password and point accounts.secret_ref at it."""
+        with self.session() as s:
+            row = s.get(AccountSecretRow, account_id)
+            if row is None:
+                s.add(AccountSecretRow(account_id=account_id, key_id=key_id, sealed=sealed))
+            else:
+                row.key_id, row.sealed, row.created_at = key_id, sealed, utcnow()
+            acct = s.get(AccountRow, account_id)
+            if acct is not None:
+                acct.secret_ref = f"sealed:{key_id}"
+
+    def account_secret(self, account_id: int) -> AccountSecretRow | None:
+        with self.session() as s:
+            return s.get(AccountSecretRow, account_id)
+
+    def accounts_with_secret(self) -> set[int]:
+        with self.session() as s:
+            return set(s.scalars(sa.select(AccountSecretRow.account_id)))
+
+    # ------------------------------------------------------------------ users and logins (global; API, Telegram)
+
+    def add_user(self, email: str, **fields: Any) -> int:
+        with self.session() as s:
+            row = UserRow(email=email, **fields)
+            s.add(row)
+            s.flush()
+            return row.id
+
+    def get_user(self, user_id: int) -> UserRow | None:
+        with self.session() as s:
+            return s.get(UserRow, user_id)
+
+    def user_by_email(self, email: str) -> UserRow | None:
+        with self.session() as s:
+            return s.scalar(sa.select(UserRow).where(sa.func.lower(UserRow.email) == email.strip().lower()))
+
+    def user_by_link_code(self, code: str) -> UserRow | None:
+        with self.session() as s:
+            return s.scalar(sa.select(UserRow).where(UserRow.link_code == code))
+
+    def user_by_chat(self, chat_id: int) -> UserRow | None:
+        with self.session() as s:
+            return s.scalar(sa.select(UserRow).where(UserRow.telegram_chat_id == chat_id))
+
+    def users(self, status: str | None = None) -> list[UserRow]:
+        q = sa.select(UserRow).order_by(UserRow.id)
+        if status:
+            q = q.where(UserRow.status == status)
+        with self.session() as s:
+            return list(s.scalars(q))
+
+    def update_user(self, user_id: int, **fields: Any) -> None:
+        with self.session() as s:
+            row = s.get(UserRow, user_id)
+            if row is None:
+                raise KeyError(f"user {user_id} not found")
+            for k, v in fields.items():
+                setattr(row, k, v)
+
+    def auth_factor(self, principal: str) -> AuthFactorRow | None:
+        with self.session() as s:
+            return s.get(AuthFactorRow, principal)
+
+    def auth_factors(self) -> dict[str, AuthFactorRow]:
+        with self.session() as s:
+            return {r.principal: r for r in s.scalars(sa.select(AuthFactorRow))}
+
+    def save_auth_factor(self, principal: str, **fields: Any) -> None:
+        """Create the principal's factor, or update the given fields of the existing one."""
+        with self.session() as s:
+            row = s.get(AuthFactorRow, principal)
+            if row is None:
+                s.add(AuthFactorRow(principal=principal, **fields))
+                return
+            for k, v in fields.items():
+                setattr(row, k, v)
+
+    def use_totp_step(self, principal: str, step: int) -> bool:
+        """Record `step` as used; False if it (or a later one) was already used: a code works once."""
+        with self.session() as s:
+            row = s.get(AuthFactorRow, principal, with_for_update=True)
+            if row is None or (row.last_step is not None and step <= row.last_step):
+                return False
+            row.last_step = step
+            return True
+
+    def delete_auth_factor(self, principal: str) -> bool:
+        with self.session() as s:
+            row = s.get(AuthFactorRow, principal)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
 
     # ------------------------------------------------------------------ backtests (FR-23)
 

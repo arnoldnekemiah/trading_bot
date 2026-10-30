@@ -15,6 +15,7 @@ from bot.domain import Mode
 from bot.engine import Engine
 from bot.mt5_client import MT5Client
 from db.repo import Repo
+from tests.api_helpers import login
 from tests.test_engine import OneShot
 
 
@@ -25,7 +26,8 @@ def stack(settings, broker, tmp_path):
     bus = Bus(fakeredis.FakeRedis(server=server, decode_responses=True))
     repo = Repo(f"sqlite:///{tmp_path / 'api.sqlite'}")
     repo.create_all()
-    eng = Engine(settings, MT5Client(broker, sleep=lambda s: None), repo, bus,
+    repo.ensure_account(1)
+    eng = Engine(settings, MT5Client(broker, sleep=lambda s: None), repo.for_account(1), bus,
                  strategies={"quiet_range": OneShot()}, order_sleep=lambda s: None)
     eng.boot(connect_attempts=1)
     stop = threading.Event()
@@ -52,21 +54,27 @@ def auth(client, password="pw"):
 
 
 def headers(client):
-    return {"Authorization": f"Bearer {auth(client).json()['access_token']}", "X-Source": "dashboard"}
+    """Owner headers, logging in (password + 2FA) once per test client."""
+    if not hasattr(client, "_owner_headers"):
+        client._owner_headers = login(client)
+    return client._owner_headers
 
 
 def test_login_required(stack):
     client, *_ = stack
     assert client.get("/status").status_code == 401
     assert auth(client, "wrong").status_code == 401
-    assert auth(client).status_code == 200
+    first = auth(client)
+    assert first.status_code == 200 and "access_token" not in first.json()  # the password alone opens nothing
+    mfa = first.json()["mfa_token"]
+    assert client.get("/status", headers={"Authorization": f"Bearer {mfa}"}).status_code == 401
     assert client.get("/health").json() == {"ok": True}
 
 
-def test_wrong_user_token_forbidden(stack):
+def test_wrong_user_token_refused(stack):
     client, _, _, _, settings = stack
     tok = create_token("mallory", settings.jwt_secret.get_secret_value())
-    assert client.get("/status", headers={"Authorization": f"Bearer {tok}"}).status_code == 403
+    assert client.get("/status", headers={"Authorization": f"Bearer {tok}"}).status_code == 401
 
 
 def test_status_and_mode_change_audited(stack):
@@ -211,6 +219,7 @@ def test_backtest_compare_filters_by_strategy_and_symbol(stack):
 
     client, _, repo, _, _ = stack
     now = datetime.now(UTC)
+    repo = repo.for_account(1)  # the owner's bot: the comparison's live side
 
     def closed_trade(strategy, symbol, profit):
         tid = repo.open_trade(kind="live", signal_id=None, strategy=strategy, config_version=1, symbol=symbol,
@@ -256,6 +265,7 @@ def test_scorecard_routes(stack):
 
     client, _, repo, _, _ = stack
     now = datetime.now(UTC)
+    repo = repo.for_account(1)
     for i in range(3):
         tid = repo.open_trade(kind="paper", signal_id=None, strategy="ai_chart", config_version=0, symbol="XAUUSD",
                               side="buy", magic=0, position_ticket=None, volume=0.0,

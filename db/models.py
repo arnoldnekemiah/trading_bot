@@ -54,7 +54,9 @@ class UserRow(Base):
     status: Mapped[str] = mapped_column(sa.String(10), default="invited", index=True)  # invited | active | suspended
     access_until: Mapped[datetime | None]  # access ends at this time (None = no end date)
     telegram_chat_id: Mapped[int | None] = mapped_column(sa.BigInteger, unique=True)
-    link_code: Mapped[str | None] = mapped_column(sa.String(40), unique=True)  # one-time Telegram/invite code
+    link_code: Mapped[str | None] = mapped_column(sa.String(40), unique=True)  # one-time invite (i_) or Telegram (t_)
+    link_expires_at: Mapped[datetime | None]  # the link_code is refused after this time
+    last_login_at: Mapped[datetime | None]
 
 
 class AccountRow(Base):
@@ -75,6 +77,31 @@ class AccountRow(Base):
     risk_pct: Mapped[float | None]  # client's risk per trade; capped by the active risk config (None = that value)
     allow_live: Mapped[bool] = mapped_column(default=False)  # non-demo accounts refused unless set by the admin
     close_on_suspend: Mapped[bool] = mapped_column(default=False)
+
+
+class AccountSecretRow(Base):
+    """An account's MT5 password, sealed to the trading node's public key (FR-29): the API can seal, never unseal."""
+
+    __tablename__ = "account_secrets"
+
+    account_id: Mapped[int] = mapped_column(sa.ForeignKey("accounts.id"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    key_id: Mapped[str] = mapped_column(sa.String(16))  # which node key sealed it (bot/sealed.py key_id)
+    sealed: Mapped[str] = mapped_column(sa.Text)  # base64 SealedBox
+
+
+class AuthFactorRow(Base):
+    """A login's second factor (FR-28): TOTP secret encrypted with AUTH_ENC_KEY, recovery codes as argon2 hashes.
+    One row per principal: `owner` (the .env owner login) or `u:<user id>`."""
+
+    __tablename__ = "auth_factors"
+
+    principal: Mapped[str] = mapped_column(sa.String(40), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+    secret_enc: Mapped[str] = mapped_column(sa.Text)
+    enabled_at: Mapped[datetime | None]  # None while enrolment waits for the first code
+    last_step: Mapped[int | None] = mapped_column(sa.BigInteger)  # TOTP time step last accepted (no replays)
+    recovery: Mapped[dict] = mapped_column(default=dict)  # {"hashes": [argon2 hash of each unused code]}
 
 
 class PublishedSignalRow(Base):

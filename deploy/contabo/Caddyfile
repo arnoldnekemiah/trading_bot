@@ -1,16 +1,24 @@
 # HTTPS for the dashboard (Let's Encrypt certificate for DOMAIN, renewed automatically).
-# Basic auth is an extra lock in front of the dashboard's own login while it is owner-only; it goes away when client
-# logins arrive (PRD FR-28). The API is not published: the dashboard reaches it on the Docker network.
+# DASHBOARD_LOCK=lock (default) keeps a basic-auth login in front of the dashboard's own login; set it to `open` once
+# client logins are in use (FR-28: every login then needs a password and an authenticator code). The API is not
+# published: the dashboard reaches it on the Docker network.
 {
 	email {$ACME_EMAIL}
+}
+
+(lock) {
+	basic_auth {
+		{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+	}
+}
+
+(open) {
 }
 
 {$DOMAIN} {
 	encode zstd gzip
 
-	basic_auth {
-		{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
-	}
+	import {$DASHBOARD_LOCK}
 
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"

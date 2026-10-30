@@ -1,5 +1,8 @@
 """Control endpoints (FR-16): mode, stop, close all, approve/reject, per-strategy/symbol switches.
-All go to the bot as bus commands; the bot validates, applies and audits them."""
+All go to the bot as bus commands; the bot validates, applies and audits them.
+
+Mode, stop, close all and approvals go to one account's bot (`?account=<id>`, api/access.py): a client's own, or any
+for an admin. Strategy switches and the AI scanner are the owner's bot only (admins)."""
 
 from __future__ import annotations
 
@@ -8,7 +11,8 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
-from api.auth import current_user
+from api.access import Scope, scoped
+from api.auth import Principal, require_admin
 from api.deps import send_command
 from bot.bus import CommandType
 
@@ -36,36 +40,37 @@ class AiScannerIn(BaseModel):
 
 
 @router.post("/mode")
-def set_mode(body: ModeIn, request: Request, user: str = Depends(current_user)) -> dict:
-    return send_command(request, user, CommandType.SET_MODE, body.model_dump())
+def set_mode(body: ModeIn, request: Request, sc: Scope = Depends(scoped)) -> dict:
+    return send_command(request, sc.principal.name, CommandType.SET_MODE, body.model_dump(), scope=sc)
 
 
 @router.post("/stop")
-def stop(body: StopIn, request: Request, user: str = Depends(current_user)) -> dict:
-    return send_command(request, user, CommandType.STOP, body.model_dump(), timeout=30)
+def stop(body: StopIn, request: Request, sc: Scope = Depends(scoped)) -> dict:
+    return send_command(request, sc.principal.name, CommandType.STOP, body.model_dump(), timeout=30, scope=sc)
 
 
 @router.post("/close-all")
-def close_all(request: Request, user: str = Depends(current_user)) -> dict:
-    return send_command(request, user, CommandType.CLOSE_ALL, timeout=30)
+def close_all(request: Request, sc: Scope = Depends(scoped)) -> dict:
+    return send_command(request, sc.principal.name, CommandType.CLOSE_ALL, timeout=30, scope=sc)
 
 
 @router.post("/signals/{signal_id}/approve")
-def approve(signal_id: str, request: Request, user: str = Depends(current_user)) -> dict:
-    return send_command(request, user, CommandType.APPROVE, {"signal_id": signal_id}, timeout=20)
+def approve(signal_id: str, request: Request, sc: Scope = Depends(scoped)) -> dict:
+    return send_command(request, sc.principal.name, CommandType.APPROVE, {"signal_id": signal_id}, timeout=20,
+                        scope=sc)
 
 
 @router.post("/signals/{signal_id}/reject")
-def reject(signal_id: str, request: Request, user: str = Depends(current_user)) -> dict:
-    return send_command(request, user, CommandType.REJECT, {"signal_id": signal_id})
+def reject(signal_id: str, request: Request, sc: Scope = Depends(scoped)) -> dict:
+    return send_command(request, sc.principal.name, CommandType.REJECT, {"signal_id": signal_id}, scope=sc)
 
 
 @router.post("/switches")
-def set_switch(body: SwitchIn, request: Request, user: str = Depends(current_user)) -> dict:
-    return send_command(request, user, CommandType.SET_SWITCH, body.model_dump())
+def set_switch(body: SwitchIn, request: Request, user: Principal = Depends(require_admin)) -> dict:
+    return send_command(request, user.name, CommandType.SET_SWITCH, body.model_dump())
 
 
 @router.post("/ai-scanner")
-def set_ai_scanner(body: AiScannerIn, request: Request, user: str = Depends(current_user)) -> dict:
+def set_ai_scanner(body: AiScannerIn, request: Request, user: Principal = Depends(require_admin)) -> dict:
     """AI scanner on/off (FR-36): the bot refuses it outside a demo account and audits every change."""
-    return send_command(request, user, CommandType.AI_AUTO, body.model_dump())
+    return send_command(request, user.name, CommandType.AI_AUTO, body.model_dump())

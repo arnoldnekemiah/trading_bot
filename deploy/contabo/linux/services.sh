@@ -41,7 +41,8 @@ case "$cmd" in
     chmod 600 "$ENV_FILE"
     for k in POSTGRES_PASSWORD REDIS_PASSWORD; do env_set "$k" "$(openssl rand -hex 24)"; done
     env_set JWT_SECRET "$(openssl rand -hex 32)"
-    echo "created $ENV_FILE with random POSTGRES_PASSWORD, REDIS_PASSWORD and JWT_SECRET"
+    env_set AUTH_ENC_KEY "$(openssl rand -base64 32 | tr '+/' '-_')"
+    echo "created $ENV_FILE with random POSTGRES_PASSWORD, REDIS_PASSWORD, JWT_SECRET and AUTH_ENC_KEY"
     echo "now edit it: DOMAIN, ACME_EMAIL, OWNER_PASSWORD, TELEGRAM_TOKEN/CHAT_ID; then '$0 hash-password'"
     ;;
   hash-password)

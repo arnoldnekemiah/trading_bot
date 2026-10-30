@@ -1,4 +1,5 @@
-"""FastAPI service (FR-16, FR-17, FR-18). Runs in Docker on 127.0.0.1:8000; login required even locally."""
+"""FastAPI service (FR-16, FR-17, FR-18, FR-28). Runs in Docker on 127.0.0.1:8000; login (password + 2FA) required
+even locally."""
 
 from __future__ import annotations
 
@@ -8,20 +9,14 @@ import time
 from collections.abc import Callable
 
 import redis.asyncio as aioredis
-from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect, status
-from pydantic import BaseModel
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 
-from api.auth import check_owner_password, create_token, decode_token, owner_login_configured
-from api.deps import audit
-from api.routes import backtests, configs, control, read
+from api.access import scope_for
+from api.auth import decode_token, principal_for
+from api.routes import accounts, admin, backtests, configs, control, read, session
 from bot.bus import Bus
 from bot.config import Settings, get_settings
 from db.repo import Repo
-
-
-class LoginIn(BaseModel):
-    username: str
-    password: str
 
 
 def create_app(settings: Settings | None = None, repo: Repo | None = None, bus: Bus | None = None,
@@ -37,38 +32,30 @@ def create_app(settings: Settings | None = None, repo: Repo | None = None, bus: 
     def health() -> dict:
         return {"ok": True}
 
-    @app.post("/auth/login")
-    def login(body: LoginIn, request: Request) -> dict:
-        secret = settings.jwt_secret.get_secret_value()
-        if len(secret) < 32 or not owner_login_configured(settings):
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "owner login not configured: set "
-                                "OWNER_PASSWORD (and JWT_SECRET, 32+ characters) in .env, then restart the API")
-        if body.username != settings.owner_username or not check_owner_password(body.password, settings):
-            app.state.repo.audit(body.username[:40], request.headers.get("X-Source", "api")[:20], "login_failed", None)
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "wrong username or password")
-        audit(request, body.username, "login", None)
-        return {"access_token": create_token(body.username, secret), "token_type": "bearer"}
-
+    app.include_router(session.router)
     app.include_router(read.router)
     app.include_router(control.router)
     app.include_router(configs.router)
     app.include_router(backtests.router)
+    app.include_router(admin.router)
+    app.include_router(accounts.router)
 
     @app.websocket("/ws")
-    async def ws(websocket: WebSocket, token: str = Query(...)) -> None:
-        """FR-17: relays bot events and pushes the full state (prices, positions, P&L) every 2 s."""
+    async def ws(websocket: WebSocket, token: str = Query(...), account: int | None = None) -> None:
+        """FR-17: relays one account's bot events and pushes its full state (prices, positions, P&L) every 2 s."""
         try:
-            user = decode_token(token, settings.jwt_secret.get_secret_value())
+            p = principal_for(decode_token(token, settings.jwt_secret.get_secret_value()), settings, app.state.repo)
         except HTTPException:
             await websocket.close(code=4401)
             return
-        if user != settings.owner_username:
-            await websocket.close(code=4403)
+        try:
+            bus: Bus = scope_for(websocket, p, account).bus
+        except HTTPException:
+            await websocket.close(code=4404)
             return
         await websocket.accept()
         r = app.state.aredis_factory()
         ps = r.pubsub()
-        bus: Bus = app.state.bus
         await ps.subscribe(bus.event_channel)
         last_state = 0.0
         try:

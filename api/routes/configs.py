@@ -5,13 +5,13 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
-from api.auth import current_user
+from api.auth import Principal, require_admin
 from api.deps import audit, bus, repo, send_command
 from bot.bus import CommandType
 from bot.config import CONFIG_MODELS, load_risk_config, load_strategy_config, validate_config
 from db.repo import row_to_dict
 
-router = APIRouter(dependencies=[Depends(current_user)])
+router = APIRouter(dependencies=[Depends(require_admin)])  # the owner's strategy and risk settings
 
 
 class ConfigIn(BaseModel):
@@ -62,7 +62,8 @@ def validate(name: str, body: ConfigIn) -> dict:
 
 
 @router.post("/configs/{name}")
-def save(name: str, body: ConfigIn, request: Request, user: str = Depends(current_user)) -> dict:
+def save(name: str, body: ConfigIn, request: Request, p: Principal = Depends(require_admin)) -> dict:
+    user = p.name
     _check_name(name)
     try:
         model = validate_config(name, body.data)

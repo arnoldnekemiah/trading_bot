@@ -69,13 +69,12 @@ def wait_for_services(repo: Repo, bus: Bus, max_wait_s: float = 1800, sleep=time
 
 
 def executor_account(repo: Repo, account_id: int):
-    """The account an executor may run, or SystemExit: it must exist and be active (the admin activates it)."""
-    acct = repo.get_account(account_id)
-    if acct is None:
-        raise SystemExit(f"account {account_id} does not exist")
-    if acct.status != "active":
-        raise SystemExit(f"account {account_id} is {acct.status}, not active: nothing to run")
-    return acct
+    """The account an executor may run, or SystemExit: it must exist and be active (the admin activates it), and
+    its user must be active and within access_until. The executor re-checks this every minute (Engine.check_access)."""
+    problem = repo.access_problem(account_id)
+    if problem:
+        raise SystemExit(f"{problem}: nothing to run")
+    return repo.get_account(account_id)
 
 
 def build_engine(settings, repo: Repo, bus: Bus, news) -> Engine:

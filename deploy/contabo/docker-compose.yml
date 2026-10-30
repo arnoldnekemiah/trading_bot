@@ -17,6 +17,10 @@ x-app-env: &app-env
   OWNER_USERNAME: ${OWNER_USERNAME:-owner}
   OWNER_PASSWORD: ${OWNER_PASSWORD:-}
   OWNER_PASSWORD_HASH: ${OWNER_PASSWORD_HASH:-}
+  AUTH_ENC_KEY: ${AUTH_ENC_KEY:?set AUTH_ENC_KEY in deploy/contabo/.env}
+  PUBLIC_URL: https://${DOMAIN}
+  NODE_PUBLIC_KEY: ${NODE_PUBLIC_KEY:-}
+  TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
   TELEGRAM_TOKEN: ${TELEGRAM_TOKEN:-}
   TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
   OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
@@ -107,6 +111,7 @@ services:
       ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in deploy/contabo/.env}
       BASIC_AUTH_USER: ${BASIC_AUTH_USER:?set BASIC_AUTH_USER in deploy/contabo/.env}
       BASIC_AUTH_HASH: ${BASIC_AUTH_HASH:?run deploy/contabo/linux/services.sh hash-password}
+      DASHBOARD_LOCK: ${DASHBOARD_LOCK:-lock}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

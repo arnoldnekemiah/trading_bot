@@ -1,4 +1,7 @@
-"""Read endpoints (FR-16): status, positions, signals, trades, stats, equity, approvals, logs."""
+"""Read endpoints (FR-16): status, positions, signals, trades, stats, equity, approvals, logs.
+
+Each reads one account (`?account=<id>`, api/access.py): clients their own, admins any (default account 1). The
+audit log and errors are admin-only and cover every account unless one is given."""
 
 from __future__ import annotations
 
@@ -6,32 +9,33 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
-from api.auth import current_user
-from api.deps import bus, repo
+from api.access import Scope, scope_for, scoped
+from api.auth import Principal, require_admin
 from bot.analytics.metrics import summarize
 from db.repo import row_to_dict
 
-router = APIRouter(dependencies=[Depends(current_user)])
+router = APIRouter()
 
 
 @router.get("/status")
-def get_status(request: Request) -> dict:
-    b = bus(request)
+def get_status(request: Request, sc: Scope = Depends(scoped)) -> dict:
+    b = sc.bus
     age = b.heartbeat_age()
     stale = request.app.state.settings.heartbeat_stale_s
     return {"online": age is not None and age <= stale, "heartbeat_age_s": age, "heartbeat": b.heartbeat(),
-            "state": b.read_state(), "mode": b.read_mode().value, "ai_scan": b.read_ai_scan()}
+            "state": b.read_state(), "mode": b.read_mode().value, "ai_scan": b.read_ai_scan(),
+            "account_id": sc.account_id}
 
 
 @router.get("/positions")
-def get_positions(request: Request) -> list[dict]:
-    return (bus(request).read_state() or {}).get("positions", [])
+def get_positions(sc: Scope = Depends(scoped)) -> list[dict]:
+    return (sc.bus.read_state() or {}).get("positions", [])
 
 
 @router.get("/calendar")
-def get_calendar(request: Request, hours: float = Query(48, gt=0, le=168)) -> dict:
+def get_calendar(hours: float = Query(48, gt=0, le=168), sc: Scope = Depends(scoped)) -> dict:
     """Economic events the bot published in its state (FR-34): the next `hours`, with the news-guard settings."""
-    state = bus(request).read_state() or {}
+    state = sc.bus.read_state() or {}
     cut = datetime.now(UTC) + timedelta(hours=hours)
     events = [e for e in state.get("calendar") or [] if datetime.fromisoformat(e["time"]) <= cut]
     return {"events": events, "news_guard": state.get("news_guard"),
@@ -39,74 +43,82 @@ def get_calendar(request: Request, hours: float = Query(48, gt=0, le=168)) -> di
 
 
 @router.get("/approvals")
-def get_approvals(request: Request) -> list[dict]:
-    return bus(request).pending_approvals()
+def get_approvals(sc: Scope = Depends(scoped)) -> list[dict]:
+    return sc.bus.pending_approvals()
 
 
 @router.get("/signals")
-def get_signals(request: Request, status: str | None = None, symbol: str | None = None,
-                limit: int = Query(200, le=2000)) -> list[dict]:
-    return [row_to_dict(r) for r in repo(request).signals(limit, status, symbol)]
+def get_signals(status: str | None = None, symbol: str | None = None, limit: int = Query(200, le=2000),
+                sc: Scope = Depends(scoped)) -> list[dict]:
+    return [row_to_dict(r) for r in sc.repo.signals(limit, status, symbol)]
 
 
 @router.get("/trades")
-def get_trades(request: Request, kind: str | None = None, symbol: str | None = None, status: str | None = None,
+def get_trades(kind: str | None = None, symbol: str | None = None, status: str | None = None,
                start: datetime | None = None, end: datetime | None = None,
-               limit: int = Query(500, le=20000)) -> list[dict]:
-    rows = repo(request).trades(kind, symbol, status, start, end, limit)
+               limit: int = Query(500, le=20000), sc: Scope = Depends(scoped)) -> list[dict]:
+    rows = sc.repo.trades(kind, symbol, status, start, end, limit)
     return [row_to_dict(r, exclude=("chart",)) for r in rows]
 
 
 @router.get("/trades/{trade_id}")
-def get_trade(request: Request, trade_id: int) -> dict:
-    row = repo(request).get_trade(trade_id)
+def get_trade(trade_id: int, sc: Scope = Depends(scoped)) -> dict:
+    row = sc.repo.get_trade(trade_id)
     if row is None:
         raise HTTPException(404, "trade not found")
     out = row_to_dict(row)
-    sig = repo(request).get_signal(row.signal_id) if row.signal_id else None
+    sig = sc.repo.get_signal(row.signal_id) if row.signal_id else None
     out["signal"] = row_to_dict(sig) if sig else None
-    out["orders"] = [row_to_dict(o) for o in repo(request).orders(row.signal_id)] if row.signal_id else []
+    out["orders"] = [row_to_dict(o) for o in sc.repo.orders(row.signal_id)] if row.signal_id else []
     return out
 
 
 @router.get("/stats")
-def get_stats(request: Request, kind: str = "live", symbol: str | None = None, start: datetime | None = None,
-              end: datetime | None = None) -> dict:
-    r = repo(request)
+def get_stats(kind: str = "live", symbol: str | None = None, start: datetime | None = None,
+              end: datetime | None = None, sc: Scope = Depends(scoped)) -> dict:
+    r = sc.repo
     df = r.trades_frame(kind=kind, symbol=symbol, status="closed", start=start, end=end, limit=100_000)
     starting = r.first_equity_since(start or datetime(1970, 1, 1, tzinfo=UTC)) if kind == "live" else None
     return summarize(df, starting)
 
 
 @router.get("/equity")
-def get_equity(request: Request, start: datetime | None = None, end: datetime | None = None) -> list[dict]:
-    df = repo(request).equity(start, end)
+def get_equity(start: datetime | None = None, end: datetime | None = None,
+               sc: Scope = Depends(scoped)) -> list[dict]:
+    df = sc.repo.equity(start, end)
     return df.to_dict("records") if len(df) else []
 
 
 @router.get("/mode-changes")
-def get_mode_changes(request: Request, limit: int = 100) -> list[dict]:
-    return [row_to_dict(r) for r in repo(request).mode_changes(limit)]
+def get_mode_changes(limit: int = 100, sc: Scope = Depends(scoped)) -> list[dict]:
+    return [row_to_dict(r) for r in sc.repo.mode_changes(limit)]
+
+
+def _admin_view(request: Request, p: Principal, account: int | None):
+    """Every account's rows, or one account's when given (admins only)."""
+    return request.app.state.repo if account is None else scope_for(request, p, account).repo
 
 
 @router.get("/audit")
-def get_audit(request: Request, limit: int = 200, action: str | None = None) -> list[dict]:
-    return [row_to_dict(r) for r in repo(request).audit_log(limit, action)]
+def get_audit(request: Request, limit: int = 200, action: str | None = None, account: int | None = None,
+              p: Principal = Depends(require_admin)) -> list[dict]:
+    return [row_to_dict(r) for r in _admin_view(request, p, account).audit_log(limit, action)]
 
 
 @router.get("/errors")
-def get_errors(request: Request, limit: int = 100) -> list[dict]:
-    return [row_to_dict(r) for r in repo(request).errors(limit)]
+def get_errors(request: Request, limit: int = 100, account: int | None = None,
+               p: Principal = Depends(require_admin)) -> list[dict]:
+    return [row_to_dict(r) for r in _admin_view(request, p, account).errors(limit)]
 
 
 @router.get("/reports/performance.pdf")
-def performance_pdf(request: Request, days: int = Query(7, ge=1, le=365), start: datetime | None = None,
-                    end: datetime | None = None) -> Response:
+def performance_pdf(days: int = Query(7, ge=1, le=365), start: datetime | None = None,
+                    end: datetime | None = None, sc: Scope = Depends(scoped)) -> Response:
     """Performance PDF (live + paper trades, equity, breakdowns, signals) for a period (default last 7 days)."""
     from bot.reporting.live import period_report
 
     end = end or datetime.now(UTC)
     start = start or end - timedelta(days=days)
-    pdf = period_report(repo(request), start, end, "Performance report")
+    pdf = period_report(sc.repo, start, end, "Performance report")
     return Response(pdf, media_type="application/pdf",
                     headers={"Content-Disposition": f'attachment; filename="performance_{end:%Y%m%d_%H%M}.pdf"'})

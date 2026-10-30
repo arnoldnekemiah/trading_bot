@@ -7,8 +7,10 @@ service, its handlers and main().
 - relays bot events: trades opened/closed, approval requests (Yes/No buttons), mode changes, limit breaches,
   errors, start-up/reconnect notices; sends a daily summary;
 - sends the trade plan (fresh zones with entry/SL/TP/size) on /plan, on a mode change and when a zone forms;
-- accepts /status /plan /off /watch /approve /auto /closeall /help, ONLY from TELEGRAM_CHAT_ID; commands go over the
+- accepts /status /plan /off /watch /approve /auto /closeall /help, from TELEGRAM_CHAT_ID; commands go over the
   same Redis bus as the dashboard, so the bot applies and audits them identically;
+- clients' chats (FR-29, bot/telegram_clients.py): a user links a private chat with a code from the dashboard and then
+  gets their own accounts' events and Yes/No approvals, and a few commands for those accounts only;
 - conversation mode (OPENROUTER_API_KEY set): plain messages go to the assistant (bot/assistant.py); any action it
   proposes waits for the owner's Confirm button, then goes over the same bus;
 - external watchdog: alerts when the bot heartbeat goes stale (a crashed bot cannot report itself) and when the bot
@@ -32,6 +34,7 @@ from loguru import logger
 
 from bot.analysis import chart_lines, format_analysis
 from bot.bus import HEARTBEAT_KEY, STATE_KEY, Bus, Command, CommandType
+from bot.telegram_clients import CLIENT_COMMANDS, ClientsMixin
 from bot.telegram_events import EventsMixin
 from bot.telegram_schedule import ScheduleMixin
 from bot.telegram_text import (  # noqa: F401  (re-exported: tests and the assistant import them from here)
@@ -66,7 +69,7 @@ from bot.telegram_text import (  # noqa: F401  (re-exported: tests and the assis
 # --------------------------------------------------------------------------- service
 
 
-class TelegramService(EventsMixin, ScheduleMixin):
+class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
     def __init__(self, settings, bus: Bus, repo, summary_utc: str = "21:30", dedupe_s: float = 60):
         self.settings, self.bus, self.repo = settings, bus, repo
         self.chat_id = settings.telegram_chat_id
@@ -123,12 +126,14 @@ class TelegramService(EventsMixin, ScheduleMixin):
             logger.error("report failed: {}", e)
             await self.send(app, f"⚠️ report failed: {e}")
 
-    async def _command(self, cmd: Command) -> str:
-        if not await asyncio.to_thread(self.bus.bot_online, self.settings.heartbeat_stale_s):
+    async def _command(self, cmd: Command, bus: Bus | None = None, follow_up: bool = True) -> str:
+        """Send a command to the owner's bot (or to `bus`: a client account's bot) and return its answer."""
+        bus = bus or self.bus
+        if not await asyncio.to_thread(bus.bot_online, self.settings.heartbeat_stale_s):
             return "Bot is offline (no heartbeat): command not sent."
-        ack = await asyncio.to_thread(self.bus.send_command, cmd, 10.0)
+        ack = await asyncio.to_thread(bus.send_command, cmd, 10.0)
         if ack is None:
-            if self.app is not None:
+            if self.app is not None and follow_up:
                 task = asyncio.create_task(self.late_answer(self.app, cmd))
                 self._follow_ups.add(task)
                 task.add_done_callback(self._follow_ups.discard)
@@ -234,8 +239,11 @@ class TelegramService(EventsMixin, ScheduleMixin):
 
     async def on_button(self, update, context) -> None:
         q = update.callback_query
-        if q.message is None or q.message.chat.id != self.chat_id:
+        if q.message is None:
             await q.answer()
+            return
+        if q.message.chat.id != self.chat_id:  # a client's chat: only its own accounts (bot/telegram_clients.py)
+            await self.on_client_button(update, context)
             return
         kind, _, sid = (q.data or "").partition(":")
         if kind in ("cf", "cx") and sid and self.assistant is not None:
@@ -371,7 +379,8 @@ class TelegramService(EventsMixin, ScheduleMixin):
             self.app = app
             # keep strong references: unreferenced asyncio tasks can be garbage-collected mid-flight
             self._tasks = [asyncio.create_task(c) for c in (self.relay_events(app), self.watchdog(app),
-                                                           self.daily_summary(app), self.briefing(app))]
+                                                           self.daily_summary(app), self.briefing(app),
+                                                           self.relay_clients(app))]
             if self.assistant is not None:
                 async def report(days: int) -> None:
                     end = datetime.now(UTC)
@@ -399,6 +408,8 @@ class TelegramService(EventsMixin, ScheduleMixin):
         only_owner = filters.Chat(chat_id=self.chat_id)
         app.add_handler(CommandHandler(TELEGRAM_COMMANDS, self.on_command, filters=only_owner))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & only_owner, self.on_text))
+        app.add_handler(CommandHandler(CLIENT_COMMANDS, self.on_client_command, filters=~only_owner))
+        app.add_handler(MessageHandler(filters.TEXT & ~only_owner, self.on_client_command))  # anything else: help
         app.add_handler(CallbackQueryHandler(self.on_button))
         logger.info("telegram service starting for chat {}", self.chat_id)
         app.run_polling(allowed_updates=Update.ALL_TYPES)

@@ -299,15 +299,21 @@ Prices change, so check contabo.com. Expect well under a third of the AWS estima
 
 ## Next: client accounts
 
-Today the node runs **your** bot only (`ROLE=single`). The multi-client product (PRD FR-25 to FR-31) uses the same
-two servers.
+Today the node runs **your** bot only (`ROLE=single`). Decided 2026-10-30: the multi-client product (PRD FR-25 to
+FR-31) moves to **one Linux server**, with the MT5 terminals under Wine as on the Mac; the Windows node above will be
+replaced once the Linux node agent (phase C) exists.
+
+Since phase B, every dashboard login needs a password and an authenticator code. Before updating the services
+server to it, add `AUTH_ENC_KEY` to `deploy/contabo/.env` (`openssl rand -base64 32 | tr '+/' '-_'`, quoted) and
+never change it afterwards; set `NODE_PUBLIC_KEY` (`python scripts/node_keys.py` on the server) before clients connect
+MT5 accounts, and `DASHBOARD_LOCK=open` when the first client needs to log in.
 
 - **Done (phase A):** per-account data, the central signal engine (`ROLE=signal`) and per-account executors
   (`ROLE=executor`), all tested on the mock adapter.
+- **Done (phase B):** users with invites, suspension and access end dates; 2FA on every login; the admin and client
+  dashboards; Telegram linked per user; client MT5 passwords sealed to the node's key.
 - **Still to build before the first tester:**
-  - **phase B:** user accounts with invite, suspend and access end dates; the client dashboard; Telegram linked per
-    user; encrypted storage of client MT5 passwords;
-  - **phase C:** the node agent that starts one portable MT5 terminal + executor per active client account.
+  - **phase C:** the Linux node agent that starts one Wine MT5 terminal + executor per active client account.
 - **Then:** the node switches from `ROLE=single` to the signal engine + executors. Clients log in at
   `https://bot.yourdomain.com` with their own accounts, which replaces the basic-auth lock.
 - **Before paying clients or live accounts:**

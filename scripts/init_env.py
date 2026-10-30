@@ -10,7 +10,8 @@ Trading node with the database elsewhere (Contabo: Postgres/Redis on the service
   TB_REDIS_PASSWORD) and writes DATABASE_URL and REDIS_URL for that host; no local database password is made.
   The host is kept as SERVICES_HOST, so later runs (update.ps1) keep the node pointed at it.
 
-- generates POSTGRES_PASSWORD (also written into DATABASE_URL) and JWT_SECRET if they are empty;
+- generates POSTGRES_PASSWORD (also written into DATABASE_URL), JWT_SECRET and AUTH_ENC_KEY (2FA secrets at rest)
+  if they are empty; an AUTH_ENC_KEY already set is never replaced (enrolled authenticators would stop working);
 - sets MT5_LOGIN / MT5_SERVER when given;
 - never touches values you already filled in (MT5_PASSWORD, OWNER_PASSWORD, TELEGRAM_*).
 """
@@ -18,6 +19,7 @@ Trading node with the database elsewhere (Contabo: Postgres/Redis on the service
 from __future__ import annotations
 
 import argparse
+import base64
 import getpass
 import os
 import re
@@ -110,6 +112,8 @@ def main() -> int:
         lines = set_key(lines, "DATABASE_URL", f"postgresql+psycopg://bot:{pw}@localhost:5433/trading")
     if len(vals.get("JWT_SECRET", "")) < 32 or vals.get("JWT_SECRET", "").lower().startswith("change-me"):
         lines = set_key(lines, "JWT_SECRET", secrets.token_urlsafe(48))
+    if not vals.get("AUTH_ENC_KEY"):
+        lines = set_key(lines, "AUTH_ENC_KEY", base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())
     if args.generate_owner_password and not vals.get("OWNER_PASSWORD") and not vals.get("OWNER_PASSWORD_HASH"):
         lines = set_key(lines, "OWNER_PASSWORD", secrets.token_urlsafe(12))
         print("generated OWNER_PASSWORD (dashboard login) - see .env; change it any time")

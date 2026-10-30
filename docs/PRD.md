@@ -214,15 +214,25 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   (no replays; signals older than `FEED_MAX_AGE_S` skipped), trade each signal in the account's own mode (Approve asks
   Yes/No, Auto sends), sized by the account's equity at the client's risk % capped by the owner's risk config. Only
   `active` accounts run; non-demo accounts need both `ALLOW_LIVE` on the node and `allow_live` on the account.
-- FR-28 Access control: users (admin, client) with invite, activate, suspend and `access_until`; a client's token
-  reaches only its own accounts; the `.env` owner login is the bootstrap admin.
-- FR-29 Client experience: client dashboard (connect MT5, mode, risk %, approvals, trades, reports) and Telegram linked
-  per user (one bot, many chats; plans, signals and Yes/No approvals per account). MT5 passwords go to the secret
-  store only, never to the database, logs or API responses.
-- FR-30 Trading node: a node agent starts, stops and restarts one portable MT5 terminal + executor per active account
-  and stops suspended or expired ones (Off first; positions keep broker SL/TP).
-- FR-31 AWS deployment: Linux services box (Postgres, Redis, API, dashboard, Telegram, TLS) and Windows trading
-  node(s); MT5 passwords in Secrets Manager; backups and heartbeat monitoring.
+- FR-28 Access control (built 2026-10-30): users (admin, client) with invite-only sign-up (one-time link, 7 days),
+  activate, suspend and `access_until`; every request re-reads the user, so a suspension or an ended access applies
+  at once. Every login needs a password **and** a TOTP code from an authenticator app (Google Authenticator), with 10
+  one-time recovery codes; the admin can reset a user's 2FA, the owner's via `python -m api.auth reset-2fa`. 5 wrong
+  passwords or codes lock a login name for 15 minutes. A client's token reaches only its own accounts (others answer
+  404); strategy/risk settings, backtests, the AI scanner, switches, audit and errors are admin-only. The `.env` owner
+  login is the bootstrap admin.
+- FR-29 Client experience (built 2026-10-30): client dashboard (connect an Exness MT5 account, mode, risk % capped by
+  the owner's, approvals, trades, reports, Telegram link) and Telegram per user (one bot, many chats, linked with a
+  one-time code; the chat gets its own accounts' events and Yes/No approvals and may switch their modes). MT5
+  passwords are sealed to the trading node's public key (`NODE_PUBLIC_KEY`, PyNaCl sealed box) when entered: the
+  database holds only the sealed copy, which only the node can open; never in logs or API responses.
+- FR-30 Trading node: a node agent starts, stops and restarts one MT5 terminal + executor per active account and stops
+  suspended or expired ones (Off first; positions keep broker SL/TP). Executors already check their own access every
+  minute and stop themselves (built 2026-10-30). Decided 2026-10-30: the node is Linux; each account gets its own Wine
+  prefix, terminal (under Xvfb), rpyc bridge port and executor (`MT5_BRIDGE=mt5linux`), as on the Mac.
+- FR-31 Deployment (decided 2026-10-30, replaces AWS + Windows): one Linux server (Contabo) runs the services
+  (Postgres, Redis, API, dashboard, Telegram, Caddy TLS) and the trading node; a second node is added when the
+  number of clients needs it. Backups and heartbeat monitoring.
 
 **Analysis, suggestions and the calendar (owner decisions 2026-10-28)**
 
@@ -339,9 +349,11 @@ virtual machine and no hosting cost; a Windows VPS arrives only with real money 
    Mac bridge to the native `MetaTrader5` package by changing one setting in `.env`; go live at minimum size.
    Gate: live results consistent with demo.
 10. **Product track (multi-client, hosted)** — chosen 2026-10-24: one central signal engine, one hosted MT5
-    terminal + executor per client account on an AWS Windows node, admin and client dashboards, Telegram per user,
-    Exness only (FR-25 to FR-31). Testers on demo first; paying or live clients only after legal review (licensing,
-    client terms, broker terms) and a live track record.
+    terminal + executor per client account, admin and client dashboards, Telegram per user, Exness only (FR-25 to
+    FR-31). Phases: A multi-account core (done), B users, 2FA, admin and client dashboards, Telegram per user (done
+    2026-10-30), C Linux node agent (Wine terminal per account), D one-server deployment, E rollout gates. Testers
+    on demo first; paying or live clients only after legal review (licensing, client terms, broker terms) and a live
+    track record.
 11. **Scale** — Next.js dashboard, more engines and symbols, portfolio-level risk.
 
 Fallback if neither bridge works reliably: the Parallels Windows VM setup (Pro edition for Docker), with no change to
@@ -380,6 +392,8 @@ Decided (kept here with the date, details in README):
 - [x] Telegram alerts go to the owner's chat; with the Mac off the bot is down and positions keep their broker-side
   SL/TP; the optional `HEALTHCHECK_URL` dead-man's switch warns from outside (2026-10-30); always-on hosting:
   `docs/deploy-contabo.md`.
+- [x] Hosting the product (2026-10-30): one Linux server, MT5 terminals under Wine (no Windows server); clients by
+  invite only; 2FA (authenticator app) for every login.
 - [x] Code: the owner with Claude Code.
 
 Still open:

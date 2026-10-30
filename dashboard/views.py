@@ -1,5 +1,8 @@
 """Dashboard pages (FR-19 to FR-23, FR-34, FR-36, FR-37) in the Neketrader look (dashboard/ui.py). Every page talks
-only to the API (dashboard/client.py); the bot applies and audits every action."""
+only to the API (dashboard/client.py); the bot applies and audits every action.
+
+Clients see the same Live, Signals, Journal and Analytics pages for their own account, without the owner's controls
+(strategy monitor and switches, AI scanner): those are admin-only in the API too."""
 
 from __future__ import annotations
 
@@ -111,7 +114,11 @@ def _ai_scorecard(_api: Api, key: tuple) -> list[dict]:
 
 
 def _k(api: Api) -> tuple:
-    return (api.base, api.token)
+    return (api.base, api.token, getattr(api, "account", None))
+
+
+def _is_admin() -> bool:
+    return st.session_state.get("role", "admin") == "admin"
 
 
 # --------------------------------------------------------------------------- Live (FR-19)
@@ -127,7 +134,8 @@ def _status_badges(s: dict, state: dict) -> list[tuple]:
         items.append((f"{str(acc.get('trade_mode', '?')).title()} #{acc.get('login', '?')}",
                       "blue" if demo else "orange", ":material/account_balance:"))
     on = bool(state.get("ai_auto"))
-    items.append((f"AI scanner {'ON' if on else 'off'}", "violet" if on else "gray", ":material/psychology:"))
+    if _is_admin():
+        items.append((f"AI scanner {'ON' if on else 'off'}", "violet" if on else "gray", ":material/psychology:"))
     if age is not None:
         items.append((f"heartbeat {age:.0f}s", "gray" if age < 10 else "orange", ":material/favorite:"))
     return items
@@ -179,7 +187,8 @@ def live() -> None:
                help="One trade per instrument per day (rule setups, AI and test trades together).")
 
         if state.get("risk_missing"):
-            st.warning("Risk limits are not set, so Approve and Auto stay disabled. Set them on the Settings page: "
+            st.warning("Risk limits are not set, so Approve and Auto stay disabled. " +
+                       ("Set them on the Settings page: " if _is_admin() else "The owner sets them: ")
                        + ", ".join(state["risk_missing"]), icon=":material/warning:")
         left, right = st.columns([3, 2])
         with left, ui.card("Risk budget · bot trades only"):
@@ -216,6 +225,15 @@ def live() -> None:
                 if no.button("No", key=f"rj_{a['signal_id']}", icon=":material/close:", width="stretch"):
                     _report(_call(api.post, f"/signals/{a['signal_id']}/reject"))
 
+        if not _is_admin():
+            tabs = st.tabs(["Positions", "Market watch", "Calendar"], key="live_tabs")
+            with tabs[0]:
+                _positions(state)
+            with tabs[1]:
+                _market_watch(api, state)
+            with tabs[2]:
+                _events_panel(state)
+            return
         tabs = st.tabs(["Positions", "Market watch", "Strategy monitor", "AI scanner", "Calendar"], key="live_tabs")
         with tabs[0]:
             _positions(state)
@@ -365,6 +383,8 @@ def _controls(api: Api) -> None:
         if c2.button("Close all", disabled=not sure, icon=":material/cancel:", width="stretch"):
             _report(_call(api.post, "/close-all"))
 
+    if not _is_admin():
+        return
     with st.expander("Strategy & pair switches", icon=":material/toggle_on:"):
         st.caption("Pause a strategy, or one pair of it, without changing its settings (Settings or a profile "
                    "choose the pairs).")

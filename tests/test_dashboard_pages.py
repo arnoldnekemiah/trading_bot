@@ -5,36 +5,102 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 PAGES = ["live", "analytics", "journal", "signals", "errors", "settings", "backtest_vs_live"]
+ADMIN_PAGES = ["admin_views.users", "admin_views.accounts"]
+CLIENT_PAGES = ["live", "analytics", "journal", "signals", "client_views.my_account"]
 
 
-def _page(name: str, empty: bool) -> None:
+def _page(name: str, empty: bool, role: str = "admin") -> None:
+    import importlib
+
     import streamlit as st
 
-    from dashboard import client, views
+    from dashboard import client
     from dashboard.demo import DemoApi
 
-    api = DemoApi(empty=empty)
+    api = DemoApi(empty=empty, role=role)
     client.Api.from_session = classmethod(lambda cls: api)
     st.session_state["token"] = "demo"
-    getattr(views, name)()
+    st.session_state["role"] = role
+    module, _, fn = name.rpartition(".")
+    getattr(importlib.import_module(f"dashboard.{module or 'views'}"), fn)()
 
 
-def _run(name: str, empty: bool = False) -> AppTest:
-    at = AppTest.from_function(_page, args=(name, empty), default_timeout=30)
+def _run(name: str, empty: bool = False, role: str = "admin") -> AppTest:
+    at = AppTest.from_function(_page, args=(name, empty, role), default_timeout=30)
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     return at
 
 
-@pytest.mark.parametrize("name", PAGES)
+@pytest.mark.parametrize("name", PAGES + ADMIN_PAGES)
 def test_page_renders_with_data(name):
     at = _run(name)
     assert at.title and at.title[0].value
 
 
-@pytest.mark.parametrize("name", PAGES)
+@pytest.mark.parametrize("name", PAGES + ADMIN_PAGES)
 def test_page_renders_without_data(name):
     _run(name, empty=True)
+
+
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("name", CLIENT_PAGES)
+def test_client_pages_render(name, empty):
+    at = _run(name, empty=empty, role="client")
+    assert at.title and at.title[0].value
+
+
+def test_clients_do_not_get_the_owner_controls():
+    at = _run("live", role="client")
+    assert [t.label for t in at.tabs] == ["Positions", "Market watch", "Calendar"]
+    assert not [b for b in at.button if b.key == "ai_switch"] and not at.toggle  # no AI or strategy switches
+
+
+def test_admin_pages_show_users_accounts_and_invites():
+    at = _run("admin_views.users")
+    assert any("cy@example.com" in d.value["email"].tolist() for d in at.dataframe)
+    at = _run("admin_views.accounts")
+    assert any("waiting for activation" in i.value for i in at.info)
+
+
+def _login_screen(state: dict, invite: str | None) -> None:
+    import streamlit as st
+
+    from dashboard import client, login
+    from dashboard.demo import DemoApi
+
+    client.Api.from_session = classmethod(lambda cls: DemoApi())
+    for k, v in state.items():
+        st.session_state.setdefault(k, v)
+    if invite:
+        st.query_params["invite"] = invite
+    login.show()
+
+
+@pytest.mark.parametrize("state,invite,first_label", [
+    ({}, None, "Email or username"),
+    ({"mfa": {"token": "t", "enroll": False, "name": "owner"}}, None, "6-digit code from your authenticator app"),
+    ({"mfa": {"token": "t", "enroll": True, "name": "owner"}}, None, "6-digit code"),
+    ({}, "i_demo", "Password (at least 10 characters)"),
+])
+def test_login_screens(state, invite, first_label):
+    at = AppTest.from_function(_login_screen, args=(state, invite), default_timeout=30)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.text_input[0].label == first_label
+
+
+def test_enrolment_shows_the_recovery_codes_once_then_logs_in():
+    state = {"mfa": {"token": "t", "enroll": True, "name": "owner"}}
+    at = AppTest.from_function(_login_screen, args=(state, None), default_timeout=30)
+    at.run()
+    at.text_input[0].input("123456")
+    at.button[0].click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert "a1b2c-3d4e0" in at.code[0].value and "token" not in at.session_state
+    at.checkbox(key="codes_saved").check().run()
+    at.button[-1].click().run()
+    assert at.session_state["token"] == "demo" and "recovery_codes" not in at.session_state
 
 
 def test_live_shows_kpis_tabs_and_the_ai_switch():
@@ -89,10 +155,35 @@ def test_login_page_and_the_shell():
     at = AppTest.from_file("../dashboard/app.py", default_timeout=30)
     at.run()
     assert not at.exception
-    assert at.text_input[0].label == "Username" and at.button  # the login form (form submit button)
+    assert at.text_input[0].label == "Email or username" and at.button  # the login form (form submit button)
 
 
 def test_live_ai_tab_shows_the_ai_scorecard():
     at = _run("live")
     frames = [d.value for d in at.dataframe]
     assert any("grade" in f.columns and "total_r" in f.columns for f in frames)
+
+
+def test_a_refused_session_returns_to_the_login_with_the_reason():
+    """A suspended user's next call (even from the 2 s Live refresh) ends the session and keeps the reason for the
+    login page."""
+
+    def page() -> None:
+        import httpx
+        import streamlit as st
+
+        from dashboard.client import Api, ApiError
+
+        real = httpx.request
+        httpx.request = lambda *a, **k: httpx.Response(401, json={"detail": "your access is suspended"})
+        st.session_state["token"] = "t"
+        try:
+            Api("http://api", "t").get("/status")
+        except ApiError as e:
+            st.write(str(e))
+        finally:
+            httpx.request = real
+
+    at = AppTest.from_function(page, default_timeout=30)
+    at.run()
+    assert at.session_state["login_error"] == "your access is suspended" and "token" not in at.session_state

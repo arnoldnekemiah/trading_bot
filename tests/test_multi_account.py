@@ -284,3 +284,55 @@ def _clock():
     from tests.conftest import T0
 
     return ManualClock(T0)
+
+
+# ------------------------------------------------------------------ access checks (FR-28, FR-30)
+
+
+def test_executor_stops_when_its_user_is_suspended(world):
+    execs, repo, a2 = world["execs"], world["repo"], world["a2"]
+    uid = repo.add_user("c@example.com", status="active", password_hash="x")
+    repo.update_account(a2, user_id=uid)
+    ex = execs[a2]
+    assert ex.handle_command(cmd("set_mode", mode="watch")).ok
+    world["step"](0)
+    assert ex.modes.mode is Mode.WATCH and not ex._stop  # access fine
+    repo.update_user(uid, status="suspended")
+    world["step"](0)
+    assert ex.modes.mode is Mode.WATCH  # re-read once a minute, not on every loop
+    ex.t.access = 0.0
+    world["step"](0)
+    assert ex.modes.mode is Mode.OFF and ex._stop
+    (row,) = repo.for_account(a2).audit_log(action="access_ended")
+    assert row.details == {"why": "user c@example.com is suspended", "closed": None}
+    assert repo.for_account(a2).mode_changes()[0].source == "access"
+    assert not execs[1]._stop  # the owner's account is not affected
+
+
+def test_executor_closes_positions_on_suspend_only_when_chosen(world):
+    execs, repo, a2, brokers = world["execs"], world["repo"], world["a2"], world["brokers"]
+    ex = execs[a2]
+    assert ex.handle_command(cmd("set_mode", mode="auto")).ok
+    ok, msg = ex.take_signal(make_signal(ex.client), actor="client")
+    assert ok, msg
+    assert len(brokers[a2].positions()) == 1
+    repo.update_account(a2, status="suspended")
+    ex.t.access = 0.0
+    world["step"](0)
+    assert ex._stop and len(brokers[a2].positions()) == 1  # kept, with its broker SL/TP
+
+    ex._stop = False
+    repo.update_account(a2, close_on_suspend=True)
+    ex.t.access = 0.0
+    world["step"](0)
+    assert ex._stop and brokers[a2].positions() == []
+
+
+def test_executor_will_not_start_after_access_ended(repo):
+    from datetime import UTC, datetime
+
+    uid = repo.add_user("c@example.com", status="active", password_hash="x",
+                        access_until=datetime(2026, 1, 1, tzinfo=UTC))
+    a = repo.add_account("c", user_id=uid, status="active")
+    with pytest.raises(SystemExit, match="access of c@example.com ended"):
+        executor_account(repo, a)

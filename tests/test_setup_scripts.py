@@ -46,6 +46,9 @@ def test_init_env_creates_secrets_and_keeps_user_values(init_env):
     v2 = run()
     assert v2["MT5_PASSWORD"] == "s3cret!"
     assert v2["JWT_SECRET"] == v["JWT_SECRET"] and v2["POSTGRES_PASSWORD"] == v["POSTGRES_PASSWORD"]
+    from api.mfa import valid_key
+
+    assert valid_key(v["AUTH_ENC_KEY"]) and v2["AUTH_ENC_KEY"] == v["AUTH_ENC_KEY"]  # never replaced once set
 
 
 def test_init_env_replaces_placeholder_db_password(init_env):
@@ -436,3 +439,20 @@ def test_set_profile_dry_run_changes_nothing(tmp_path, capsys):
     mod.main()
     out = capsys.readouterr().out
     assert "profile active" in out and "XAUUSD: 720 trades" in out and "nothing saved" in out
+
+
+def test_node_keys_writes_a_private_key_once_and_prints_the_public_one(tmp_path, capsys):
+    spec = importlib.util.spec_from_file_location("node_keys", ROOT / "scripts" / "node_keys.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    from bot.sealed import seal, unseal, valid_public_key
+
+    out = tmp_path / "keys" / "node_private.key"
+    assert mod.main(["--out", str(out)]) == 0
+    assert out.stat().st_mode & 0o777 == 0o600
+    printed = capsys.readouterr().out
+    public = re.search(r"^NODE_PUBLIC_KEY=(\S+)$", printed, re.M)[1]
+    private = out.read_text().strip()
+    assert valid_public_key(public) and private not in printed
+    assert unseal(seal("mt5-pw", public), private) == "mt5-pw"
+    assert mod.main(["--out", str(out)]) == 1 and out.read_text().strip() == private  # never overwritten

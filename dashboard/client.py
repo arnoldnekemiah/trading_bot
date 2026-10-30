@@ -1,4 +1,8 @@
-"""Thin API client for the dashboard. The dashboard never talks to Postgres/Redis/MT5 directly (NFR-5)."""
+"""Thin API client for the dashboard. The dashboard never talks to Postgres/Redis/MT5 directly (NFR-5).
+
+Every request carries the session's account (`?account=<id>`): a client's chosen account, or the one an admin picked
+in the sidebar. Without one the API uses the default (an admin: the owner's account 1, with every account's audit
+log and errors)."""
 
 from __future__ import annotations
 
@@ -8,47 +12,64 @@ from typing import Any
 import httpx
 import streamlit as st
 
+GENERIC_401 = ("invalid or expired token", "login required")
+
 
 class ApiError(Exception):
     pass
 
 
+def _detail(r: httpx.Response) -> str:
+    try:
+        detail = r.json().get("detail", r.text)
+    except ValueError:
+        detail = r.text
+    if isinstance(detail, list):  # FastAPI validation errors
+        detail = "; ".join(str(d.get("msg", d)) for d in detail)
+    return str(detail)
+
+
 class Api:
-    def __init__(self, base: str, token: str | None = None):
+    def __init__(self, base: str, token: str | None = None, account: int | None = None):
         self.base = base.rstrip("/")
         self.token = token
+        self.account = account
 
     @classmethod
     def from_session(cls) -> Api:
-        return cls(os.environ.get("API_URL", "http://localhost:8000"), st.session_state.get("token"))
+        return cls(os.environ.get("API_URL", "http://localhost:8000"), st.session_state.get("token"),
+                   st.session_state.get("account_id"))
 
-    def _req(self, method: str, path: str, **kw: Any) -> Any:
-        headers = {"X-Source": "dashboard"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
+    def _headers(self) -> dict:
+        return {"X-Source": "dashboard", **({"Authorization": f"Bearer {self.token}"} if self.token else {})}
+
+    def _params(self, params: dict | None) -> dict:
+        out = {k: v for k, v in (params or {}).items() if v is not None}
+        if self.account is not None:
+            out.setdefault("account", self.account)
+        return out
+
+    def _req(self, method: str, path: str, params: dict | None = None, **kw: Any) -> Any:
         try:
-            r = httpx.request(method, self.base + path, headers=headers, timeout=40, **kw)
+            r = httpx.request(method, self.base + path, headers=self._headers(), params=self._params(params),
+                              timeout=40, **kw)
         except httpx.HTTPError as e:
             raise ApiError(f"API unreachable at {self.base}: {e}") from e
         if r.status_code == 401:
-            if not self.token:  # the login call itself
-                raise ApiError("wrong username or password (the API checks OWNER_PASSWORD / OWNER_PASSWORD_HASH "
-                               "in .env as they were when it started)")
+            detail = _detail(r)
+            if not self.token:  # a login step itself
+                raise ApiError(detail)
+            msg = "session expired - log in again" if detail in GENERIC_401 else detail
             st.session_state.pop("token", None)
-            raise ApiError("session expired - log in again")
+            st.session_state["login_error"] = msg  # shown on the login page (e.g. "your access is suspended")
+            raise ApiError(msg)
         if r.status_code >= 400:
-            try:
-                detail = r.json().get("detail", r.text)
-            except ValueError:
-                detail = r.text
-            raise ApiError(f"{r.status_code}: {detail}")
+            raise ApiError(f"{r.status_code}: {_detail(r)}")
         return r.json()
 
     def get_bytes(self, path: str, **params: Any) -> bytes:
-        headers = {"X-Source": "dashboard", **({"Authorization": f"Bearer {self.token}"} if self.token else {})}
         try:
-            r = httpx.get(self.base + path, headers=headers, timeout=120,
-                          params={k: v for k, v in params.items() if v is not None})
+            r = httpx.get(self.base + path, headers=self._headers(), timeout=120, params=self._params(params))
         except httpx.HTTPError as e:
             raise ApiError(f"API unreachable at {self.base}: {e}") from e
         if r.status_code >= 400:
@@ -56,10 +77,28 @@ class Api:
         return r.content
 
     def get(self, path: str, **params: Any) -> Any:
-        return self._req("GET", path, params={k: v for k, v in params.items() if v is not None})
+        return self._req("GET", path, params=params)
 
     def post(self, path: str, json: dict | None = None) -> Any:
         return self._req("POST", path, json=json or {})
 
-    def login(self, username: str, password: str) -> str:
-        return self._req("POST", "/auth/login", json={"username": username, "password": password})["access_token"]
+    def patch(self, path: str, json: dict | None = None) -> Any:
+        return self._req("PATCH", path, json=json or {})
+
+    # login steps (FR-28): password, then the authenticator code (or the first-time 2FA set-up)
+
+    def login(self, username: str, password: str) -> dict:
+        """{mfa_token, mfa_required, enroll_required}: the password step opens nothing by itself."""
+        return self._req("POST", "/auth/login", json={"username": username, "password": password})
+
+    def mfa(self, mfa_token: str, code: str) -> dict:
+        return self._req("POST", "/auth/mfa", json={"mfa_token": mfa_token, "code": code})
+
+    def enroll_start(self, mfa_token: str) -> dict:
+        return self._req("POST", "/auth/mfa/enroll/start", json={"mfa_token": mfa_token})
+
+    def enroll_confirm(self, mfa_token: str, code: str) -> dict:
+        return self._req("POST", "/auth/mfa/enroll/confirm", json={"mfa_token": mfa_token, "code": code})
+
+    def accept_invite(self, code: str, password: str) -> dict:
+        return self._req("POST", "/auth/accept-invite", json={"code": code, "password": password})

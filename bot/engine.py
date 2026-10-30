@@ -72,6 +72,7 @@ MANUAL_MAGIC = 260199
 MANUAL_STOP_PCT = 0.25  # stop distance as % of price when the owner gives no points (clears spreads and noise)
 MANUAL_HOLD_MINUTES = 30  # time exit, so a test never lingers
 STRATEGY_MAX_FAILURES = 3  # a strategy/pair that raises on this many candles in a row is switched off
+ACCESS_CHECK_S = 60.0  # an executor re-reads its account's access (active, user active, access_until) this often
 # Redis or Postgres unreachable (not a bug in a query): handled with the risk config's infra_grace_seconds
 INFRA_ERRORS = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, sa_exc.OperationalError,
                 sa_exc.InterfaceError, sa_exc.TimeoutError)
@@ -97,6 +98,7 @@ class Timers:
     equity: float = 0.0
     state: float = 0.0
     account: float = 0.0
+    access: float = 0.0
 
 
 class Engine(AnalysisMixin, AiMixin):
@@ -354,6 +356,8 @@ class Engine(AnalysisMixin, AiMixin):
     def _step(self) -> None:
         self.process_commands()
         self.heartbeat()
+        if self.check_access():
+            return
         if not self.check_connection():
             self.publish_state()
             return
@@ -370,6 +374,35 @@ class Engine(AnalysisMixin, AiMixin):
         self.expire_approvals()
         self.equity_snapshot()
         self.publish_state()
+
+    def check_access(self) -> bool:
+        """Executor (FR-28, FR-30): every minute, re-read whether this account may still trade (account active, its
+        user active and within access_until). If not: Off, close its positions only when the admin chose
+        close_on_suspend (otherwise they keep their broker SL/TP), and stop the process. True when it stopped."""
+        get = getattr(self.repo, "access_problem", None)
+        if self.feed is None or get is None or self._stop:
+            return self._stop
+        w = self.wall()
+        if w - self.t.access < ACCESS_CHECK_S:
+            return False
+        self.t.access = w
+        problem = get(self.settings.account_id)
+        if problem is None:
+            return False
+        logger.warning("access ended for account {}: {}", self.settings.account_id, problem)
+        self.modes.force_off(f"access ended: {problem}", source="access")
+        acct = self.repo.get_account(self.settings.account_id)
+        closed = None
+        if acct is not None and acct.close_on_suspend and self.client.connected:
+            closed = self.close_all(f"access ended: {problem}")
+        self.repo.audit("system", "bot", "access_ended", {"why": problem,
+                                                          "closed": list(closed) if closed is not None else None})
+        self.bus.publish_event(EventType.ALERT, {
+            "title": "Account stopped", "message": f"{problem}. The bot is Off" +
+            (f" and closed {closed[0]} of {closed[1]} position(s)." if closed is not None
+             else "; open positions keep their stop loss and take profit at the broker.")})
+        self.stop()
+        return True
 
     # ------------------------------------------------------------------ heartbeat / health
 

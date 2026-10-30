@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     owner_username: str = "owner"
     owner_password: SecretStr | None = None  # plain dashboard password in .env (simplest), or:
     owner_password_hash: str = ""  # argon2 hash from `python -m api.auth hash` (takes precedence)
+    # users and access (FR-28, FR-29)
+    auth_enc_key: SecretStr = SecretStr("")  # encrypts 2FA secrets at rest; never change it once users enrolled
+    public_url: str = "http://localhost:8501"  # the dashboard's address, used in invite links
+    node_public_key: str = ""  # trading node's public key: client MT5 passwords are sealed to it (bot/sealed.py)
+    telegram_bot_username: str = ""  # e.g. NeketraderBot: dashboards then show a t.me link to connect Telegram
 
     telegram_token: SecretStr | None = None
     telegram_chat_id: int | None = None

@@ -143,19 +143,72 @@ def _configs() -> dict[str, dict]:
     return out
 
 
+def demo_accounts(now: datetime = FIXED_NOW) -> list[dict]:
+    base = {"broker": "exness", "node": "local", "allow_live": False, "close_on_suspend": False,
+            "created_at": _iso(now - timedelta(days=20)), "heartbeat_age_s": 1.2, "currency": "USD",
+            "trade_mode": "demo"}
+    return [
+        {**base, "id": 1, "label": "owner", "user_id": None, "user_email": None, "mt5_login": 413344907,
+         "mt5_server": "Exness-MT5Trial9", "status": "active", "risk_pct": None, "password_on_file": False,
+         "online": True, "mode": "auto", "equity": 10_442.18},
+        {**base, "id": 2, "label": "Ann demo", "user_id": 1, "user_email": "ann@example.com", "mt5_login": 81234567,
+         "mt5_server": "Exness-MT5Trial8", "status": "active", "risk_pct": 0.5, "password_on_file": True,
+         "online": True, "mode": "approve", "equity": 5_120.40},
+        {**base, "id": 3, "label": "Bob demo", "user_id": 2, "user_email": "bob@example.com", "mt5_login": 81239999,
+         "mt5_server": "Exness-MT5Trial9", "status": "pending", "risk_pct": None, "password_on_file": True,
+         "online": False, "heartbeat_age_s": None, "mode": "off", "equity": None}]
+
+
+def demo_users(now: datetime = FIXED_NOW) -> list[dict]:
+    return [
+        {"id": 1, "email": "ann@example.com", "name": "Ann", "role": "client", "status": "active",
+         "access_until": _iso(now + timedelta(days=60)), "created_at": _iso(now - timedelta(days=20)),
+         "last_login_at": _iso(now - timedelta(hours=3)), "telegram_linked": True, "mfa": True,
+         "invite_pending": False, "invite_expires_at": None, "accounts": 1},
+        {"id": 2, "email": "bob@example.com", "name": None, "role": "client", "status": "active",
+         "access_until": None, "created_at": _iso(now - timedelta(days=2)), "last_login_at": None,
+         "telegram_linked": False, "mfa": True, "invite_pending": False, "invite_expires_at": None, "accounts": 1},
+        {"id": 3, "email": "cy@example.com", "name": "Cy", "role": "client", "status": "invited",
+         "access_until": None, "created_at": _iso(now - timedelta(hours=5)), "last_login_at": None,
+         "telegram_linked": False, "mfa": False, "invite_pending": True,
+         "invite_expires_at": _iso(now + timedelta(days=6)), "accounts": 0}]
+
+
+DEMO_QR = ('<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect width="60" height="60" '
+           'fill="#fff"/><rect x="10" y="10" width="40" height="40" fill="#111"/></svg>')
+
+
 class DemoApi:
-    """The dashboard's Api with canned answers (same method names, same response shapes)."""
+    """The dashboard's Api with canned answers (same method names, same response shapes). `role="client"` answers
+    as the client Ann (account 2)."""
 
     base, token = "demo", "demo"
 
-    def __init__(self, empty: bool = False, now: datetime = FIXED_NOW):
-        self.empty, self.now = empty, now
-        self.base = "demo-empty" if empty else "demo"  # page caches are keyed by (base, token)
+    def __init__(self, empty: bool = False, now: datetime = FIXED_NOW, role: str = "admin"):
+        self.empty, self.now, self.role = empty, now, role
+        self.base = "demo-empty" if empty else "demo"  # page caches are keyed by (base, token, account)
+        self.account = None
         self.posted: list[tuple[str, dict | None]] = []
         self._cfg = _configs()
 
+    def me(self) -> dict:
+        accts = [] if self.empty else demo_accounts(self.now)
+        if self.role == "admin":
+            return {"name": "owner", "role": "admin", "user_id": None, "accounts": accts, "telegram_linked": True,
+                    "telegram_bot": None, "access_until": None, "risk_ceiling_pct": 1.0}
+        return {"name": "ann@example.com", "role": "client", "user_id": 1,
+                "accounts": [a for a in accts if a["user_id"] == 1], "telegram_linked": not self.empty,
+                "telegram_bot": "NeketraderBot", "access_until": _iso(self.now + timedelta(days=60)),
+                "risk_ceiling_pct": 1.0}
+
     def get(self, path: str, **params: Any) -> Any:  # noqa: C901 - one switch over the API paths
         now = self.now
+        if path == "/me":
+            return self.me()
+        if path == "/admin/users":
+            return [] if self.empty else demo_users(now)
+        if path == "/admin/accounts":
+            return [] if self.empty else demo_accounts(now)
         if path == "/status":
             state = {} if self.empty else demo_state(now)
             return {"online": not self.empty, "heartbeat_age_s": None if self.empty else 1.4, "heartbeat": None,
@@ -255,10 +308,34 @@ class DemoApi:
         self.posted.append((path, json))
         if path.endswith("/validate"):
             return {"ok": True, "normalized": json.get("data", {}) if json else {}}
+        if path == "/admin/users" or path.endswith("/reinvite"):
+            email = (json or {}).get("email") or "cy@example.com"
+            return {**demo_users(self.now)[2], "email": email, "invite_url": "https://bot.example.com/?invite=i_demo"}
+        if path == "/me/telegram-code":
+            return {"code": "t_demo123", "expires_at": _iso(self.now + timedelta(minutes=30)),
+                    "link": "https://t.me/NeketraderBot?start=t_demo123"}
         return {"ok": True, "message": f"demo: {path} not sent anywhere", "data": {}}
+
+    def patch(self, path: str, json: dict | None = None) -> Any:
+        self.posted.append((path, json))
+        return {"ok": True}
 
     def get_bytes(self, path: str, **params: Any) -> bytes:
         return b"%PDF-1.4 demo"
 
-    def login(self, username: str, password: str) -> str:
-        return "demo"
+    def login(self, username: str, password: str) -> dict:
+        return {"mfa_token": "demo-mfa", "mfa_required": True, "enroll_required": False}
+
+    def mfa(self, mfa_token: str, code: str) -> dict:
+        return {"access_token": "demo", "token_type": "bearer"}
+
+    def enroll_start(self, mfa_token: str) -> dict:
+        return {"secret": "JBSWY3DPEHPK3PXP", "uri": "otpauth://totp/Neketrader:owner?secret=JBSWY3DPEHPK3PXP",
+                "qr_svg": DEMO_QR}
+
+    def enroll_confirm(self, mfa_token: str, code: str) -> dict:
+        return {"access_token": "demo", "token_type": "bearer",
+                "recovery_codes": [f"a1b2c-3d4e{i}" for i in range(10)]}
+
+    def accept_invite(self, code: str, password: str) -> dict:
+        return {"mfa_token": "demo-mfa", "mfa_required": False, "enroll_required": True, "email": "cy@example.com"}

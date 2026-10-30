@@ -357,8 +357,8 @@ check, owner-run smoke trade) must be repeated there before any trading mode.
 ## Multi-client product (in progress, PRD FR-25 to FR-31)
 
 The bot is being turned into a hosted product: one central **signal engine** publishes signals, and each client's
-MT5 account runs its own **executor** (own terminal, mode, size and limits) on an AWS Windows node; the owner
-controls access from an admin dashboard. Plan: `docs/PRD.md` (Phase 10).
+MT5 account runs its own **executor** (own terminal, mode, size and limits); the owner manages users and accounts
+from the dashboard. Decided 2026-10-30: everything on one Linux server, terminals under Wine (PRD Phase 10).
 
 Done (phase A, tested on the mock adapter): per-account database rows and Redis names, the published signal feed,
 the signal engine (`bot/signal_engine.py`) and feed-driven executors (`bot/feed.py`), chosen by `ROLE` in `.env`:
@@ -367,12 +367,35 @@ the signal engine (`bot/signal_engine.py`) and feed-driven executors (`bot/feed.
 |---|---|---|
 | `single` (default) | today's bot: strategies + execution | 1 (the owner; unchanged `bot:` Redis names) |
 | `signal` | central signal engine: Watch publishes, Off stops; never trades | none |
-| `executor` | trades published signals in its own mode | `ACCOUNT_ID` (must be `active`) |
+| `executor` | trades published signals in its own mode | `ACCOUNT_ID` (must be `active`, its user too) |
 
-The schema moved to migration 0003 (accounts, users, published signals; existing history belongs to account 1). The
-API container applies it on start; on this Mac you can also run `.venv/bin/alembic upgrade head`. The bot waits until
-the schema is at the newest migration. Next: users and access control, client dashboard and Telegram per user
-(phase B), the Windows node agent (C), AWS deployment (D).
+Done (phase B, 2026-10-30, tested on the mock adapter):
+
+- **Logins with 2FA** (`api/routes/session.py`, `api/mfa.py`): password, then a code from an authenticator app;
+  the first login sets it up (QR code) and shows 10 one-time recovery codes. 5 wrong tries lock a login for 15 min.
+  Lost phone: a recovery code, the admin's "Reset 2FA", or for the owner `.venv/bin/python -m api.auth reset-2fa`.
+- **Users** (Admin → Users): invite by email (a one-time link to send yourself, 7 days), access end date, suspend
+  (their bots go Off), new invite link (also resets a forgotten password), reset 2FA.
+- **Accounts** (Admin → Accounts): clients connect their Exness MT5 account on **My account**; it waits as pending
+  until you activate it. Risk % per account, never above yours. The sidebar's account picker shows any account's
+  Live, Journal and Analytics.
+- **MT5 passwords** are sealed to the trading node's key (`bot/sealed.py`); the API can seal, never read them back.
+- **Telegram per user** (`bot/telegram_clients.py`): a client links their chat with a code from My account and
+  gets their accounts' events and Yes/No approvals; your chat is unchanged.
+- **Executors stop themselves** within a minute when their account or user is suspended or access ended.
+
+New `.env` keys (`.venv/bin/python scripts/init_env.py` adds them; it generates `AUTH_ENC_KEY`):
+
+| Key | What |
+|---|---|
+| `AUTH_ENC_KEY` | encrypts 2FA secrets; **never change it** once anyone set up 2FA. Without it, login answers 503 |
+| `PUBLIC_URL` | the dashboard's address, used in invite links |
+| `NODE_PUBLIC_KEY` | from `.venv/bin/python scripts/node_keys.py` (keeps the private key in `~/.trading_bot/`) |
+| `TELEGRAM_BOT_USERNAME` | optional: client dashboards then show a t.me link |
+
+The schema moved to migration 0004 (users' link codes, sealed passwords, 2FA). The API container applies it on start;
+on this Mac you can also run `.venv/bin/alembic upgrade head`. Next: the Linux node agent that starts one Wine
+terminal + executor per active account (phase C), then the one-server deployment (D).
 
 ## Study book: Neketrader guide to Forex
 
