@@ -1,4 +1,4 @@
-"""Read endpoints (FR-16): status, positions, signals, trades, stats, equity, approvals, logs.
+"""Read endpoints (FR-16): status, positions, signals, trades, stats, equity, approvals, logs, AI scorecard.
 
 Each reads one account (`?account=<id>`, api/access.py): clients their own, admins any (default account 1). The
 audit log and errors are admin-only and cover every account unless one is given."""
@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from api.access import Scope, scope_for, scoped
 from api.auth import Principal, require_admin
 from bot.analytics.metrics import summarize
+from bot.analytics.scorecards import ai_scorecard_from_repo
 from db.repo import row_to_dict
 
 router = APIRouter()
@@ -25,6 +26,12 @@ def get_status(request: Request, sc: Scope = Depends(scoped)) -> dict:
     return {"online": age is not None and age <= stale, "heartbeat_age_s": age, "heartbeat": b.heartbeat(),
             "state": b.read_state(), "mode": b.read_mode().value, "ai_scan": b.read_ai_scan(),
             "account_id": sc.account_id}
+
+
+@router.get("/ai-scorecard")
+def get_ai_scorecard(days: int = 30, sc: Scope = Depends(scoped)) -> list[dict]:
+    """FR-36: this account's AI ideas by symbol and grade, live and paper."""
+    return ai_scorecard_from_repo(sc.repo, datetime.now(UTC), days)
 
 
 @router.get("/positions")

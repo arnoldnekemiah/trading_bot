@@ -59,6 +59,9 @@ class AccountAdminIn(BaseModel):
     label: str | None = Field(None, min_length=1, max_length=80)
     risk_pct: float | None = Field(None, gt=0, le=100)
     close_on_suspend: bool | None = None
+    # live (real-money) trading for this account: its executor also needs ALLOW_LIVE=true in its own environment;
+    # allowing takes effect at its next start, withdrawing within a minute (Engine.recheck_live)
+    allow_live: bool | None = None
 
 
 def _user(request: Request, user_id: int):

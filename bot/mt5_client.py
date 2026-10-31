@@ -2,6 +2,8 @@
 
 - picks the adapter from MT5_BRIDGE, reconnects with exponential backoff, exposes connection state;
 - refuses non-demo accounts unless ALLOW_LIVE=true;
+- an executor (expect_login) trades only a terminal on its own account's MT5 login, checked at connect and before
+  every order;
 - maps our symbol names (EURUSD) to broker names (EURUSDm) discovered each session, never hardcoded;
 - serializes every MT5 call (the MetaTrader5 package is not thread-safe) and logs each call + retcode;
 - inside a loop step (begin_step) positions and server time are read once: the bridge answers each call over
@@ -51,6 +53,10 @@ class LiveAccountRefused(RuntimeError):
     pass
 
 
+class WrongLogin(RuntimeError):
+    """The terminal is on another MT5 login than the executor's account: no order may reach it."""
+
+
 class NotConnected(AdapterError):
     pass
 
@@ -72,9 +78,14 @@ def resolve_symbol(base: str, names: list[str]) -> str:
 class MT5Client:
     def __init__(self, adapter: MT5Adapter, *, allow_live: bool = False, sleep: Callable[[float], None] = time.sleep,
                  backoff_base: float = 1.0, backoff_max: float = 60.0,
-                 on_state_change: Callable[[ConnectionState, ConnectionState], None] | None = None):
+                 on_state_change: Callable[[ConnectionState, ConnectionState], None] | None = None,
+                 expect_login: int | None = None, live_refusal: str = "ALLOW_LIVE is not true"):
         self.adapter = adapter
         self.allow_live = allow_live
+        self.live_refusal = live_refusal  # why live is not allowed, in the refusal message
+        # an executor: the MT5 login its terminal must be on (it only attaches; whoever logged the terminal in may
+        # switch it to another account, and then this one must not trade it)
+        self.expect_login = expect_login
         self._sleep = sleep
         self._backoff_base, self._backoff_max = backoff_base, backoff_max
         self._on_state_change = on_state_change
@@ -110,10 +121,15 @@ class MT5Client:
             if self._on_state_change:
                 self._on_state_change(old, new)
 
+    def login_problem(self, acc: AccountInfo) -> str | None:
+        if self.expect_login and acc.login != self.expect_login:
+            return f"terminal is logged in to {acc.login or 'no account'}, not {self.expect_login}"
+        return None
+
     def check_account(self, acc: AccountInfo) -> None:
         if acc.trade_mode is not AccountTradeMode.DEMO and not self.allow_live:
             raise LiveAccountRefused(
-                f"account {acc.login} on {acc.server} is {acc.trade_mode.value}; refusing (ALLOW_LIVE is not true)")
+                f"account {acc.login} on {acc.server} is {acc.trade_mode.value}; refusing ({self.live_refusal})")
 
     def connect(self, attempts: int | None = None) -> bool:
         """Connect with exponential backoff. attempts=None retries forever. Raises LiveAccountRefused."""
@@ -125,6 +141,8 @@ class MT5Client:
                 with self._lock:
                     self.adapter.connect()
                     acc = self.adapter.account_info()
+                if problem := self.login_problem(acc):
+                    raise AdapterError(f"{problem} (still logging in?)")
                 self.check_account(acc)
                 self.account = acc
                 self._names.clear()
@@ -273,6 +291,8 @@ class MT5Client:
     def order_send(self, request: OrderRequest) -> OrderResult:
         req = replace(request, symbol=self.broker_name(request.symbol))
         if self.account is not None:
+            if problem := self.login_problem(self.account):
+                raise WrongLogin(f"order refused: {problem}")
             self.check_account(self.account)
         self._forget_step()  # positions change: the next read in this step goes to the terminal
         try:

@@ -21,8 +21,10 @@ Product spec and workplan: `docs/PRD.md` (FR-x / NFR-x ids). Setup state and run
 - Only bot processes talk to MT5 (`ROLE=single` bot, `ROLE=signal` signal engine, `ROLE=executor` executors). API, dashboard
   and Telegram use Postgres/Redis and send commands on the Redis bus (`bot/bus.py`).
 - Multi-account (PRD FR-25 to FR-31): per-account data goes through `Repo.for_account(n)` / `Bus.for_account(n)`; never
-  read or change another account's rows. The signal engine places no orders and never touches per-account data.
-  Account 1 is the owner's. Claude places no orders on any account, the owner's or a client's.
+  read or change another account's rows. Executors only attach (never send an MT5 login) and trade only a terminal on
+  their account's own MT5 login (`MT5Client(expect_login=...)`, checked at connect and before every order). A client
+  account trades live only with the admin's per-account `allow_live` AND `ALLOW_LIVE=true` in its executor's env.
+  The signal engine places no orders and never touches per-account data. Account 1 is the owner's. Claude places no orders on any account, the owner's or a client's.
 - The bot is the only writer of the mode key. Every mode change writes `mode_changes` + `audit_log`.
 - Strategy, sizing, exit resolution and metrics are shared by live and backtest: `bot/strategies/`, `bot/risk.py`, `bot/fills.py`, `bot/analytics/metrics.py`. Do not fork them in `research/`.
 - Timestamps are UTC (tz-aware) everywhere. Config changes create a new version; never overwrite.
@@ -35,6 +37,9 @@ Product spec and workplan: `docs/PRD.md` (FR-x / NFR-x ids). Setup state and run
 - The adapter attaches to the logged-in terminal first and only logs in with `.env` credentials when the terminal is
   on another account. Claude's own read-only runs should blank `MT5_LOGIN/MT5_PASSWORD/MT5_SERVER` (attach only).
 - MT5 "Max bars in chart" (100,000) caps exportable history; raise it temporarily for multi-year exports.
+- One MT5 terminal: a client account runs here only by hand, with the owner's bot stopped
+  (`docs/mac-client-account.md`, owner-run). The owner set `ALLOW_LIVE=true` in `.env` (2026-10-31); the owner's bot
+  is pinned to `.env`'s `MT5_LOGIN` (`expect_login`), so it never trades a client's login on the shared terminal.
 - Docker ports 5433/6380 (Homebrew Postgres/Redis own 5432/6379). Do not change `POSTGRES_PASSWORD` once the
   `trading_bot_pgdata` volume exists.
 - Tests use `tests/fixtures/config/`, never `config/` (which holds the owner's limits and research output).

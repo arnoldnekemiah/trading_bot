@@ -126,3 +126,83 @@ def test_client_buttons_mapping():
                                                                                    ("No", "crj:7:s1")])
     assert client_buttons(("t", [("Resume", "rs:auto:1")]), 7) == ("t", None)
     assert client_buttons(("t", None), 7) == ("t", None)
+
+
+def test_a_client_switches_the_ai_scanner_for_their_own_account(svc):
+    """Owner decision 2026-10-31: /ai on|off in the client's chat, for their own account only."""
+    repo = svc.repo
+    uid = user(repo, "ann@example.com", chat=ANN_CHAT)
+    a = repo.add_account("Ann live", user_id=uid, status="active")
+    assert "AI scanner is not available" in run(svc.client_reply(ANN_CHAT, "/ai on"))[0]  # no OpenRouter key
+    svc.scanner = object()
+    assert run(svc.client_reply(ANN_CHAT, "/ai on"))[0] == "✅ done"
+    assert svc.commands[-1] == ("ai_auto", {"enabled": True}, "telegram:ann@example.com", f"acct:{a}")
+    assert run(svc.client_reply(ANN_CHAT, "/ai off"))[0] == "✅ done" and svc.commands[-1][1] == {"enabled": False}
+    svc.bus.for_account(a).write_ai_scan(datetime(2026, 10, 31, 9, 2, tzinfo=UTC), {"XAUUSD": "sent for Yes/No"})
+    text, _ = run(svc.client_reply(ANN_CHAT, "/ai"))
+    assert f"#{a} Ann live: AI scanner off" in text and "XAUUSD: sent for Yes/No" in text
+    b = repo.add_account("Ann second", user_id=uid, status="active")
+    text, buttons = run(svc.client_reply(ANN_CHAT, "/ai on"))
+    assert [cb for _, cb in buttons] == [f"cm:ai_on:{a}", f"cm:ai_on:{b}"]
+    assert run(svc.client_button(ANN_CHAT, f"cm:ai_on:{b}")) == "✅ done" and svc.commands[-1][3] == f"acct:{b}"
+    bob = user(repo, "bob@example.com", chat=BOB_CHAT)
+    repo.add_account("Bob", user_id=bob, status="active")
+    assert run(svc.client_button(BOB_CHAT, f"cm:ai_on:{a}")) == "That account is not yours or not active."
+
+
+def test_the_scan_acts_for_client_accounts_whose_scanner_is_on(svc):
+    repo = svc.repo
+    uid = user(repo, "ann@example.com", chat=ANN_CHAT)
+    on = repo.add_account("on", user_id=uid, status="active")
+    off = repo.add_account("off", user_id=uid, status="active")
+    gone = repo.add_account("offline", user_id=uid, status="active")
+    for acct, ai, beat in ((on, True, True), (off, False, True), (gone, True, False)):
+        b = svc.bus.for_account(acct)
+        b.write_state({"mode": "auto", "ai_auto": ai})
+        if beat:
+            b.beat()
+    rows = run(svc.ai_targets())
+    assert [(t.account_id, t.owner) for t in rows] == [(on, False)]  # scanner on and its bot online
+
+
+def test_the_scan_runs_for_a_client_alone_and_files_each_accounts_results(svc):
+    from bot.ai_scanner import Target
+
+    class Stub:
+        def __init__(self, working):
+            self.working, self.scans, self.last = working, 0, {}
+
+        async def targets(self):
+            return [Target(1, {"mode": "off", "ai_auto": False}, None),
+                    Target(2, {"mode": "approve", "ai_auto": self.working}, None)]
+
+        async def scan(self, at, targets):
+            self.scans += 1
+            self.last = {1: {"XAUUSD": "skipped: AI scanner off"}, 2: {"XAUUSD": "sent for Yes/No"}}
+            return self.last[1]
+
+    at = datetime(2026, 10, 31, 10, 2, tzinfo=UTC)
+    svc.scanner = Stub(working=False)
+    assert run(svc.ai_scan_once(at)) is False and svc.scanner.scans == 0  # no account's scanner is on
+    svc.scanner = Stub(working=True)
+    assert run(svc.ai_scan_once(at)) is True and svc.scanner.scans == 1
+    assert svc.bus.for_account(2).read_ai_scan()["results"] == {"XAUUSD": "sent for Yes/No"}
+    assert svc.bus.read_ai_scan() is None  # the owner's scanner is off: its own last scan is left alone
+
+
+def test_analysis_falls_back_to_the_signal_engine_while_the_owners_bot_is_stopped(svc, monkeypatch):
+    from bot.bus import Ack, Bus
+
+    asked = []
+
+    def send(self, cmd, timeout=5.0):
+        asked.append(self.namespace)
+        return Ack(cmd.id, True, "analysed", {"symbol": cmd.args["symbol"], "bid": 1.0})
+
+    monkeypatch.setattr(Bus, "send_command", send)
+    assert "offline" in run(svc.analyze("XAUUSD"))["error"] and asked == []
+    svc.bus.central().beat()
+    assert run(svc.analyze("XAUUSD"))["bid"] == 1.0 and asked == ["central"]
+    svc.bus.beat()
+    run(svc.analyze("XAUUSD"))
+    assert asked[-1] == "bot"  # the owner's bot first when it runs

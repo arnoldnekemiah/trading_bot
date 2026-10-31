@@ -188,6 +188,24 @@ def _account_actions(api, rows: list[dict], ceiling: float | None) -> None:
             if st.button("Save", key=f"asave_{aid}", icon=":material/save:"):
                 _act(api.patch, f"/admin/accounts/{aid}", {"risk_pct": None if use_default else pct,
                                                            "close_on_suspend": close}, f"Account #{aid} saved.")
+        if aid != 1:
+            _live_switch(api, a)
+
+
+def _live_switch(api, a: dict) -> None:
+    """Live (real-money) trading for a client account: off by default, an explicit confirmed choice each way."""
+    aid, live = a["id"], bool(a.get("allow_live"))
+    st.markdown("**Live trading**")
+    ui.badges([("live allowed: real money" if live else "demo only", "orange" if live else "gray",
+                ":material/warning:" if live else ":material/science:")])
+    st.caption("Its executor also needs ALLOW_LIVE=true in its own environment. Allowing takes effect when its bot "
+               "next starts; withdrawing puts a running bot Off within a minute and refuses every live order.")
+    sure = st.checkbox("I understand: real money on the client's account" if not live else "I understand",
+                       key=f"alive_sure_{aid}")
+    if st.button("Withdraw live trading" if live else "Allow live trading", key=f"alive_{aid}", disabled=not sure,
+                 icon=":material/block:" if live else ":material/warning:"):
+        _act(api.patch, f"/admin/accounts/{aid}", {"allow_live": not live},
+             f"Account #{aid}: live trading {'withdrawn' if live else 'allowed'}.")
 
 
 def accounts() -> None:

@@ -234,7 +234,7 @@ class DemoApi:
                      "comment": f"profile active; {name} settings" if v == 9 else "strategy lab"} for v in (9, 8, 7)]
         if path.startswith("/configs/"):
             return self._cfg[path.split("/")[2]]
-        if path == "/scorecards/ai":
+        if path in ("/scorecards/ai", "/ai-scorecard"):
             return [] if self.empty else [
                 {"kind": "live", "symbol": "XAUUSD", "grade": "moderate", "trades": 6, "win_rate": 0.5, "avg_r": 0.21,
                  "total_r": 1.26},

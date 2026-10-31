@@ -379,11 +379,19 @@ Done (phase B, 2026-10-30, tested on the mock adapter):
 - **Users** (Admin → Users): invite by email (a one-time link to send yourself, 7 days), access end date, suspend
   (their bots go Off), new invite link (also resets a forgotten password), reset 2FA.
 - **Accounts** (Admin → Accounts): clients connect their Exness MT5 account on **My account**; it waits as pending
-  until you activate it. Risk % per account, never above yours. The sidebar's account picker shows any account's
-  Live, Journal and Analytics.
+  until you activate it. Risk % per account, never above yours. **Allow live trading** per account (off by default,
+  confirmed each way; its executor also needs `ALLOW_LIVE=true` in its own environment). The sidebar's account picker
+  shows any account's Live, Journal and Analytics. To run one client account on this Mac's single terminal by hand:
+  [docs/mac-client-account.md](docs/mac-client-account.md).
 - **MT5 passwords** are sealed to the trading node's key (`bot/sealed.py`); the API can seal, never read them back.
 - **Telegram per user** (`bot/telegram_clients.py`): a client links their chat with a code from My account and
   gets their accounts' events and Yes/No approvals; your chat is unchanged.
+- **AI scanner for clients** (owner decision 2026-10-31): a client switches it for their own account with `/ai on|off`
+  in their chat or the Live page's AI scanner tab (off after every restart of their bot). Your hourly scan serves
+  every account whose scanner is on (one AI read per pair for all): in Auto their strong/moderate ideas on XAUUSD,
+  BTCUSD and USDJPY trade by themselves within their own limits, other ideas ask Yes/No as a normal approval
+  (dashboard and their Telegram) or are paper-tracked. The scan needs your Telegram service with `OPENROUTER_API_KEY`
+  and, while your own bot is stopped, the central signal engine for the analysis.
 - **Executors stop themselves** within a minute when their account or user is suspended or access ended.
 
 New `.env` keys (`.venv/bin/python scripts/init_env.py` adds them; it generates `AUTH_ENC_KEY`):

@@ -82,13 +82,24 @@ class ScheduleMixin:
             now = datetime.now(UTC)
             await asyncio.sleep((next_scan(now, every) - now).total_seconds())
             try:
-                state = await asyncio.to_thread(self.bus.read_state)
-                if state and state.get("ai_auto") and state.get("mode") in ("approve", "auto"):
-                    at = datetime.now(UTC)
-                    results = await self.scanner.scan(at)
-                    await asyncio.to_thread(self.bus.write_ai_scan, at, results)
+                await self.ai_scan_once(datetime.now(UTC))
             except Exception as e:
                 logger.error("ai scan failed: {}", e)
+
+    async def ai_scan_once(self, at: datetime) -> bool:
+        """One scan when any account's scanner is working (the owner's or a client's); each such account's results
+        go to its own bus (its dashboard and /ai). True when it scanned."""
+        from bot.ai_scanner import scanning
+
+        targets = await self.scanner.targets()
+        working = [t for t in targets if scanning(t.state)]
+        if not working:
+            return False
+        await self.scanner.scan(at, targets)
+        for t in working:
+            b = self.bus if t.owner else self.bus.for_account(t.account_id)
+            await asyncio.to_thread(b.write_ai_scan, at, self.scanner.last.get(t.account_id, {}))
+        return True
 
     async def daily_summary(self, app) -> None:
         from bot.analytics.metrics import summarize

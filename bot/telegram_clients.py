@@ -6,6 +6,9 @@ errors) and may switch those accounts' modes, close their bot positions and answ
 to that account's own bot over the bus, which applies and audits it. Nothing else: the owner's chat (TELEGRAM_CHAT_ID)
 and its features (plans, analysis, AI scanner, assistant, briefing) stay owner-only. A suspended user, or one whose
 access ended, gets nothing and can do nothing. Part of bot.alerts.TelegramService.
+
+The AI scanner (FR-36) is the clients' too (owner decision 2026-10-31): /ai on|off switches it for their own account,
+and the owner's scan then acts for every client account whose scanner is on (ai_targets).
 """
 
 from __future__ import annotations
@@ -16,16 +19,21 @@ import time
 
 from loguru import logger
 
-from bot.bus import Command, CommandType, EventType
+from bot.ai_scanner import Target
+from bot.bus import OWNER_ACCOUNT, Command, CommandType, EventType
 from bot.domain import utcnow
 from bot.telegram_text import EVENT_CONSUMER, MODE_COMMANDS, event_stale, format_event, format_status, parse_command
 
-CLIENT_COMMANDS = ["start", "help", "status", "off", "watch", "approve", "auto", "closeall"]
+CLIENT_COMMANDS = ["start", "help", "status", "off", "watch", "approve", "auto", "closeall", "ai"]
 CLIENT_HELP = ("/status - your accounts: mode, equity, positions\n"
                "/off /watch /approve /auto - switch your account's mode\n"
+               "/ai on|off - the AI scanner: every hour the AI reads each open market; in Auto it trades its best "
+               "idea itself, in Approve it asks Yes/No here. Off after every bot restart. /ai alone shows the last "
+               "scan\n"
                "/closeall - close your account's bot positions (Off stays your choice)\n"
                "/help - this list\n"
                "Trade ideas in Approve come here with Yes/No buttons.")
+AI_WORDS = {"ai_on": True, "ai_off": False}  # client buttons cm:ai_on:<account> / cm:ai_off:<account>
 NOT_LINKED = ("This chat is not linked to a Neketrader account. On the dashboard's My account page, tap 'Get a link "
               "code', then send /start <code> here.")
 CLIENT_EVENTS = {EventType.APPROVAL_REQUEST, EventType.APPROVAL_RESOLVED, EventType.TRADE_OPENED,
@@ -87,11 +95,49 @@ class ClientsMixin:
                     out[a.id] = u.telegram_chat_id
         return out
 
+    def ai_client_states(self) -> list[tuple[int, dict]]:
+        """(account id, state) of every active client account whose bot is online with its AI scanner on."""
+        out = []
+        for a in self.repo.accounts(status="active"):
+            b = self.bus.for_account(a.id)
+            if a.id == OWNER_ACCOUNT or not b.bot_online(self.settings.heartbeat_stale_s):
+                continue
+            state = b.read_state()
+            if state and state.get("ai_auto"):
+                out.append((a.id, state))
+        return out
+
+    async def ai_targets(self) -> list[Target]:
+        """The client accounts the AI scanner acts for, each with a command line to its own bot."""
+        def sender(account_id: int):
+            b = self.bus.for_account(account_id)
+            return lambda cmd: asyncio.to_thread(b.send_command, cmd, 30.0)
+
+        rows = await asyncio.to_thread(self.ai_client_states)
+        return [Target(aid, state, sender(aid)) for aid, state in rows]
+
     # answers --------------------------------------------------------------------------------------
 
     async def client_command(self, user, account_id: int, word: str) -> str:
-        cmd = parse_command(f"/{word}", actor=f"telegram:{user.email}")
+        if word in AI_WORDS:
+            cmd = Command(CommandType.AI_AUTO, {"enabled": AI_WORDS[word]}, actor=f"telegram:{user.email}",
+                          source="telegram")
+        else:
+            cmd = parse_command(f"/{word}", actor=f"telegram:{user.email}")
         return await self._command(cmd, bus=self.bus.for_account(account_id), follow_up=False)
+
+    def client_ai_status(self, accounts: list) -> str:
+        parts = []
+        for a in accounts:
+            b = self.bus.for_account(a.id)
+            state, scan = b.read_state() or {}, b.read_ai_scan()
+            lines = [f"#{a.id} {a.label}: AI scanner {'ON' if state.get('ai_auto') else 'off'}, mode "
+                     f"{str(state.get('mode', '?')).upper()}. /ai on | /ai off"]
+            if scan:
+                lines.append(f"Last scan {scan['at'][11:16]} UTC:")
+                lines += [f"• {sym}: {what}" for sym, what in (scan.get("results") or {}).items()]
+            parts.append("\n".join(lines))
+        return "\n\n".join(parts)
 
     async def client_reply(self, chat_id: int, text: str) -> tuple[str, list[tuple[str, str]] | None]:
         """The answer to a command from a non-owner chat: (text, buttons)."""
@@ -109,6 +155,13 @@ class ClientsMixin:
             return "No active account yet: the owner activates your MT5 account after you connect it.", None
         if word == "status":
             return await asyncio.to_thread(self.client_status, accounts), None
+        if word == "ai":
+            arg = parts[1].lower() if len(parts) > 1 else ""
+            if arg not in ("on", "off"):
+                return await asyncio.to_thread(self.client_ai_status, accounts), None
+            if arg == "on" and getattr(self, "scanner", None) is None:
+                return "The AI scanner is not available right now (the owner's AI service is off).", None
+            word = f"ai_{arg}"
         if len(accounts) == 1:
             return await self.client_command(user, accounts[0].id, word), None
         return f"/{word}: which account?", [(f"#{a.id} {a.label}", f"cm:{word}:{a.id}") for a in accounts]
@@ -121,7 +174,7 @@ class ClientsMixin:
         kind, _, rest = data.partition(":")
         first, _, second = rest.partition(":")
         mine = {a.id for a in await asyncio.to_thread(self.client_accounts, user)}
-        if kind == "cm" and second.isdigit() and int(second) in mine and (first in MODE_COMMANDS
+        if kind == "cm" and second.isdigit() and int(second) in mine and (first in MODE_COMMANDS or first in AI_WORDS
                                                                           or first == "closeall"):
             return await self.client_command(user, int(second), first)
         if kind in ("cap", "crj") and first.isdigit() and int(first) in mine and second:

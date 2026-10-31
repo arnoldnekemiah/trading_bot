@@ -41,7 +41,7 @@ from bot.config import (
     uses_trade_exit,
     validate_config,
 )
-from bot.domain import Mode, Position, Side, Signal
+from bot.domain import AccountTradeMode, Mode, Position, Side, Signal
 from bot.engine_ai import AiMixin
 from bot.engine_analysis import AnalysisMixin
 from bot.feed import SignalFeed
@@ -391,6 +391,7 @@ class Engine(AnalysisMixin, AiMixin):
         self.t.access = w
         problem = get(self.settings.account_id)
         if problem is None:
+            self.recheck_live()
             return False
         logger.warning("access ended for account {}: {}", self.settings.account_id, problem)
         self.modes.force_off(f"access ended: {problem}", source="access")
@@ -406,6 +407,19 @@ class Engine(AnalysisMixin, AiMixin):
              else "; open positions keep their stop loss and take profit at the broker.")})
         self.stop()
         return True
+
+    def recheck_live(self) -> None:
+        """Executor: the admin may withdraw live trading for this account at any time (Admin -> Accounts). From the
+        next check on no order reaches a live account (order_send re-checks it) and the bot falls back to Off.
+        Allowing it again takes effect at the executor's next start."""
+        acct = self.repo.get_account(self.settings.account_id)
+        if not self.client.allow_live or (self.settings.allow_live and acct is not None and acct.allow_live):
+            return
+        self.client.allow_live = False
+        self.repo.audit("system", "bot", "live_withdrawn", {"account": self.settings.account_id})
+        acc = self.client.account
+        if acc is not None and acc.trade_mode is not AccountTradeMode.DEMO:
+            self.modes.force_off("live trading withdrawn for this account", source="access")
 
     # ------------------------------------------------------------------ heartbeat / health
 
@@ -675,7 +689,9 @@ class Engine(AnalysisMixin, AiMixin):
                                              "signal": signal}
 
     def handle_signal(self, signal: Signal, cfg: StrategyConfig | None = None,
-                      bars: pd.DataFrame | None = None) -> None:
+                      bars: pd.DataFrame | None = None, ask: bool = False) -> None:
+        """Watch: paper. Approve (or ask=True, an AI idea that needs a Yes even in Auto): risk check, then a Yes/No
+        approval request. Auto: risk check, then the order."""
         mode = self.modes.mode
         now = self.now()
         spec, tick = self.client.spec(signal.symbol), self.client.tick(signal.symbol)
@@ -714,7 +730,7 @@ class Engine(AnalysisMixin, AiMixin):
             self._signal_blocked(signal, event, decision.reason)
             return
 
-        if mode is Mode.APPROVE:
+        if mode is Mode.APPROVE or ask:
             if any(a.get("symbol") == signal.symbol for a in self.bus.pending_approvals()):
                 self._signal_blocked(signal, event, "an approval for this symbol is already pending")
                 return
@@ -945,9 +961,9 @@ class Engine(AnalysisMixin, AiMixin):
         row = self.repo.get_signal(signal_id)
         if row is None:
             return False, "unknown signal"
-        if self.modes.mode is not Mode.APPROVE:
+        if not self.modes.places_orders:  # Auto too: an AI idea asks Yes/No in Auto as well
             self.repo.set_signal_status(signal_id, "rejected", f"mode changed to {self.modes.mode.value}")
-            return False, f"mode is {self.modes.mode.value}, not approve"
+            return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
         signal = Signal(strategy=row.strategy, symbol=row.symbol, side=Side(row.side), entry=row.entry, sl=row.sl,
                         tp=row.tp, reason=row.reason, bar_time=row.bar_time, expires_at=row.expires_at,
                         config_version=row.config_version, timeframe=row.timeframe, created_at=row.created_at,

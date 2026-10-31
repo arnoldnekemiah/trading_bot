@@ -3,7 +3,14 @@ import pytest
 from bot import retcodes as rc
 from bot.adapters.mock import MockAdapter
 from bot.domain import AccountTradeMode, OrderAction, OrderRequest, Side
-from bot.mt5_client import ConnectionState, LiveAccountRefused, MT5Client, NotConnected, resolve_symbol
+from bot.mt5_client import (
+    ConnectionState,
+    LiveAccountRefused,
+    MT5Client,
+    NotConnected,
+    WrongLogin,
+    resolve_symbol,
+)
 
 
 @pytest.mark.parametrize(
@@ -116,3 +123,27 @@ def test_call_summary_is_logged_each_minute(client, monkeypatch):
     finally:
         logger.remove(sink)
     assert any(line.startswith("mt5 calls in the last") and "server_time 1 (p95" in line for line in lines)
+
+
+def test_executor_refuses_a_terminal_on_another_mt5_login(broker):
+    """An executor only attaches: the terminal must be on its account's own MT5 login, never another (2026-10-31:
+    the owner's Mac terminal is switched between the owner's account and a client's)."""
+    wrong = MT5Client(broker, sleep=lambda s: None, expect_login=99999999)
+    assert wrong.connect(attempts=2) is False and wrong.state is ConnectionState.DISCONNECTED
+    assert wrong.account is None
+    right = MT5Client(broker, sleep=lambda s: None, expect_login=12345678)
+    assert right.connect(attempts=1) and right.account.login == 12345678
+
+
+def test_no_order_reaches_a_terminal_switched_to_another_login(broker):
+    from dataclasses import replace
+
+    client = MT5Client(broker, sleep=lambda s: None, expect_login=12345678)
+    assert client.connect(attempts=1)
+    client.account = replace(client.account, login=87654321)  # someone logged the terminal in to another account
+    t = client.tick("EURUSD")
+    req = OrderRequest(OrderAction.OPEN, "EURUSD", Side.BUY, 0.01, t.ask, round(t.bid - 0.002, 5),
+                       round(t.bid + 0.002, 5), magic=7, comment="t")
+    with pytest.raises(WrongLogin, match="not 12345678"):
+        client.order_send(req)
+    assert broker.sent == []

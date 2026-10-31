@@ -1,8 +1,8 @@
 """Control endpoints (FR-16): mode, stop, close all, approve/reject, per-strategy/symbol switches.
 All go to the bot as bus commands; the bot validates, applies and audits them.
 
-Mode, stop, close all and approvals go to one account's bot (`?account=<id>`, api/access.py): a client's own, or any
-for an admin. Strategy switches and the AI scanner are the owner's bot only (admins)."""
+Mode, stop, close all, approvals and the AI scanner go to one account's bot (`?account=<id>`, api/access.py): a
+client's own, or any for an admin. Strategy switches are the owner's bot only (admins)."""
 
 from __future__ import annotations
 
@@ -71,6 +71,7 @@ def set_switch(body: SwitchIn, request: Request, user: Principal = Depends(requi
 
 
 @router.post("/ai-scanner")
-def set_ai_scanner(body: AiScannerIn, request: Request, user: Principal = Depends(require_admin)) -> dict:
-    """AI scanner on/off (FR-36), demo or live account: the bot audits every change."""
-    return send_command(request, user.name, CommandType.AI_AUTO, body.model_dump())
+def set_ai_scanner(body: AiScannerIn, request: Request, sc: Scope = Depends(scoped)) -> dict:
+    """AI scanner on/off (FR-36) for one account, demo or live (clients too since 2026-10-31): its bot audits every
+    change and switches it off again at every start."""
+    return send_command(request, sc.principal.name, CommandType.AI_AUTO, body.model_dump(), scope=sc)

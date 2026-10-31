@@ -102,9 +102,8 @@ def test_clients_cannot_use_admin_routes(api):
     h = client_login(client)
     for method, path in (("get", "/admin/users"), ("get", "/admin/accounts"), ("get", "/audit"), ("get", "/errors"),
                          ("get", "/configs/risk"), ("get", "/backtests"), ("get", "/scorecards/ai"),
-                         ("post", "/switches"), ("post", "/ai-scanner"), ("post", "/admin/users/1/suspend")):
-        kw = {"json": {"strategy": "x", "enabled": True}} if path == "/switches" else \
-            {"json": {"enabled": True}} if path == "/ai-scanner" else {}
+                         ("post", "/switches"), ("post", "/admin/users/1/suspend")):
+        kw = {"json": {"strategy": "x", "enabled": True}} if path == "/switches" else {}
         assert getattr(client, method)(path, headers=h, **kw).status_code == 403, path
 
 
@@ -165,6 +164,20 @@ def test_risk_pct_is_capped_by_the_owner_ceiling(api, risk_cfg_complete):
     assert client.patch(f"/admin/accounts/{acct}", json={"risk_pct": 1.5}, headers=client.owner).status_code == 422
 
 
+def test_only_the_admin_allows_live_trading_and_it_is_audited(api):
+    client, repo, _, _ = api
+    h = client_login(client)
+    acct = connect(client, h)["id"]
+    assert repo.get_account(acct).allow_live is False  # demo only by default
+    client.patch(f"/accounts/{acct}", json={"allow_live": True, "label": "mine"}, headers=h)  # a client cannot
+    assert repo.get_account(acct).allow_live is False and repo.get_account(acct).label == "mine"
+    out = client.patch(f"/admin/accounts/{acct}", json={"allow_live": True}, headers=client.owner).json()
+    assert out["allow_live"] is True and repo.get_account(acct).allow_live is True
+    assert repo.for_account(acct).audit_log(action="account_updated")[0].details == {"allow_live": True}
+    client.patch(f"/admin/accounts/{acct}", json={"allow_live": False}, headers=client.owner)
+    assert repo.get_account(acct).allow_live is False
+
+
 def test_login_lockout_after_five_failures(api):
     client, repo, _, _ = api
     for _ in range(5):
@@ -211,6 +224,22 @@ def executor(api, settings, broker):
 
     yield eng, (lambda: (eng.boot(connect_attempts=1), threading.Thread(target=loop, daemon=True).start()))
     stop.set()
+
+
+def test_a_client_switches_the_ai_scanner_of_their_own_account_only(api, executor):
+    """Owner decision 2026-10-31: clients have the AI scanner too, for their own account (audited by its bot)."""
+    client, repo, _, _ = api
+    eng, start = executor
+    h = client_login(client)
+    acct = connect(client, h)["id"]
+    assert acct == 2
+    client.post(f"/admin/accounts/{acct}/activate", headers=client.owner)
+    start()
+    r = client.post("/ai-scanner", json={"enabled": True}, headers=h).json()  # default: the client's account
+    assert r["ok"] and eng.ai_auto and "AI scanner on" in r["message"]
+    assert repo.for_account(acct).audit_log(action="ai_auto")[0].actor == "ann@example.com"
+    assert client.post("/ai-scanner?account=1", json={"enabled": True}, headers=h).status_code in (403, 404)
+    assert client.post("/ai-scanner", json={"enabled": False}, headers=h).json()["ok"] and not eng.ai_auto
 
 
 def test_admin_activates_and_suspension_switches_the_bot_off(api, executor):

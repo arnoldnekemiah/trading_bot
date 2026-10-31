@@ -108,7 +108,7 @@ def _ai_trades_today(_api: Api, key: tuple) -> list[dict]:
 @st.cache_data(ttl=300, show_spinner=False)
 def _ai_scorecard(_api: Api, key: tuple) -> list[dict]:
     try:
-        return _api.get("/scorecards/ai", days=30) or []
+        return _api.get("/ai-scorecard", days=30) or []
     except ApiError:
         return []
 
@@ -226,13 +226,15 @@ def live() -> None:
                 if no.button("No", key=f"rj_{a['signal_id']}", icon=":material/close:", width="stretch"):
                     _report(_call(api.post, f"/signals/{a['signal_id']}/reject"))
 
-        if not _is_admin():
-            tabs = st.tabs(["Positions", "Market watch", "Calendar"], key="live_tabs")
+        if not _is_admin():  # a client: no strategy monitor (the owner's settings); their own AI scanner
+            tabs = st.tabs(["Positions", "Market watch", "AI scanner", "Calendar"], key="live_tabs")
             with tabs[0]:
                 _positions(state)
             with tabs[1]:
                 _market_watch(api, state)
             with tabs[2]:
+                _ai_panel(api, state, s.get("ai_scan"))
+            with tabs[3]:
                 _events_panel(state)
             return
         tabs = st.tabs(["Positions", "Market watch", "Strategy monitor", "AI scanner", "Calendar"], key="live_tabs")

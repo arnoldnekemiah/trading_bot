@@ -61,8 +61,9 @@ class CommandType(StrEnum):
     MANUAL_TRADE = "manual_trade"  # args: symbol, side, stop_points (optional): one owner-triggered test trade
     ANALYZE = "analyze"  # args: symbol -> Ack.data: trend, levels, sessions, news, every strategy's verdict
     EXECUTE_SETUP = "execute_setup"  # args: symbol, strategy: owner-confirmed rule setup, traded if it still signals
-    AI_TRADE = "ai_trade"  # args: symbol, side, sl, tp, reasoning[, auto]: an AI chart idea the owner confirmed,
-    # or (auto=true) one the AI scanner trades by itself: Auto, scanner switched on, demo or live account (FR-36)
+    AI_TRADE = "ai_trade"  # args: symbol, side, sl, tp, reasoning[, auto | ask]: an AI chart idea the owner
+    # confirmed, (auto=true) one the AI scanner trades by itself (Auto, the account's scanner on, demo or live
+    # account) or (ask=true) one it offers as a Yes/No approval (a client account's scanner on) (FR-36)
     AI_AUTO = "ai_auto"  # args: enabled: the owner switches the AI scanner on/off (off at every boot)
     AI_PAPER = "ai_paper"  # args: symbol, side, sl, tp, reasoning, why: an AI idea not traded, tracked as paper
     PING = "ping"

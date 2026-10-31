@@ -1,9 +1,10 @@
 """Engine mixin: AI chart ideas (FR-33) and the AI scanner switch (FR-36).
 
-An AI idea trades only after the owner's Confirm (AI_TRADE), or by itself when the owner switched the scanner on
-(/ai on, AI_AUTO, off at every boot) in Auto, on a demo account or a live one (owner decision 2026-10-31; the bot
-connects to a live account only with ALLOW_LIVE=true). Ideas it does not trade become paper trades (AI_PAPER).
-Every trade goes through the engine's normal risk check, sizing and SL/TP. Part of bot.engine.Engine.
+An AI idea trades only after a Yes (the owner's Confirm, or a Yes/No approval: AI_TRADE ask=true), or by itself in
+Auto when the account's AI scanner is on (/ai on, AI_AUTO, off at every boot), on a demo account or a live one
+(owner decisions 2026-10-31: live accounts, and client accounts with their own switch; the bot connects to a live
+account only with ALLOW_LIVE=true). Ideas it does not trade become paper trades (AI_PAPER). Every trade goes through
+the engine's normal risk check, sizing and SL/TP. Part of bot.engine.Engine (the owner's bot and client executors).
 """
 
 from __future__ import annotations
@@ -52,15 +53,19 @@ class AiMixin:
         return True, f"AI scanner {what}"
 
     def ai_trade(self, a: dict, actor: str) -> tuple[bool, str]:
-        """AI_TRADE: an AI chart idea the owner confirmed, or (auto=true) one the AI scanner trades by itself, which
-        needs the scanner on and mode Auto (demo or live account). Checked again here (sides, 0.5-4 ATR stop, RR),
-        then the normal risk check and sizing; closes after AI_MAX_HOLD_MINUTES and before the daily rollover."""
+        """AI_TRADE: an AI chart idea the owner confirmed; (auto=true) one the AI scanner trades by itself, which
+        needs the account's scanner on and mode Auto; or (ask=true) one the scanner offers as a Yes/No approval (a
+        client account: in the dashboard and the client's Telegram), which needs the scanner on. Checked again here
+        (sides, 0.5-4 ATR stop, RR), then the normal risk check and sizing; closes after AI_MAX_HOLD_MINUTES and
+        before the daily rollover."""
         symbol = str(a.get("symbol", "")).upper().replace("/", "").strip()
         if not self.client.connected:
             return False, "MT5 not connected"
         if not self.modes.places_orders:
             return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
-        auto = bool(a.get("auto"))
+        auto, ask = bool(a.get("auto")), bool(a.get("ask"))
+        if ask and not self.ai_auto:
+            return False, "AI idea not offered: the AI scanner is off for this account"
         if auto and not (self.ai_auto and self.modes.mode is Mode.AUTO):
             return False, ("AI idea not traded by itself: that needs the AI scanner on (/ai on) and mode Auto; it "
                            "needs your Yes otherwise")
@@ -85,7 +90,8 @@ class AiMixin:
         if until - now < timedelta(minutes=60):
             return False, ("AI idea refused: less than an hour before the daily rollover "
                            f"({self.risk_cfg.rollover_utc} UTC)")
-        how = f"traded by the AI scanner ({self._account_kind()}, Auto)" if auto else f"confirmed by {actor}"
+        how = (f"traded by the AI scanner ({self._account_kind()}, Auto)" if auto else
+               f"offered by the AI scanner ({self._account_kind()}): Yes/No" if ask else f"confirmed by {actor}")
         why = f"AI chart idea (untested), {how}: {str(a.get('reasoning', ''))[:300]}"
         sig = Signal(AI_STRATEGY, symbol, side, spec.round_price(entry), spec.round_price(sl), spec.round_price(tp),
                      why, now, until, 0, timeframe="H1", created_at=tick.time)
@@ -94,6 +100,13 @@ class AiMixin:
         except ValueError as e:
             return False, f"AI idea refused: {e}"
         m15 = closed_bars(self.client, symbol, "M15", 120, now)
+        if ask:  # the normal approval: risk check now, the order only after a Yes (re-checked at that price)
+            self.handle_signal(sig, bars=m15 if len(m15) else None, ask=True)
+            row = self.repo.get_signal(sig.id)
+            status, why = (row.status, row.status_reason or "") if row else ("?", "")
+            head = f"{side.value.upper()} {symbol} @ {sig.entry} sl {sig.sl} tp {sig.tp}"
+            return (True, f"{head}: waiting for a Yes/No") if status == "pending" else \
+                (False, f"{head}: not offered ({why or status})")
         return self.take_signal(sig, actor, None, m15 if len(m15) else None)
 
     def ai_paper(self, a: dict) -> tuple[bool, str]:

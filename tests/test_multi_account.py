@@ -336,3 +336,55 @@ def test_executor_will_not_start_after_access_ended(repo):
     a = repo.add_account("c", user_id=uid, status="active")
     with pytest.raises(SystemExit, match="access of c@example.com ended"):
         executor_account(repo, a)
+
+
+def test_executor_expects_its_accounts_mt5_login_and_never_logs_in(repo, redis_, settings, monkeypatch):
+    import bot.main as bm
+
+    a = repo.add_account("client", status="active", mt5_login=5550001, mt5_server="Exness-MT5Trial9")
+    made, adapters = {}, []
+
+    monkeypatch.setattr(bm, "MT5Client", lambda adapter, **kw: made.update(kw))
+    monkeypatch.setattr(bm, "make_adapter", adapters.append)  # the settings each adapter is made from
+    monkeypatch.setattr(bm, "Engine", lambda *a, **k: None)
+    owner_creds = settings.model_copy(update={"mt5_login": 1111, "mt5_password": "pw", "mt5_server": "Exness-X"})
+    bm.build_engine(owner_creds.model_copy(update={"role": "executor", "account_id": a}), repo, Bus(redis_),
+                    news=None)
+    assert made["expect_login"] == 5550001
+    assert (adapters[-1].mt5_login, adapters[-1].mt5_password, adapters[-1].mt5_server) == (None, None, None)
+    assert "ALLOW_LIVE is not true" in made["live_refusal"]
+    # 2026-10-31: ALLOW_LIVE=true on the command line, the account's switch still off: the refusal names the switch
+    bm.build_engine(owner_creds.model_copy(update={"role": "executor", "account_id": a, "allow_live": True}), repo,
+                    Bus(redis_), news=None)
+    assert made["allow_live"] is False and f"not allowed for account {a}: Admin" in made["live_refusal"]
+    repo.update_account(a, allow_live=True)
+    bm.build_engine(owner_creds.model_copy(update={"role": "executor", "account_id": a, "allow_live": True}), repo,
+                    Bus(redis_), news=None)
+    assert made["allow_live"] is True
+    bm.build_engine(owner_creds, repo, Bus(redis_), news=None)  # the owner's bot (ROLE=single): logs in, pinned
+    assert made["expect_login"] == 1111 and adapters[-1].mt5_login == 1111
+    bm.build_engine(settings, repo, Bus(redis_), news=None)  # no MT5_LOGIN (attach only): nothing to pin
+    assert made["expect_login"] is None
+
+
+def test_withdrawn_live_trading_stops_a_running_executor(world):
+    """Owner decision 2026-10-31: live client accounts. The admin's withdrawal reaches a running executor within a
+    minute: Off, and no live order passes the client any more."""
+    from bot.domain import AccountTradeMode
+
+    repo, a2 = world["repo"], world["a2"]
+    ex = world["execs"][a2]
+    repo.update_account(a2, allow_live=True)
+    ex.settings = ex.settings.model_copy(update={"allow_live": True})  # ALLOW_LIVE=true in its environment
+    ex.client.allow_live = True
+    world["brokers"][a2].trade_mode = AccountTradeMode.REAL
+    ex.client.account_info()
+    assert ex.handle_command(cmd("set_mode", mode="auto")).ok
+    ex.t.access = -1e9
+    assert ex.check_access() is False and ex.client.allow_live and ex.modes.mode is Mode.AUTO  # still allowed
+    repo.update_account(a2, allow_live=False)
+    ex.t.access = -1e9
+    assert ex.check_access() is False  # the account may still run (in Off), just not live
+    assert ex.client.allow_live is False and ex.modes.mode is Mode.OFF
+    assert "live trading withdrawn" in repo.for_account(a2).mode_changes()[0].reason
+    assert repo.for_account(a2).audit_log(action="live_withdrawn")

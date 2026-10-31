@@ -317,3 +317,57 @@ def test_a_timed_out_ai_trade_reports_the_late_answer():
     out = run(go())
     assert out["XAUUSD"].startswith("not traded: no answer from the bot yet")
     assert "✅ traded after all: sent, 0.05 lots" in notes[-1][0]
+
+
+# --------------------------------------------------------------------------- client accounts (2026-10-31)
+
+
+def with_client(llm, owner_state, client_state, ok=True):
+    """The owner's scanner plus one client account (id 2) whose own bot answers its commands."""
+    from bot.ai_scanner import Target
+
+    sc, sent, notes, clock = scanner(llm, owner_state)
+    client_sent = []
+
+    async def client_command(cmd):
+        client_sent.append(cmd)
+        return Ack(cmd.id, ok, "EURUSD: waiting for a Yes/No" if cmd.args.get("ask") else "order sent")
+
+    async def clients():
+        return [Target(2, client_state, client_command)]
+
+    sc.clients = clients
+    return sc, sent, notes, client_sent
+
+
+def test_one_ai_read_serves_the_owner_and_a_client():
+    llm = LLM(json.dumps(GOOD))
+    sc, sent, notes, client_sent = with_client(llm, state(), state())
+    assert run(sc.scan(NOW))["XAUUSD"].startswith("traded")
+    assert len(llm.calls) == 1  # one AI call for both accounts
+    (mine,), (theirs,) = sent, client_sent
+    assert mine.args["auto"] is True and theirs.type is CommandType.AI_TRADE and theirs.args["auto"] is True
+    assert sc.last[2]["XAUUSD"] == "traded: order sent"
+    assert len(notes) == 1  # the client's trade reaches the client's chat as its bot's event, not the owner's
+
+
+def test_a_client_in_approve_gets_the_idea_as_its_own_approval():
+    sc, sent, notes, client_sent = with_client(LLM(json.dumps(GOOD)), state(ai_auto=False), state(mode="approve"))
+    run(sc.scan(NOW))
+    assert sc.last[1]["XAUUSD"] == "skipped: AI scanner off" and sent == [] and notes == []
+    (cmd,) = client_sent
+    assert cmd.type is CommandType.AI_TRADE and cmd.args["ask"] is True and "auto" not in cmd.args
+    assert sc.last[2]["XAUUSD"] == "sent for Yes/No" and sc.ideas == {}  # not the owner's Telegram Yes/No
+
+
+def test_each_account_applies_its_own_state():
+    busy = state(positions=[{"ours": True, "symbol": "XAUUSD", "side": "buy", "magic": 1}])
+    llm = LLM(json.dumps(GOOD))
+    sc, sent, _, client_sent = with_client(llm, busy, state())
+    run(sc.scan(NOW))
+    assert sc.last[1]["XAUUSD"] == "skipped: a bot position is open on it"
+    assert sc.last[2]["XAUUSD"].startswith("traded") and len(llm.calls) == 1
+    sc, sent, _, client_sent = with_client(LLM(), busy, busy)
+    run(sc.scan(NOW))  # no account may act: no AI call at all
+    assert sc.last == {1: {"XAUUSD": "skipped: a bot position is open on it"},
+                       2: {"XAUUSD": "skipped: a bot position is open on it"}}

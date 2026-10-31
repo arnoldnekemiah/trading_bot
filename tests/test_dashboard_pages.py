@@ -59,10 +59,20 @@ def test_client_gets_a_telegram_link_code():
     assert at.get("image") and any("Scan it with your phone" in c.value for c in at.caption)  # the QR code
 
 
-def test_clients_do_not_get_the_owner_controls():
+def test_live_trading_switch_needs_a_confirmation():
+    at = _run("admin_views.accounts")
+    at.selectbox(key="acct_pick").set_value(2).run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.button(key="alive_2").label == "Allow live trading" and at.button(key="alive_2").disabled
+    at.checkbox(key="alive_sure_2").check().run()
+    assert not at.button(key="alive_2").disabled
+
+
+def test_clients_get_their_own_ai_scanner_but_not_the_owner_controls():
+    """Owner decision 2026-10-31: clients switch the AI scanner for their own account; strategies stay the owner's."""
     at = _run("live", role="client")
-    assert [t.label for t in at.tabs] == ["Positions", "Market watch", "Calendar"]
-    assert not [b for b in at.button if b.key == "ai_switch"] and not at.toggle  # no AI or strategy switches
+    assert [t.label for t in at.tabs] == ["Positions", "Market watch", "AI scanner", "Calendar"]
+    assert at.button(key="ai_switch") and not at.toggle  # their AI switch; no strategy switches
 
 
 def test_admin_pages_show_users_accounts_and_invites():

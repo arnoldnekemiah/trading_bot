@@ -19,7 +19,8 @@ service, its handlers and main().
 - morning briefing (FR-35) at BRIEFING_UTC: sessions, today's news, each watched instrument's bias, levels and
   setups (weekends: markets that are open, i.e. crypto), with the charts of the two favourites;
 - AI scanner (FR-36, /ai on|off, demo or live account): every AI_SCAN_MINUTES the AI reads each open market's
-  chart; in Auto the bot trades its idea by itself, in Approve the idea comes with Yes/No (bot/ai_scanner.py).
+  chart; in Auto the bot trades its idea by itself, in Approve the idea comes with Yes/No (bot/ai_scanner.py). The
+  same scan serves client accounts whose holders switched it on (bot/telegram_clients.py).
 """
 
 from __future__ import annotations
@@ -307,14 +308,23 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
                 await q.edit_message_text(f"{q.message.text}\n\n{result}")
 
     async def analyze(self, symbol: str, timeout: float = 30.0) -> dict:
-        """ANALYZE through the bot (the only MT5 user): the data, or {"error": ...}."""
-        if not await asyncio.to_thread(self.bus.bot_online, self.settings.heartbeat_stale_s):
-            return {"symbol": symbol, "error": "the bot is offline (no heartbeat)"}
-        ack = await asyncio.to_thread(self.bus.send_command, Command(CommandType.ANALYZE, {"symbol": symbol},
-                                                                     actor="telegram", source="telegram"), timeout)
+        """ANALYZE through the owner's bot, or the central signal engine while the owner's bot is stopped (both use
+        MT5; market data is the same for every account): the data, or {"error": ...}."""
+        stale = self.settings.heartbeat_stale_s
+        bus = self.bus
+        if not await asyncio.to_thread(bus.bot_online, stale):
+            bus = self.bus.central()
+            if not await asyncio.to_thread(bus.bot_online, stale):
+                return {"symbol": symbol, "error": "the bot is offline (no heartbeat)"}
+        ack = await asyncio.to_thread(bus.send_command, Command(CommandType.ANALYZE, {"symbol": symbol},
+                                                                actor="telegram", source="telegram"), timeout)
         if ack is None:
             return {"symbol": symbol, "error": "no answer from the bot (timeout)"}
         return ack.data if ack.ok else {"symbol": symbol, "error": ack.message}
+
+    def live_state(self) -> dict | None:
+        """The owner's bot state, None while it is offline (a stopped bot's last state stays in Redis)."""
+        return self.bus.read_state() if self.bus.bot_online(self.settings.heartbeat_stale_s) else None
 
     async def analysis_png(self, a: dict) -> bytes | None:
         if not a.get("chart"):
@@ -399,10 +409,10 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
 
                 self.scanner = AiScanner(
                     self.assistant.llm, symbols=list(self.settings.watchlist_symbols),
-                    read_state=lambda: asyncio.to_thread(self.bus.read_state), analyze=self.analyze,
+                    read_state=lambda: asyncio.to_thread(self.live_state), analyze=self.analyze,
                     chart=self.analysis_png, notify=notify,
                     command=lambda cmd: asyncio.to_thread(self.bus.send_command, cmd, 30.0),
-                    late_ack=lambda cid: asyncio.to_thread(self.bus.late_ack, cid))
+                    late_ack=lambda cid: asyncio.to_thread(self.bus.late_ack, cid), clients=self.ai_targets)
                 self._tasks.append(asyncio.create_task(self.ai_scan(app)))
             await self.send(app, "Telegram alerts online. /help for commands."
                             + (" Conversation mode on: just write." if self.assistant else ""))

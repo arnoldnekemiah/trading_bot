@@ -255,6 +255,26 @@ def test_ai_trade_by_itself_on_a_live_account(env):
     assert "traded by the AI scanner (LIVE, Auto)" in sig.reason
 
 
+def test_an_ai_idea_can_ask_yes_no_through_the_approvals_even_in_auto(env):
+    """A client account's AI idea (2026-10-31): a normal approval request, traded only after the Yes."""
+    eng = env.engine
+    env.complete_risk()
+    sl, tp = _ai_levels(env)
+    idea = dict(symbol="EURUSD", side="buy", sl=sl, tp=tp, reasoning="[weak] range low", ask=True)
+    eng.handle_command(cmd("set_mode", mode="auto"))
+    off = eng.handle_command(cmd("ai_trade", **idea))
+    assert not off.ok and "AI scanner is off" in off.message
+    eng.handle_command(cmd("ai_auto", enabled=True))
+    ack = eng.handle_command(cmd("ai_trade", **idea))
+    assert ack.ok and "waiting for a Yes/No" in ack.message and env.broker.sent == []
+    (pending,) = env.bus.pending_approvals()
+    (sig,) = [s for s in env.repo.signals() if s.strategy == AI_STRATEGY]
+    assert sig.status == "pending" and "offered by the AI scanner (demo): Yes/No" in sig.reason
+    assert eng.handle_command(cmd("approve", signal_id=pending["signal_id"])).ok  # Auto: the Yes still trades it
+    (trade,) = env.repo.open_trades("live")
+    assert trade.strategy == AI_STRATEGY and trade.sl == sl
+
+
 def test_ai_trade_by_itself_needs_the_scanner_and_auto(env):
     eng = env.engine
     env.complete_risk()

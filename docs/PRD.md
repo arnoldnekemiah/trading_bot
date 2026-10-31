@@ -265,7 +265,15 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 **More trades on the demo (owner decision 2026-10-28: "the perfect trade may never come")**
 
 - FR-36 AI scanner: the owner switches it on with Telegram `/ai on` (`AI_AUTO`; off at every boot, audited; a demo
-  or a live account since 2026-10-31, owner decision: the bot reaches a live account only with `ALLOW_LIVE=true`). Every `AI_SCAN_MINUTES` (default 60, 2 min after the hour) the Telegram service analyses
+  or a live account since 2026-10-31, owner decision: the bot reaches a live account only with `ALLOW_LIVE=true`).
+  Since 2026-10-31 (owner decision) client accounts have it too: the client switches it for their own account
+  (`/ai on|off` in their chat, the dashboard's AI scanner tab; `POST /ai-scanner?account=n`), off at every start of
+  their bot. One scan serves every account whose scanner is on: each pair is analysed and asked once (through the
+  owner's bot, or the central signal engine while it is stopped), then each account acts on its own state (mode,
+  positions, trades today, slots) with the discipline below. A client's Yes/No is a normal approval request from
+  its own bot (`AI_TRADE ask=true`: dashboard and the client's Telegram; Yes trades it in Approve or Auto), its
+  trades and paper trades are its own, and its last scan is on its own bus. Every `AI_SCAN_MINUTES` (default 60,
+  2 min after the hour) the Telegram service analyses
   each watchlist instrument whose market is open in London/New York hours (crypto 07:00-21:00 UTC) and asks the
   model (chart image + numbers) for its single best trade, graded strong/moderate/weak; the idea is checked like
   FR-33 (one retry with the failed check). Auto: `AI_TRADE auto=true`, which the bot accepts only with the scanner

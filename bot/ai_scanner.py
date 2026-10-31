@@ -1,12 +1,18 @@
 """AI scanner (FR-36): every AI_SCAN_MINUTES, while its market is open, the AI reads each watched instrument (the
 bot's ANALYZE: the numbers and the M15 chart image) and gives its best trade.
 
+One scan serves every account whose AI scanner is on (owner decision 2026-10-31): the owner's (account 1) and each
+client account's, switched by that account's owner (/ai on, the dashboard). Each pair is analysed and asked once;
+each account then applies its own state (mode, positions, trades today, slots) and the discipline below.
+
 Discipline (after 28 Oct 2026, when one scan opened three correlated trades at once): every pair's idea is collected
-first, then at most MAX_AI_PER_SCAN is acted on, the best by grade:
+first, then at most MAX_AI_PER_SCAN is acted on per account, the best by grade:
 - Auto (demo or live account), scanner on (/ai on), a pair in AUTO_SYMBOLS, grade in AUTO_GRADES, fewer than
   AI_MAX_OPEN AI trades open: sent as AI_TRADE auto=true; the bot trades it by itself with the normal risk check,
   sizing, SL/TP and the 8 h time exit.
-- Approve, or a weak idea in Auto: sent to Telegram with Yes/No; Yes sends AI_TRADE as the owner.
+- Approve, or a weak idea in Auto: Yes/No. The owner's comes to the owner's Telegram (Yes sends AI_TRADE as the
+  owner); a client's goes to that account's bot as AI_TRADE ask=true, a normal approval request (dashboard and the
+  client's Telegram).
 - Every other idea is tracked as a paper trade (AI_PAPER), with why it was not traded: lower-ranked, against the
   H1 / H4 trend, or betting a currency direction an open bot trade already holds. Analytics (paper, ai_chart) then
   shows whether the AI's ideas have an edge.
@@ -32,7 +38,7 @@ from datetime import UTC, datetime, timedelta
 from loguru import logger
 
 from bot.analysis import AI_MAGIC, AI_MAX_OPEN, check_ai_trade
-from bot.bus import Ack, Command, CommandType
+from bot.bus import OWNER_ACCOUNT, Ack, Command, CommandType
 from bot.news import symbol_currencies
 from bot.risk import exposure_block
 
@@ -109,6 +115,11 @@ def trend_problem(side: str, a: dict) -> str | None:
     if h4 == against:
         return f"against the H4 trend ({h4})"
     return None
+
+
+def scanning(state: dict | None) -> bool:
+    """An account's scanner is working: switched on and its mode may trade (Approve or Auto)."""
+    return bool(state and state.get("ai_auto") and state.get("mode") in ("approve", "auto"))
 
 
 def open_ai_trades(state: dict | None) -> int:
@@ -219,25 +230,42 @@ class Candidate:
     grade: str
     head: str
     png: bytes | None
-    problem: str | None  # why it may not be acted on (trend, exposure), else None
+    problem: str | None  # why no account may act on it (against the trend), else None
+
+
+@dataclass
+class Target:
+    """An account the scan acts for, with its bot's state and a way to send it commands."""
+
+    account_id: int
+    state: dict | None
+    command: Callable[[Command], Awaitable[Ack | None]]
+
+    @property
+    def owner(self) -> bool:
+        return self.account_id == OWNER_ACCOUNT
 
 
 class AiScanner:
-    """One scan = every watched instrument once. Telegram wiring (sending, buttons) comes in as callbacks."""
+    """One scan = every watched instrument once, for the owner's account and every client account whose scanner is
+    on. Telegram wiring (sending, buttons) and the client accounts come in as callbacks."""
 
     def __init__(self, llm, *, symbols: list[str], read_state: Callable[[], Awaitable[dict | None]],
                  analyze: Callable[[str], Awaitable[dict]], chart: Callable[[dict], Awaitable[bytes | None]],
                  command: Callable[[Command], Awaitable[Ack | None]],
                  notify: Callable[..., Awaitable[None]], clock: Callable[[], float] = time.time,
                  late_ack: Callable[[str], Awaitable[Ack | None]] | None = None,
-                 late_ack_wait_s: float = LATE_ACK_WAIT_S):
+                 late_ack_wait_s: float = LATE_ACK_WAIT_S,
+                 clients: Callable[[], Awaitable[list[Target]]] | None = None):
         self.llm, self.symbols = llm, symbols
         self.read_state, self.analyze, self.chart = read_state, analyze, chart
         self.command, self.notify = command, notify
         self.clock = clock
         self.late_ack, self.late_ack_wait_s = late_ack, late_ack_wait_s
-        self.ideas: dict[str, Idea] = {}  # waiting for Yes/No (Approve)
+        self.clients = clients  # client accounts whose AI scanner is on (their bots online)
+        self.ideas: dict[str, Idea] = {}  # the owner's, waiting for Yes/No in Telegram
         self.follow_ups: set[asyncio.Task] = set()
+        self.last: dict[int, dict[str, str]] = {}  # the last scan's results per account id
 
     def _follow_up(self, cmd: Command, head: str) -> None:
         """A trade command that timed out may still have been carried out: report it when the late ack arrives."""
@@ -261,100 +289,135 @@ class AiScanner:
         now = self.clock()
         self.ideas = {k: v for k, v in self.ideas.items() if now - v.created < IDEA_TTL_S}
 
-    async def scan(self, now: datetime) -> dict[str, str]:
-        """{symbol: what happened}; also logged. Ideas are collected for every pair first, then acted on."""
+    async def targets(self) -> list[Target]:
+        """The owner's account (always: its state says whether its scanner is on) and the client accounts."""
+        owner = Target(OWNER_ACCOUNT, await self.read_state(), self.command)
+        return [owner, *(await self.clients() if self.clients is not None else [])]
+
+    async def scan(self, now: datetime, targets: list[Target] | None = None) -> dict[str, str]:
+        """The owner's {symbol: what happened}; every account's results are in self.last and logged. Ideas are
+        collected for every pair first (one AI call per pair for all accounts), then each account acts."""
         self._expire()
-        state = await self.read_state()
-        out: dict[str, str] = {}
-        cands: list[Candidate] = []
+        targets = targets if targets is not None else await self.targets()
+        out: dict[int, dict[str, str]] = {t.account_id: {} for t in targets}
+        cands: list[tuple[Candidate, set[int]]] = []
         for sym in self.symbols:
             try:
-                res = await self.consider(sym, now, state)
+                res = await self.consider(sym, now, targets, out)
             except Exception as e:  # one instrument must not stop the others
                 logger.exception("ai scanner {} failed", sym)
-                res = f"error: {e}"
-            if isinstance(res, Candidate):
+                for t in targets:
+                    out[t.account_id].setdefault(sym, f"error: {e}")
+                continue
+            if res is not None:
                 cands.append(res)
-            else:
-                out[sym] = res
-        out.update(await self.act(cands, state))
-        for sym in self.symbols:
-            if sym in out:
-                logger.info("ai scanner {}: {}", sym, out[sym])
-        return {sym: out[sym] for sym in self.symbols if sym in out}
+        for t in targets:
+            out[t.account_id].update(await self.act([c for c, who in cands if t.account_id in who], t))
+        self.last = {aid: {sym: res[sym] for sym in self.symbols if sym in res} for aid, res in out.items()}
+        for aid, res in self.last.items():
+            for sym, what in res.items():
+                logger.info("ai scanner {}{}: {}", "" if aid == OWNER_ACCOUNT else f"account {aid} ", sym, what)
+        return self.last[OWNER_ACCOUNT]
 
-    async def consider(self, sym: str, now: datetime, state: dict | None) -> Candidate | str:
-        why = state_skip(state, sym, now)
-        if why:
-            return f"skipped: {why}"
-        if any(i.symbol == sym for i in self.ideas.values()):
-            return "skipped: an idea on it is waiting for your Yes/No"
+    async def consider(self, sym: str, now: datetime, targets: list[Target],
+                       out: dict[int, dict[str, str]]) -> tuple[Candidate, set[int]] | None:
+        """The pair's checked idea and the accounts that may act on it; the others' reasons go to `out`. No AI call
+        when no account may act on the pair."""
+        live: list[Target] = []
+        for t in targets:
+            why = state_skip(t.state, sym, now)
+            if why is None and t.owner and any(i.symbol == sym for i in self.ideas.values()):
+                why = "an idea on it is waiting for your Yes/No"
+            if why:
+                out[t.account_id][sym] = f"skipped: {why}"
+            else:
+                live.append(t)
+        if not live:
+            return None
+
+        def every(text: str) -> None:
+            for t in live:
+                out[t.account_id][sym] = text
+
         a = await self.analyze(sym)
         why = analysis_skip(a, now)
         if why:
-            return f"skipped: {why}"
+            every(f"skipped: {why}")
+            return None
         png = await self.chart(a)
         idea, note = await decide(self.llm, a, png)
         if idea is None:
-            return note
+            every(note)
+            return None
         grade = str(idea.get("grade", "weak")).lower()
         args = {"symbol": sym, "side": idea["side"], "sl": float(idea["stop_loss"]), "tp": float(idea["take_profit"]),
                 "reasoning": f"[{grade}] {idea.get('reasoning', '')}"[:300]}
         price = a.get("ask") if idea["side"] == "buy" else a.get("bid")
         head = (f"🤖 AI idea (untested) {idea['side'].upper()} {sym} @ ~{price}  SL {args['sl']:g}  "
                 f"TP {args['tp']:g}\n{args['reasoning']}")
-        held = [(p["symbol"], p["side"]) for p in (state or {}).get("positions") or [] if p.get("ours")]
-        problem = trend_problem(idea["side"], a) or exposure_block(sym, idea["side"], held, 1)
-        return Candidate(sym, args, grade, head, png, problem)
+        return Candidate(sym, args, grade, head, png, trend_problem(idea["side"], a)), {t.account_id for t in live}
 
-    async def act(self, cands: list[Candidate], state: dict | None) -> dict[str, str]:
-        """The best idea (by grade) is traded (Auto, strong/moderate, AI slots free) or asked (Yes/No); every other
-        idea becomes a paper trade with the reason."""
-        auto = (state or {}).get("mode") == "auto"
+    async def act(self, cands: list[Candidate], target: Target) -> dict[str, str]:
+        """For one account: the best idea (by grade) is traded (Auto, strong/moderate, AI slots free) or asked
+        (Yes/No); every other idea becomes a paper trade with the reason."""
+        state = target.state or {}
+        auto = state.get("mode") == "auto"
         n_open = open_ai_trades(state)
+        held = [(p["symbol"], p["side"]) for p in state.get("positions") or [] if p.get("ours")]
+        problem = {c.symbol: c.problem or exposure_block(c.symbol, c.args["side"], held, 1) for c in cands}
         results: dict[str, str] = {}
         acted = 0
-        for c in sorted((c for c in cands if c.problem is None), key=lambda c: -GRADE_RANK.get(c.grade, 0)):
+        for c in sorted((c for c in cands if problem[c.symbol] is None), key=lambda c: -GRADE_RANK.get(c.grade, 0)):
             if acted >= MAX_AI_PER_SCAN:
-                results[c.symbol] = await self.paper(c, "lower-ranked idea this scan")
+                results[c.symbol] = await self.paper(target, c, "lower-ranked idea this scan")
             elif auto and c.symbol not in AUTO_SYMBOLS:
-                results[c.symbol] = await self.paper(c, f"AI ideas on {c.symbol} lost in the replay: paper only")
+                results[c.symbol] = await self.paper(target, c,
+                                                     f"AI ideas on {c.symbol} lost in the replay: paper only")
             elif auto and c.grade in AUTO_GRADES:
                 if n_open >= AI_MAX_OPEN:
-                    results[c.symbol] = await self.paper(c, f"{n_open} AI trades already open (max {AI_MAX_OPEN})")
+                    results[c.symbol] = await self.paper(target, c,
+                                                         f"{n_open} AI trades already open (max {AI_MAX_OPEN})")
                     continue
-                results[c.symbol] = await self.trade(c)
+                results[c.symbol] = await self.trade(target, c)
                 acted += 1
             else:
-                results[c.symbol] = await self.ask(c)
+                results[c.symbol] = await self.ask(target, c)
                 acted += 1
         for c in cands:
-            if c.problem is not None:
-                results[c.symbol] = await self.paper(c, c.problem)
+            if problem[c.symbol] is not None:
+                results[c.symbol] = await self.paper(target, c, problem[c.symbol])
         return results
 
-    async def trade(self, c: Candidate) -> str:
+    async def trade(self, target: Target, c: Candidate) -> str:
         cmd = Command(CommandType.AI_TRADE, {**c.args, "auto": True}, actor="ai-scanner", source="telegram")
-        ack = await self.command(cmd)
-        if ack is None:
+        ack = await target.command(cmd)
+        if ack is None and target.owner:
             self._follow_up(cmd, c.head)
         result = "no answer from the bot yet (its answer follows)" if ack is None else ack.message
         ok = ack is not None and ack.ok
-        await self.notify(f"{c.head}\n{'✅ traded' if ok else '❌ not traded'}: {result}",
-                          key=f"ai:{c.symbol}:{result if not ok else self.clock()}", window_s=3 * 3600)
+        if target.owner:  # a client's trade reaches the client's chat as its bot's "trade opened" event
+            await self.notify(f"{c.head}\n{'✅ traded' if ok else '❌ not traded'}: {result}",
+                              key=f"ai:{c.symbol}:{result if not ok else self.clock()}", window_s=3 * 3600)
         return ("traded: " if ok else "not traded: ") + result
 
-    async def ask(self, c: Candidate) -> str:
+    async def ask(self, target: Target, c: Candidate) -> str:
+        weak = "" if c.grade in AUTO_GRADES else f" ({c.grade} idea)"
+        if not target.owner:  # the client account's own approval: dashboard and the client's Telegram
+            ack = await target.command(Command(CommandType.AI_TRADE, {**c.args, "ask": True}, actor="ai-scanner",
+                                               source="telegram"))
+            if ack is None or not ack.ok:
+                return f"not offered: {ack.message if ack else 'no answer from the bot'}"
+            return "sent for Yes/No" + weak
         idea_id = uuid.uuid4().hex[:10]
         self.ideas[idea_id] = Idea(idea_id, c.symbol, c.args, self.clock())
         await self.notify(f"{c.head}\nTrade it? (expires in {IDEA_TTL_S // 60} min)", photo=c.png,
                           buttons=[("✅ Trade it", f"ai:{idea_id}"), ("❌ Skip", f"ax:{idea_id}")],
                           key=f"ai-idea:{idea_id}")
-        return "sent for Yes/No" + ("" if c.grade in AUTO_GRADES else f" ({c.grade} idea)")
+        return "sent for Yes/No" + weak
 
-    async def paper(self, c: Candidate, why: str) -> str:
-        ack = await self.command(Command(CommandType.AI_PAPER, {**c.args, "why": why}, actor="ai-scanner",
-                                         source="telegram"))
+    async def paper(self, target: Target, c: Candidate, why: str) -> str:
+        ack = await target.command(Command(CommandType.AI_PAPER, {**c.args, "why": why}, actor="ai-scanner",
+                                           source="telegram"))
         ok = ack is not None and ack.ok
         return f"paper: {why}" if ok else f"not tracked ({why}): {ack.message if ack else 'no answer'}"
 

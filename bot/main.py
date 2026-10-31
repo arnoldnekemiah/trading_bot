@@ -84,14 +84,25 @@ def build_engine(settings, repo: Repo, bus: Bus, news) -> Engine:
         return SignalEngine(settings, client, repo, bus.central(), news=news)
     scoped = repo.for_account(settings.account_id)
     allow_live = settings.allow_live
-    feed = None
+    feed, expect_login, refusal = None, None, "ALLOW_LIVE is not true"
     if settings.role == "executor":
         acct = executor_account(repo, settings.account_id)
         allow_live = settings.allow_live and acct.allow_live  # both the node and the admin must allow it
+        if settings.allow_live and not acct.allow_live:
+            refusal = (f"live trading is not allowed for account {acct.id}: Admin -> Accounts -> Allow live trading, "
+                       "then restart this executor")
+        elif not settings.allow_live:
+            refusal = "ALLOW_LIVE is not true in this executor's environment"
+        expect_login = acct.mt5_login  # trade only a terminal on this account's own MT5 login
         feed = SignalFeed(bus.for_account(settings.account_id), settings.feed_max_age_s)
+        # attach only: an MT5 login in .env (the owner's) must never log this account's terminal in
+        settings = settings.model_copy(update={"mt5_login": None, "mt5_password": None, "mt5_server": None})
     else:
         repo.ensure_account(settings.account_id)
-    client = MT5Client(make_adapter(settings), allow_live=allow_live)
+        # the owner's bot trades only its own MT5 login (.env): the terminal may be switched to a client's account
+        expect_login = settings.mt5_login
+    client = MT5Client(make_adapter(settings), allow_live=allow_live, expect_login=expect_login,
+                       live_refusal=refusal)
     return Engine(settings, client, scoped, bus.for_account(settings.account_id), news=news, feed=feed)
 
 
