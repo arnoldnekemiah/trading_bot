@@ -171,8 +171,9 @@ class RiskConfig(BaseModel):
     max_entry_drift_points: float | None = Field(None, ge=0)
     rollover_utc: str = "21:00"
     crypto_block_over_rollover: bool = True
-    # The drawdown limit measures from the equity peak since this ISO-8601 instant (UTC). The owner sets it after a
-    # demo balance reset or deposit, so an old, higher peak cannot keep the bot in Off. Null = all-time peak.
+    # The drawdown limit measures from the peak of the bot's own result since this ISO-8601 instant (UTC). Balance
+    # changes no longer move it (each trade counts in % of the equity it was sized on); the owner sets this to start
+    # the count afresh, e.g. on a new account. Null = all-time peak.
     drawdown_peak_since: str | None = None
     # Small accounts (owner's choice, null = off): when the risk-based size is below the broker's minimum lot, trade
     # the minimum lot anyway if it risks at most this % of equity (100 = always, as long as one stop-out cannot cost

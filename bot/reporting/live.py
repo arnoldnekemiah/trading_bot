@@ -1,4 +1,4 @@
-"""Performance PDF for a period from the database: live trades (money) and Watch-mode paper trades (R)."""
+"""Performance PDF for a period from the database: the bot's live trades (money) and Watch-mode paper trades (R)."""
 
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ def period_report(repo, start: datetime, end: datetime, title: str, subtitle: st
         rep.bullets(notes)
     live = repo.trades_frame(kind="live", status="closed", start=start, end=end, limit=100_000)
     paper = repo.trades_frame(kind="paper", status="closed", start=start, end=end, limit=100_000)
-    equity = repo.equity(start, end)
+    # no account equity curve: it moves with deposits, withdrawals and manual trades; the curve is the bot's own result
     starting = repo.first_equity_since(start)
-    add_performance(rep, live, starting, equity, heading="Live (demo) trades")
+    add_performance(rep, live, starting, None, heading="Live trades (the bot's own)")
     rep.page_break()
     add_performance(rep, paper, None, None, heading="Paper trades (Watch mode, measured in R)")
     sig = repo.signals(limit=5000)
@@ -64,5 +64,5 @@ def trade_report(repo, trade_id: int) -> bytes:
     live = repo.trades_frame(kind="live", status="closed", limit=100_000)
     first = live["open_time"].min() if len(live) else None
     starting = repo.first_equity_since(pd.Timestamp(first).to_pydatetime()) if first is not None else None
-    add_performance(rep, live, starting, None, heading="Your progress: all live (demo) trades to date")
+    add_performance(rep, live, starting, None, heading="Your progress: all the bot's live trades to date")
     return rep.build()

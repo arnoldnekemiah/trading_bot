@@ -50,6 +50,15 @@ def test_client_pages_render(name, empty):
     assert at.title and at.title[0].value
 
 
+def test_client_gets_a_telegram_link_code():
+    """The button once shared its key with the stored code: StreamlitWidgetAlreadyInstantiatedError on click."""
+    at = _run("client_views.my_account", role="client")
+    at.button(key="tg_code_btn").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any(c.value == "/start t_demo123" for c in at.code)
+    assert at.get("image") and any("Scan it with your phone" in c.value for c in at.caption)  # the QR code
+
+
 def test_clients_do_not_get_the_owner_controls():
     at = _run("live", role="client")
     assert [t.label for t in at.tabs] == ["Positions", "Market watch", "Calendar"]

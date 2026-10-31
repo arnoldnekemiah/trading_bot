@@ -3,7 +3,7 @@ bot's ANALYZE: the numbers and the M15 chart image) and gives its best trade.
 
 Discipline (after 28 Oct 2026, when one scan opened three correlated trades at once): every pair's idea is collected
 first, then at most MAX_AI_PER_SCAN is acted on, the best by grade:
-- Auto on a demo account, scanner on (/ai on), a pair in AUTO_SYMBOLS, grade in AUTO_GRADES, fewer than
+- Auto (demo or live account), scanner on (/ai on), a pair in AUTO_SYMBOLS, grade in AUTO_GRADES, fewer than
   AI_MAX_OPEN AI trades open: sent as AI_TRADE auto=true; the bot trades it by itself with the normal risk check,
   sizing, SL/TP and the 8 h time exit.
 - Approve, or a weak idea in Auto: sent to Telegram with Yes/No; Yes sends AI_TRADE as the owner.
@@ -308,10 +308,9 @@ class AiScanner:
         return Candidate(sym, args, grade, head, png, problem)
 
     async def act(self, cands: list[Candidate], state: dict | None) -> dict[str, str]:
-        """The best idea (by grade) is traded (Auto, demo, strong/moderate, AI slots free) or asked (Yes/No); every
-        other idea becomes a paper trade with the reason."""
-        demo = ((state or {}).get("account") or {}).get("trade_mode") == "demo"
-        auto = (state or {}).get("mode") == "auto" and demo
+        """The best idea (by grade) is traded (Auto, strong/moderate, AI slots free) or asked (Yes/No); every other
+        idea becomes a paper trade with the reason."""
+        auto = (state or {}).get("mode") == "auto"
         n_open = open_ai_trades(state)
         results: dict[str, str] = {}
         acted = 0

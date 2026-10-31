@@ -18,8 +18,8 @@ service, its handlers and main().
 - economic calendar (FR-34): /news, a warning before each high-impact event on an enabled instrument;
 - morning briefing (FR-35) at BRIEFING_UTC: sessions, today's news, each watched instrument's bias, levels and
   setups (weekends: markets that are open, i.e. crypto), with the charts of the two favourites;
-- AI scanner (FR-36, /ai on|off, demo only): every AI_SCAN_MINUTES the AI reads each open market's chart; in Auto
-  the bot trades its idea by itself, in Approve the idea comes with Yes/No (bot/ai_scanner.py).
+- AI scanner (FR-36, /ai on|off, demo or live account): every AI_SCAN_MINUTES the AI reads each open market's
+  chart; in Auto the bot trades its idea by itself, in Approve the idea comes with Yes/No (bot/ai_scanner.py).
 """
 
 from __future__ import annotations
@@ -344,7 +344,7 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
     # background tasks ------------------------------------------------------------
 
     async def ai_command(self, text: str, user) -> str:
-        """/ai on|off: switch the AI scanner in the bot (it refuses outside a demo account); /ai: status."""
+        """/ai on|off: switch the AI scanner in the bot (demo or live account); /ai: status."""
         arg = (text.strip().split()[1:] or [""])[0].lower()
         if arg in ("on", "off"):
             if arg == "on" and self.scanner is None:
@@ -377,6 +377,10 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
 
         async def post_init(app) -> None:
             self.app = app
+            try:  # Telegram gave the bot's name at initialize (getMe): the dashboards' link and QR code use it
+                await asyncio.to_thread(self.bus.write_telegram_bot, app.bot.username)
+            except Exception as e:
+                logger.error("could not publish the bot's Telegram name: {}", e)
             # keep strong references: unreferenced asyncio tasks can be garbage-collected mid-flight
             self._tasks = [asyncio.create_task(c) for c in (self.relay_events(app), self.watchdog(app),
                                                            self.daily_summary(app), self.briefing(app),

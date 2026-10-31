@@ -45,7 +45,7 @@ def test_period_report_has_live_and_paper_sections():
     pdf = period_report(repo, now - timedelta(days=1), now, "Performance report")
     assert pdf[:4] == b"%PDF"
     txt = text_of(pdf)
-    assert "Live (demo) trades" in txt and "Paper trades" in txt and "order_block" in txt
+    assert "Live trades (the bot's own)" in txt and "Paper trades" in txt and "order_block" in txt
 
 
 def test_period_report_without_trades():

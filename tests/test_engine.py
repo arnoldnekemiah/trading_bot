@@ -303,6 +303,23 @@ def test_daily_loss_limit_counts_only_the_bots_own_losses(env):
     assert "daily loss" in env.repo.mode_changes()[0].reason
 
 
+def test_a_smaller_account_does_not_turn_old_bot_losses_into_a_drawdown(env):
+    """30 Oct 2026: 118 USD lost on the 10,000 USD demo read as a 54% drawdown on the new ~100 USD demo. Each bot
+    trade now counts against the equity it was sized on, so the switch alone never trips the 10% limit."""
+    long_ago = env.clock.now() - timedelta(days=3)
+    env.repo.add_equity(balance=10_000.0, equity=10_000.0, margin=0.0, free_margin=10_000.0, open_positions=0,
+                        mode="auto", time=long_ago)
+    _closed_bot_trade(env.repo, long_ago + timedelta(days=1), -118.0)
+    env.broker.balance = 99.85
+    env.complete_risk()  # 10% max drawdown, no drawdown_peak_since
+    env.engine.handle_command(cmd("set_mode", mode="auto"))
+    env.tick()
+    assert env.engine.modes.mode is Mode.AUTO
+    st = env.engine.account_state(env.clock.now())
+    assert st.bot_drawdown >= 118.0 and st.drawdown_pct < 2.0
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+
+
 def test_spread_breach_forces_off_after_duration(env, monkeypatch):
     env.complete_risk()
     env.engine.handle_command(cmd("set_mode", mode="approve"))

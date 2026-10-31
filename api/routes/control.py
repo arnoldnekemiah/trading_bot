@@ -72,5 +72,5 @@ def set_switch(body: SwitchIn, request: Request, user: Principal = Depends(requi
 
 @router.post("/ai-scanner")
 def set_ai_scanner(body: AiScannerIn, request: Request, user: Principal = Depends(require_admin)) -> dict:
-    """AI scanner on/off (FR-36): the bot refuses it outside a demo account and audits every change."""
+    """AI scanner on/off (FR-36), demo or live account: the bot audits every change."""
     return send_command(request, user.name, CommandType.AI_AUTO, body.model_dump())

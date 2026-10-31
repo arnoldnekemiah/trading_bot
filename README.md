@@ -43,7 +43,7 @@ and only in Approve or Auto: you choose the mode, the engines choose the trades,
 at the broker. On demand it analyses any instrument (`/analyze XAUUSD`, or "analyse gold" in the chat) and lets you
 take a rule setup that triggers now, or an AI chart idea (labelled untested), with one Confirm tap; those also need
 Approve or Auto and pass the same risk checks. AI ideas trade by themselves only when you switch the AI scanner on
-(`/ai on`, demo account, Auto; step 5).
+(`/ai on`, Auto, demo or live account; step 5).
 
 1. **Start everything** (Docker services, MT5, bridge, bot) and check it:
 
@@ -129,7 +129,8 @@ scripts/status.sh
    the bot refuses Approve/Auto. The dashboard **Settings** page shows the active config versions.
 
 5. **Choose the mode** on the dashboard Live page (http://127.0.0.1:8501, user `owner`) or in Telegram, and
-   switch the **AI scanner** on with `/ai on` if you want it (demo account only; off again after every restart).
+   switch the **AI scanner** on with `/ai on` if you want it (demo or live account: on a live account, which the bot
+   only reaches with `ALLOW_LIVE=true`, its trades use real money; off again after every restart).
    Every hour, 2 minutes past, it reads each open market's chart (London/New York hours; BTC 07:00-21:00 UTC) and
    picks its best trade (graded strong/moderate/weak, stop 0.5-4 x ATR(H1), reward:risk >= 1.2). Its discipline
    (since 28 Oct, when one scan opened three correlated trades):
@@ -157,8 +158,9 @@ scripts/status.sh
 6. **Sizing and limits** live in `config/risk.yaml`; the active version is the one in the database (edit it on
    Settings, every save is a new version). Lots come from 0.5% of the current equity over the SL distance, so the
    bot works with whatever balance the account has. The 2% daily loss and 10% drawdown limits count **only the
-   bot's own trades** (closed bot trades plus the floating result of its open positions): your manual trades,
-   deposits, withdrawals and demo resets never lock it. Max 1 open trade per symbol and 4 in total, one trade per
+   bot's own trades** (closed bot trades plus the floating result of its open positions), each in % of the equity
+   it was sized on: your manual trades, deposits, withdrawals, demo resets and a switch to a smaller account never
+   lock it. Max 1 open trade per symbol and 4 in total, one trade per
    symbol per day (strategy, test, setup and AI trades together); per-symbol max spread; news blackout 30 minutes
    around high-impact events; forex weekend rule; no crypto entries held over rollover.
 
@@ -234,7 +236,7 @@ scripts/start.sh
   - **System:** Errors & modes, Settings (YAML editor, validate, diff, save as a new version).
 
   Strategy monitor: why each strategy/pair did or did not trade on its last candle, plus the active profile.
-  AI scanner: Turn on/off (demo only), last scan per pair, AI trades today. The look lives in
+  AI scanner: Turn on/off (demo or live account), last scan per pair, AI trades today. The look lives in
   `.streamlit/config.toml` (theme) and `dashboard/ui.py`. To look at it without the bot or a login:
   `.venv/bin/streamlit run dashboard/demo_app.py --server.port 8502` (canned data; add `?login=1` for the login
   page).
@@ -251,8 +253,8 @@ scripts/start.sh
     comes with a **Take** button: the bot re-checks it and sends it (Approve or Auto; your tap is the approval);
   - `/news [hours]` - the economic calendar for your instruments (Kampala and UTC times, affected pairs, whether
     entries pause); a warning arrives ~30 minutes before each high-impact event on an enabled instrument;
-  - `/ai on|off` - the AI scanner (demo only, off after every restart): hourly AI read of each open market; in
-    Auto the bot trades its idea by itself, in Approve it asks Yes/No; `/ai` shows the last scan;
+  - `/ai on|off` - the AI scanner (demo or live account, off after every restart): hourly AI read of each open
+    market; in Auto the bot trades its idea by itself, in Approve it asks Yes/No; `/ai` shows the last scan;
   - after a restart (the bot always boots in Off) a **Resume** button offers your last own choice of mode (and the
     AI scanner, if it was on); it works for 12 hours, and nothing resumes without your tap;
   - the daily summary also lists strategy/pairs whose results drift from their backtest (20+ trades, last 90 days)
@@ -391,7 +393,7 @@ New `.env` keys (`.venv/bin/python scripts/init_env.py` adds them; it generates 
 | `AUTH_ENC_KEY` | encrypts 2FA secrets; **never change it** once anyone set up 2FA. Without it, login answers 503 |
 | `PUBLIC_URL` | the dashboard's address, used in invite links |
 | `NODE_PUBLIC_KEY` | from `.venv/bin/python scripts/node_keys.py` (keeps the private key in `~/.trading_bot/`) |
-| `TELEGRAM_BOT_USERNAME` | optional: client dashboards then show a t.me link |
+| `TELEGRAM_BOT_USERNAME` | optional: the Telegram service publishes the bot's name at its start; client dashboards show a t.me link and a QR code to scan |
 
 The schema moved to migration 0004 (users' link codes, sealed passwords, 2FA). The API container applies it on start;
 on this Mac you can also run `.venv/bin/alembic upgrade head`. Next: the Linux node agent that starts one Wine

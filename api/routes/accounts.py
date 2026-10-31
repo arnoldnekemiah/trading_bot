@@ -8,9 +8,11 @@ from __future__ import annotations
 import secrets
 from datetime import timedelta
 
+import redis
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
 
+from api import mfa
 from api.access import own_account
 from api.auth import Principal, current_user
 from api.deps import audit, bus, repo
@@ -22,6 +24,18 @@ from bot.domain import utcnow
 router = APIRouter()
 
 TELEGRAM_CODE_TTL = timedelta(minutes=30)
+
+
+def telegram_bot_name(request: Request) -> str | None:
+    """The bot's Telegram @username: TELEGRAM_BOT_USERNAME, else the one the Telegram service published at its start
+    (bus.read_telegram_bot), so nobody has to search Telegram for the bot."""
+    name = request.app.state.settings.telegram_bot_username.strip().lstrip("@")
+    if name:
+        return name
+    try:
+        return bus(request).read_telegram_bot()
+    except redis.RedisError:
+        return None
 
 
 def risk_ceiling(request: Request) -> float | None:
@@ -94,7 +108,7 @@ def me(request: Request, p: Principal = Depends(current_user)) -> dict:
     return {"name": p.name, "role": p.role, "user_id": p.user_id,
             "accounts": [account_dict(request, a, with_secret) for a in accts],
             "telegram_linked": bool(user.telegram_chat_id) if user else bool(settings.telegram_chat_id),
-            "telegram_bot": settings.telegram_bot_username or None,
+            "telegram_bot": telegram_bot_name(request),
             "access_until": user.access_until.isoformat() if user and user.access_until else None,
             "risk_ceiling_pct": risk_ceiling(request)}
 
@@ -148,15 +162,17 @@ def set_password(account_id: int, body: PasswordIn, request: Request, p: Princip
 
 @router.post("/me/telegram-code")
 def telegram_code(request: Request, p: Principal = Depends(current_user)) -> dict:
-    """A one-time code (30 min) that links a Telegram chat to this user: send `/start <code>` to the bot."""
+    """A one-time code (30 min) that links a Telegram chat to this user: send `/start <code>` to the bot, or open
+    the t.me link (scan its QR code with a phone) and tap Start."""
     if p.user_id is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "the owner's chat is TELEGRAM_CHAT_ID in .env")
     code, expires = "t_" + secrets.token_urlsafe(12), utcnow() + TELEGRAM_CODE_TTL
     repo(request).update_user(p.user_id, link_code=code, link_expires_at=expires)
     audit(request, p.name, "telegram_code", None)
-    bot = request.app.state.settings.telegram_bot_username
-    return {"code": code, "expires_at": expires.isoformat(),
-            "link": f"https://t.me/{bot}?start={code}" if bot else None}
+    bot = telegram_bot_name(request)
+    link = f"https://t.me/{bot}?start={code}" if bot else None
+    return {"code": code, "expires_at": expires.isoformat(), "bot": bot, "link": link,
+            "qr_svg": mfa.qr_svg(link) if link else None}
 
 
 @router.post("/me/telegram-unlink")

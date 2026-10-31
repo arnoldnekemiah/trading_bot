@@ -215,16 +215,36 @@ class Repo:
         with self.session() as s:
             return {sym: n for sym, n in s.execute(q).all()}
 
-    def bot_closed_pnl(self, since: datetime | None = None) -> list[tuple[datetime, float]]:
-        """(close time, net result) of the bot's closed live trades, oldest first: the loss limits' input
-        (net = profit + commission + swap)."""
-        q = self._scope(sa.select(TradeRow.close_time, TradeRow.profit, TradeRow.commission, TradeRow.swap).where(
+    @staticmethod
+    def _equity_at_open():
+        """Per trade row: the account's equity at the last snapshot before it opened (the first one after when there
+        is none), i.e. the equity it was sized on. Snapshots come every 60 s."""
+        snap = EquitySnapshotRow
+        mine = snap.account_id.is_not_distinct_from(TradeRow.account_id)
+        before = (sa.select(snap.equity).where(mine, snap.time <= TradeRow.open_time).order_by(snap.time.desc())
+                  .limit(1).correlate(TradeRow).scalar_subquery())
+        after = (sa.select(snap.equity).where(mine, snap.time > TradeRow.open_time).order_by(snap.time)
+                 .limit(1).correlate(TradeRow).scalar_subquery())
+        return sa.func.coalesce(before, after)
+
+    def bot_closed_pnl(self, since: datetime | None = None) -> list[tuple[datetime, float, float | None]]:
+        """(close time, net result, account equity when it opened) of the bot's closed live trades, oldest first:
+        the loss limits' input (net = profit + commission + swap; see risk.bot_result)."""
+        q = self._scope(sa.select(TradeRow.close_time, TradeRow.profit, TradeRow.commission, TradeRow.swap,
+                                  self._equity_at_open()).where(
             TradeRow.kind == "live", TradeRow.status == "closed", TradeRow.close_time.is_not(None)), TradeRow)
         if since is not None:
             q = q.where(TradeRow.close_time >= since)
         with self.session() as s:
             rows = s.execute(q.order_by(TradeRow.close_time)).all()
-        return [(t, (p or 0.0) + (c or 0.0) + (w or 0.0)) for t, p, c, w in rows]
+        return [(t, (p or 0.0) + (c or 0.0) + (w or 0.0), e) for t, p, c, w, e in rows]
+
+    def bot_open_equity(self) -> dict[int, float | None]:
+        """{position ticket: account equity when it opened} of the bot's open live trades."""
+        q = self._scope(sa.select(TradeRow.position_ticket, self._equity_at_open()).where(
+            TradeRow.kind == "live", TradeRow.status == "open"), TradeRow)
+        with self.session() as s:
+            return {ticket: e for ticket, e in s.execute(q).all()}
 
     def trades_frame(self, **filters: Any) -> pd.DataFrame:
         rows = self.trades(**filters)

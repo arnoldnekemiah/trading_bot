@@ -22,7 +22,7 @@ MODE_LABEL = {"off": "Off", "watch": "Watch", "approve": "Approve", "auto": "Aut
 MODE_HELP = {"off": "Nothing trades. Analysis and the calendar still work.",
              "watch": "Every closed candle is checked and paper-traded; no orders are sent.",
              "approve": "Every signal and AI idea asks you Yes/No here and in Telegram before an order is sent.",
-             "auto": "Signals are sent within the risk limits. With the AI scanner on (demo), its ideas trade too."}
+             "auto": "Signals are sent within the risk limits. With the AI scanner on, its ideas trade too."}
 
 
 def _api() -> Api:
@@ -176,11 +176,12 @@ def live() -> None:
         ui.kpi(c[1], f"Equity · {acc.get('currency', '')}".rstrip(" ·"), fmt.money(acc.get("equity")),
                help=f"Balance {fmt.money(acc.get('balance'))}. Lots are sized from the current equity.",
                chart=_equity_spark(api, _k(api)))
-        pnl, start_eq = today.get("pnl"), today.get("day_start_equity")
-        ui.kpi(c[2], "Today · bot trades", ui.signed(pnl),
-               delta=f"{pnl / start_eq * 100:+.2f}%" if pnl is not None and start_eq else None,
-               help="Closed bot trades today plus the floating result of its open positions. Account change today "
-                    f"(incl. manual trades and deposits): {fmt.money(today.get('account_change'))}")
+        pnl, pct = today.get("pnl"), today.get("pnl_pct")
+        ui.kpi(c[2], "Today · bot trades", ui.signed(pnl), delta=f"{pct:+.2f}%" if pct is not None else None,
+               help="Closed bot trades today plus the floating result of its open positions; the % counts each "
+                    "trade against the equity it was sized on, so deposits and manual trades do not move it. "
+                    "Account change today (incl. manual trades and deposits): "
+                    f"{fmt.money(today.get('account_change'))}")
         ui.kpi(c[3], "Open trades", f"{budget.get('open_trades', 0)} / {budget.get('max_open_trades') or '-'}")
         per_sym = today.get("trades_today") or {}
         ui.kpi(c[4], "Trades today", f"{sum(per_sym.values())} / {len(per_sym) or '-'}",
@@ -309,15 +310,18 @@ def _strategy_monitor(api: Api, state: dict) -> None:
 
 def _ai_panel(api: Api, state: dict, scan: dict | None) -> None:
     on = bool(state.get("ai_auto"))
+    trade_mode = (state.get("account") or {}).get("trade_mode")
     left, right = st.columns([2, 3])
     with left, ui.card("AI scanner"):
-        ui.badges([("ON" if on else "off", "violet" if on else "gray", ":material/psychology:"),
-                   ("demo account only", "gray")])
+        account = ([("demo account", "gray")] if trade_mode == "demo" else
+                   [("LIVE account · real money", "orange", ":material/warning:")] if trade_mode else [])
+        ui.badges([("ON" if on else "off", "violet" if on else "gray", ":material/psychology:"), *account])
         # an explicit button, not a toggle: the panel refreshes every 2 s and must never send a command by itself
         if st.button("Turn off" if on else "Turn on", key="ai_switch", type="secondary" if on else "primary",
                      icon=":material/power_settings_new:",
                      help="Every hour, 2 minutes past, the AI reads each open market's chart. In Auto it trades its "
-                          "best idea itself (demo only), in Approve it asks Yes/No. Off after every bot restart."):
+                          "best idea itself (on a live account too: real money), in Approve it asks Yes/No. Off "
+                          "after every bot restart."):
             _report(_call(api.post, "/ai-scanner", {"enabled": not on}))
         trades = _ai_trades_today(api, _k(api))
         closed = [t for t in trades if t.get("status") == "closed"]
@@ -452,22 +456,19 @@ def analytics() -> None:
            else "-")
 
     with st.container(border=True):
-        if kind == "live":
-            eq = _call(api.get, "/equity", start=start, end=end) or []
-            if eq:
-                df = pd.DataFrame(eq).sort_values("time")
-                st.plotly_chart(charts.equity_curve([fmt.local(t, False) for t in df["time"]], df["equity"].tolist(),
-                                                    "Equity", "account currency"), theme="streamlit")
+        # the bot's own trades only: deposits, withdrawals and manual trades are not in this curve
+        tr = pd.DataFrame(_call(api.get, "/trades", kind=kind, status="closed", start=start, end=end, symbol=sym,
+                                limit=20000) or [])
+        if len(tr):
+            tr = tr.sort_values("close_time")
+            x = [fmt.local(t, False) for t in tr["close_time"]]
+            if kind == "live":
+                net = tr.reindex(columns=["profit", "commission", "swap"]).fillna(0).sum(axis=1).cumsum()
+                fig = charts.equity_curve(x, net.round(2).tolist(), "Bot net result (its own trades)",
+                                          "account currency")
             else:
-                st.caption("No equity snapshots in this period.")
-        else:
-            tr = pd.DataFrame(_call(api.get, "/trades", kind="paper", status="closed", start=start, end=end,
-                                    symbol=sym) or [])
-            if len(tr):
-                tr = tr.sort_values("close_time")
-                st.plotly_chart(charts.equity_curve([fmt.local(t, False) for t in tr["close_time"]],
-                                                    tr["r_multiple"].cumsum().tolist(), "Cumulative R (paper)", "R"),
-                                theme="streamlit")
+                fig = charts.equity_curve(x, tr["r_multiple"].cumsum().tolist(), "Cumulative R (paper)", "R")
+            st.plotly_chart(fig, theme="streamlit")
 
     ui.card_title("Where the result comes from")
     groups = (("by_symbol", "Pair"), ("by_session", "Session"), ("by_weekday", "Weekday"), ("by_year", "Year"))

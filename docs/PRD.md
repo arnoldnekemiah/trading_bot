@@ -156,8 +156,12 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   pairs keep trading.
 - FR-10 Any breached limit blocks new orders and can force Off. The daily-loss and drawdown limits measure only the
   bot's own trades (closed live trades plus the floating result of its open positions; drawdown from the peak of
-  their cumulative result since `drawdown_peak_since`), relative to equity: manual trades, deposits, withdrawals and
-  demo resets never lock the bot (owner decision 2026-10-28). Equity still sizes every trade.
+  their result since `drawdown_peak_since`): manual trades, deposits, withdrawals and demo resets never lock the bot
+  (owner decision 2026-10-28). Each trade counts in % of the account equity when it opened (the last 60 s equity
+  snapshot before its entry) and the %s compound, so a later change of balance or a switch to a smaller account does
+  not inflate them either (owner decision 2026-10-31, after 118 USD lost on the 10,000 USD demo read as a 54%
+  drawdown on the ~100 USD demo). Equity still sizes every trade. The dashboard's live result curve and the
+  performance PDF show the bot's own net result, not the account equity.
 
 **Order manager**
 
@@ -260,12 +264,12 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 
 **More trades on the demo (owner decision 2026-10-28: "the perfect trade may never come")**
 
-- FR-36 AI scanner: the owner switches it on with Telegram `/ai on` (`AI_AUTO`; off at every boot, audited; refused
-  on a non-demo account). Every `AI_SCAN_MINUTES` (default 60, 2 min after the hour) the Telegram service analyses
+- FR-36 AI scanner: the owner switches it on with Telegram `/ai on` (`AI_AUTO`; off at every boot, audited; a demo
+  or a live account since 2026-10-31, owner decision: the bot reaches a live account only with `ALLOW_LIVE=true`). Every `AI_SCAN_MINUTES` (default 60, 2 min after the hour) the Telegram service analyses
   each watchlist instrument whose market is open in London/New York hours (crypto 07:00-21:00 UTC) and asks the
   model (chart image + numbers) for its single best trade, graded strong/moderate/weak; the idea is checked like
-  FR-33 (one retry with the failed check). Auto on a demo account: `AI_TRADE auto=true`, which the bot accepts only
-  with the scanner on, mode Auto and a demo account, then trades with the normal risk check, sizing, SL/TP and the
+  FR-33 (one retry with the failed check). Auto: `AI_TRADE auto=true`, which the bot accepts only with the scanner
+  on and mode Auto, then trades with the normal risk check, sizing, SL/TP and the
   8 h time exit. Approve: the idea comes with Yes/No (expires after 15 min); Yes sends `AI_TRADE` as the owner.
   Skipped without a model call: a bot position open on it, a trade on it today, all open-trade slots used, a
   high-impact event on its currencies within 2 h ahead (or just released), spread above its cap, an idea on it

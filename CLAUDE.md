@@ -8,9 +8,12 @@ Product spec and workplan: `docs/PRD.md` (FR-x / NFR-x ids). Setup state and run
 - Every order must carry SL and TP. Position sizing goes through `bot/risk.py` only.
 - The bot boots in Off. Never add code that starts trading without an owner mode change.
 - AI chart ideas (FR-33, strategy `ai_chart`) and rule setups taken from an analysis (FR-32) trade only after
-  the owner's Confirm (`AI_TRADE` / `EXECUTE_SETUP`). The one exception, chosen by the owner on 2026-10-28: the AI
-  scanner (FR-36) trades by itself only on a demo account, in Auto, after the owner's `/ai on` (`AI_AUTO`, off at
-  every boot). Never widen that (no live account, no other mode, no switching it on in code).
+  the owner's Confirm (`AI_TRADE` / `EXECUTE_SETUP`). The one exception, chosen by the owner on 2026-10-28 and
+  extended to live accounts on 2026-10-31: the AI scanner (FR-36) trades by itself only in Auto, after the owner's
+  `/ai on` (`AI_AUTO`, off at every boot), on a demo account or a live one the bot may trade (`ALLOW_LIVE=true`).
+  Never widen that further (no other mode, no switching it on in code, no bypass of the `ALLOW_LIVE` guard).
+- Loss limits count only the bot's own trades, each in % of the equity it was sized on (`bot/risk.py` `bot_result`):
+  deposits, withdrawals, manual trades and account switches must never trip them.
 - Never print or commit `.env` secret values (report keys as set/empty only). Risk limits in `config/risk.yaml` are set by the owner, not by Claude.
 
 ## Architecture rules

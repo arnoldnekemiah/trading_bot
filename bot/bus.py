@@ -46,6 +46,7 @@ APPROVALS_INDEX = "bot:approvals"
 CMD_CHANNEL = "bot:commands"
 ACK_CHANNEL = "bot:acks"
 EVENT_CHANNEL = "bot:events"
+TELEGRAM_BOT_KEY = "telegram:bot_username"  # one Telegram bot for every account: not namespaced
 
 
 class CommandType(StrEnum):
@@ -61,7 +62,7 @@ class CommandType(StrEnum):
     ANALYZE = "analyze"  # args: symbol -> Ack.data: trend, levels, sessions, news, every strategy's verdict
     EXECUTE_SETUP = "execute_setup"  # args: symbol, strategy: owner-confirmed rule setup, traded if it still signals
     AI_TRADE = "ai_trade"  # args: symbol, side, sl, tp, reasoning[, auto]: an AI chart idea the owner confirmed,
-    # or (auto=true) one the AI scanner trades by itself: demo account, Auto, scanner switched on (FR-36)
+    # or (auto=true) one the AI scanner trades by itself: Auto, scanner switched on, demo or live account (FR-36)
     AI_AUTO = "ai_auto"  # args: enabled: the owner switches the AI scanner on/off (off at every boot)
     AI_PAPER = "ai_paper"  # args: symbol, side, sl, tp, reasoning, why: an AI idea not traded, tracked as paper
     PING = "ping"
@@ -197,6 +198,14 @@ class Bus:
     def read_ai_scan(self) -> dict | None:
         raw = self.r.get(self.ai_scan_key)
         return json.loads(raw) if raw else None
+
+    def write_telegram_bot(self, username: str) -> None:
+        """The Telegram bot's @username, as Telegram told the Telegram service at its start: the API builds the
+        t.me link (and its QR code) that connects a client's Telegram without TELEGRAM_BOT_USERNAME."""
+        self.r.set(TELEGRAM_BOT_KEY, username)
+
+    def read_telegram_bot(self) -> str | None:
+        return self.r.get(TELEGRAM_BOT_KEY) or None
 
     # ------------------------------------------------------------------ switches (FR: per-strategy/symbol)
 

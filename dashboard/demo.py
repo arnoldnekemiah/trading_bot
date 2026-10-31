@@ -90,8 +90,8 @@ def demo_state(now: datetime = FIXED_NOW, ai_auto: bool = True) -> dict:
         "ts": time.time(), "mode": "auto", "connected": True, "bridge": "mt5linux", "ai_auto": ai_auto,
         "account": {"login": 10012345, "server": "Exness-MT5Trial9", "currency": "USD", "balance": 10_437.66,
                     "equity": 10_441.20, "margin_free": 10_110.0, "trade_mode": "demo", "leverage": 200},
-        "today": {"day_start_equity": 10_361.26, "pnl": 79.94, "account_change": 79.94, "bot_drawdown": 0.0,
-                  "daily_loss_pct": 0.0, "drawdown_pct": 0.0,
+        "today": {"day_start_equity": 10_361.26, "pnl": 79.94, "pnl_pct": 0.77, "account_change": 79.94,
+                  "bot_drawdown": 0.0, "daily_loss_pct": 0.0, "drawdown_pct": 0.0,
                   "trades_today": {"USDJPY": 1, "GBPUSD": 1, "XAUUSD": 0, "EURUSD": 0, "BTCUSD": 0}},
         "risk_budget": {"daily_loss_used": 0.12, "drawdown_used": 0.04, "open_trades": 1, "max_open_trades": 4},
         "positions": [{"ticket": 9005, "symbol": "GBPUSD", "side": "buy", "volume": 0.05, "price_open": 1.32871,
@@ -198,7 +198,7 @@ class DemoApi:
                     "telegram_bot": None, "access_until": None, "risk_ceiling_pct": 1.0}
         return {"name": "ann@example.com", "role": "client", "user_id": 1,
                 "accounts": [a for a in accts if a["user_id"] == 1], "telegram_linked": not self.empty,
-                "telegram_bot": "NeketraderBot", "access_until": _iso(self.now + timedelta(days=60)),
+                "telegram_bot": "neketrader_bot", "access_until": _iso(self.now + timedelta(days=60)),
                 "risk_ceiling_pct": 1.0}
 
     def get(self, path: str, **params: Any) -> Any:  # noqa: C901 - one switch over the API paths
@@ -312,8 +312,8 @@ class DemoApi:
             email = (json or {}).get("email") or "cy@example.com"
             return {**demo_users(self.now)[2], "email": email, "invite_url": "https://bot.example.com/?invite=i_demo"}
         if path == "/me/telegram-code":
-            return {"code": "t_demo123", "expires_at": _iso(self.now + timedelta(minutes=30)),
-                    "link": "https://t.me/NeketraderBot?start=t_demo123"}
+            return {"code": "t_demo123", "expires_at": _iso(self.now + timedelta(minutes=30)), "bot": "neketrader_bot",
+                    "link": "https://t.me/neketrader_bot?start=t_demo123", "qr_svg": DEMO_QR}
         return {"ok": True, "message": f"demo: {path} not sent anywhere", "data": {}}
 
     def patch(self, path: str, json: dict | None = None) -> Any:

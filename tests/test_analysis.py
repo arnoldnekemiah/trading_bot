@@ -213,7 +213,7 @@ def test_ai_ideas_never_trade_by_themselves(env):
 # --------------------------------------------------------------------------- AI scanner switch (FR-36)
 
 
-def test_ai_scanner_is_off_at_boot_audited_and_demo_only(env):
+def test_ai_scanner_is_off_at_boot_audited_and_works_on_a_live_account(env):
     eng = env.engine
     eng.publish_state(force=True)
     assert eng.ai_auto is False and env.bus.read_state()["ai_auto"] is False
@@ -221,15 +221,41 @@ def test_ai_scanner_is_off_at_boot_audited_and_demo_only(env):
     eng.publish_state(force=True)
     assert env.bus.read_state()["ai_auto"] is True
     (row,) = env.repo.audit_log(action="ai_auto")
-    assert row.details == {"from": False, "to": True, "mode": "off"}
+    assert row.details == {"from": False, "to": True, "mode": "off", "account": "demo"}
     assert eng.handle_command(cmd("ai_auto", enabled=False)).ok and not eng.ai_auto
+    # owner decision 2026-10-31: a live account too (the bot reaches one only with ALLOW_LIVE=true)
     env.broker.trade_mode = AccountTradeMode.REAL
     env.client.account_info()
-    refused = eng.handle_command(cmd("ai_auto", enabled=True))
-    assert not refused.ok and "only on a demo account" in refused.message and not eng.ai_auto
+    on = eng.handle_command(cmd("ai_auto", enabled=True))
+    assert on.ok and eng.ai_auto and "LIVE account: real money" in on.message
+    assert env.repo.audit_log(action="ai_auto")[0].details["account"] == "LIVE"
 
 
-def test_ai_trade_by_itself_needs_the_scanner_auto_and_demo(env):
+def test_ai_scanner_needs_the_account(env):
+    env.engine.client.account = None
+    refused = env.engine.handle_command(cmd("ai_auto", enabled=True))
+    assert not refused.ok and "MT5 is not connected" in refused.message and not env.engine.ai_auto
+
+
+def test_ai_trade_by_itself_on_a_live_account(env):
+    eng = env.engine
+    env.complete_risk()
+    env.broker.trade_mode = AccountTradeMode.REAL
+    env.client.account_info()
+    sl, tp = _ai_levels(env)
+    eng.handle_command(cmd("set_mode", mode="auto"))
+    eng.handle_command(cmd("ai_auto", enabled=True))
+    idea = dict(symbol="EURUSD", side="buy", sl=sl, tp=tp, reasoning="[strong] x", auto=True)
+    refused = eng.handle_command(cmd("ai_trade", **idea))  # the live guard still holds without ALLOW_LIVE
+    assert not refused.ok and "ALLOW_LIVE" in refused.message and env.broker.sent == []
+    env.client.allow_live = True  # the owner's ALLOW_LIVE=true
+    ack = eng.handle_command(cmd("ai_trade", **idea))
+    assert ack.ok, ack.message
+    (sig,) = [s for s in env.repo.signals() if s.strategy == AI_STRATEGY and s.status == "filled"]
+    assert "traded by the AI scanner (LIVE, Auto)" in sig.reason
+
+
+def test_ai_trade_by_itself_needs_the_scanner_and_auto(env):
     eng = env.engine
     env.complete_risk()
     sl, tp = _ai_levels(env)

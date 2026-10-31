@@ -1,5 +1,5 @@
-"""AI scanner (FR-36): hourly AI read of each open market; trades by itself only on a demo account in Auto with the
-scanner on, asks Yes/No in Approve; skips (no AI call) whatever the bot would refuse anyway."""
+"""AI scanner (FR-36): hourly AI read of each open market; trades by itself in Auto with the scanner on (demo or live
+account), asks Yes/No in Approve; skips (no AI call) whatever the bot would refuse anyway."""
 
 import asyncio
 import json
@@ -185,8 +185,16 @@ def test_ideas_expire_and_no_skips():
     assert run(sc.resolve(second, True, "owner")).startswith("This idea expired") and sent == []
 
 
-def test_live_account_in_auto_still_asks():
+def test_live_account_in_auto_trades_by_itself_too():
+    """Owner decision 2026-10-31: the scanner trades a live account like a demo one (Auto, /ai on)."""
     sc, sent, notes, _ = scanner(LLM(json.dumps(GOOD)), state(account={"trade_mode": "real"}))
+    assert run(sc.scan(NOW))["XAUUSD"].startswith("traded")
+    (cmd,) = sent
+    assert cmd.type is CommandType.AI_TRADE and cmd.args["auto"] is True
+
+
+def test_live_account_in_approve_asks():
+    sc, sent, notes, _ = scanner(LLM(json.dumps(GOOD)), state(mode="approve", account={"trade_mode": "real"}))
     assert run(sc.scan(NOW))["XAUUSD"] == "sent for Yes/No" and sent == []
 
 

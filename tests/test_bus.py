@@ -44,3 +44,10 @@ def test_events_are_kept_in_a_stream_for_consumers_that_were_away():
     assert bus.late_ack(cmd.id).message == "pong"
     assert bus.send_command(cmd, timeout=0.05).ok  # a timed-out wait still finds the stored answer
     assert bus.late_ack("unknown") is None
+
+
+def test_the_telegram_bot_name_is_shared_by_every_account():
+    owner = Bus(fakeredis.FakeRedis(decode_responses=True))
+    assert owner.read_telegram_bot() is None
+    owner.write_telegram_bot("neketrader_bot")
+    assert owner.for_account(2).read_telegram_bot() == "neketrader_bot" == owner.central().read_telegram_bot()

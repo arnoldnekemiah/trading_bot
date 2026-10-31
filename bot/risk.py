@@ -48,9 +48,10 @@ class RiskDecision:
 
 @dataclass
 class AccountState:
-    """What the limits see. The live bot sets bot_pnl_today / bot_drawdown: the loss limits then measure only the
-    bot's OWN trades, so manual trades, deposits, withdrawals and demo resets never lock it (the owner's choice).
-    Without them (the backtester, where every trade is the bot's) they fall back to the account's equity."""
+    """What the limits see. The live bot sets bot_day_pct / bot_drawdown_pct: the loss limits then measure only the
+    bot's OWN trades, each as a % of the account it was sized on, so manual trades, deposits, withdrawals, demo resets
+    and a switch to a smaller or bigger account never lock it (the owner's choice). Without them (the backtester,
+    where every trade is the bot's) they fall back to the account's equity."""
 
     equity: float
     day_start_equity: float
@@ -60,23 +61,65 @@ class AccountState:
     trades_today: dict[str, int] = field(default_factory=dict)
     bot_pnl_today: float | None = None  # the bot's net result today: trades closed today + floating on its positions
     bot_drawdown: float | None = None  # money below the peak of the bot's cumulative net result (incl. floating)
+    bot_day_pct: float | None = None  # bot_pnl_today in % (BotResult.day_pct)
+    bot_drawdown_pct: float | None = None  # the bot's drawdown in % (BotResult.drawdown_pct)
     open_positions: list[tuple[str, str]] = field(default_factory=list)  # (symbol, side) of the bot's open trades
 
     @property
     def daily_loss_pct(self) -> float:
-        base = self.day_start_equity or self.equity
-        if not base:
+        if self.bot_day_pct is not None:
+            return max(0.0, -self.bot_day_pct)
+        if not self.day_start_equity:
             return 0.0
-        if self.bot_pnl_today is not None:
-            return max(0.0, -self.bot_pnl_today / base * 100)
         return max(0.0, (self.day_start_equity - self.equity) / self.day_start_equity * 100)
 
     @property
     def drawdown_pct(self) -> float:
-        if self.bot_drawdown is not None:  # relative to where equity would be without the bot's drawdown
-            base = self.equity + self.bot_drawdown
-            return max(0.0, self.bot_drawdown / base * 100) if base > 0 else 0.0
+        if self.bot_drawdown_pct is not None:
+            return self.bot_drawdown_pct
         return max(0.0, (self.peak_equity - self.equity) / self.peak_equity * 100) if self.peak_equity else 0.0
+
+
+@dataclass(frozen=True)
+class BotResult:
+    """The bot's own trades, in money and in %. Each trade counts as a % of the account equity when it opened (the
+    equity it was sized on) and the %s compound, like a fund's time-weighted return: deposits, withdrawals, manual
+    trades and a later switch to a smaller or bigger account change none of the %s."""
+
+    pnl_today: float  # money: trades closed today + floating on the open ones
+    drawdown: float  # money below the peak of the cumulative net result
+    day_pct: float  # today's result in %
+    drawdown_pct: float  # % below the peak of the compounded result
+
+
+def bot_result(closed: list[tuple[datetime, float, float | None]], open_: list[tuple[float, float | None]],
+               equity: float, day: datetime, peak_since: datetime | None = None) -> BotResult:
+    """closed: (close time, net, account equity at entry) oldest first; open_: (floating net, equity at entry).
+    A trade without a known entry equity counts against the current `equity`. Trades before `peak_since` count
+    only for today's result."""
+    def ret(net: float, base: float | None) -> float:
+        b = base if base and base > 0 else equity
+        return net / b if b > 0 else 0.0
+
+    floating = sum(n for n, _ in open_)
+    floating_r = sum(ret(n, b) for n, b in open_)
+    pnl_today = cum = peak = 0.0
+    day_idx = idx = peak_idx = 1.0
+    for t, net, base in closed:
+        r = ret(net, base)
+        if t >= day:
+            pnl_today += net
+            day_idx *= 1 + r
+        if peak_since is not None and t < peak_since:
+            continue
+        cum += net
+        peak = max(peak, cum)
+        idx = max(0.0, idx * (1 + r))
+        peak_idx = max(peak_idx, idx)
+    now_idx = max(0.0, idx * (1 + floating_r))
+    return BotResult(round(pnl_today + floating, 2), round(max(0.0, peak - (cum + floating)), 2),
+                     round((day_idx * (1 + floating_r) - 1) * 100, 4),
+                     round(max(0.0, (peak_idx - now_idx) / peak_idx * 100), 4))
 
 
 class NewsCalendar(Protocol):

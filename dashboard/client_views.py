@@ -72,13 +72,23 @@ def _telegram(api, me: dict) -> None:
     with ui.card("Telegram"):
         linked = me.get("telegram_linked")
         ui.badges([("linked" if linked else "not linked", "green" if linked else "gray", ":material/send:")])
-        st.caption("Alerts, trades and Yes/No approvals for your accounts, in Telegram.")
-        if st.button("Get a link code", key="tg_code", icon=":material/qr_code:"):
+        bot = me.get("telegram_bot")
+        st.caption("Alerts, trades and Yes/No approvals for your accounts, in Telegram"
+                   + (f" (bot @{bot})." if bot else "."))
+        # the button's key must differ from "tg_code": Streamlit refuses writes to a widget's own state key
+        if st.button("Get a link code", key="tg_code_btn", icon=":material/qr_code:"):
             st.session_state["tg_code"] = _call(api.post, "/me/telegram-code")
         if code := st.session_state.get("tg_code"):
             if code.get("link"):
+                if code.get("qr_svg"):
+                    st.image(code["qr_svg"], width=200)
+                    st.caption("Scan it with your phone's camera: Telegram opens the bot, then tap Start.")
                 st.link_button("Open the bot in Telegram", code["link"], icon=":material/open_in_new:")
-            st.markdown("Or send this message to the bot (valid 30 minutes):")
+                st.markdown("Or send this message to the bot (valid 30 minutes):")
+            else:
+                st.warning("The bot's Telegram name is not known yet (the owner's Telegram service is not running "
+                           "or TELEGRAM_BOT_USERNAME is not set): ask the owner for the bot's @name, then send it "
+                           "this message (valid 30 minutes):", icon=":material/warning:")
             st.code(f"/start {code['code']}", language=None)
         if linked and st.button("Unlink Telegram", key="tg_unlink", type="tertiary", icon=":material/link_off:"):
             st.session_state.pop("tg_code", None)

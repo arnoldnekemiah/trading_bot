@@ -1,8 +1,9 @@
 """Engine mixin: AI chart ideas (FR-33) and the AI scanner switch (FR-36).
 
 An AI idea trades only after the owner's Confirm (AI_TRADE), or by itself when the owner switched the scanner on
-(/ai on, AI_AUTO, off at every boot) on a demo account in Auto. Ideas it does not trade become paper trades
-(AI_PAPER). Every trade goes through the engine's normal risk check, sizing and SL/TP. Part of bot.engine.Engine.
+(/ai on, AI_AUTO, off at every boot) in Auto, on a demo account or a live one (owner decision 2026-10-31; the bot
+connects to a live account only with ALLOW_LIVE=true). Ideas it does not trade become paper trades (AI_PAPER).
+Every trade goes through the engine's normal risk check, sizing and SL/TP. Part of bot.engine.Engine.
 """
 
 from __future__ import annotations
@@ -22,40 +23,47 @@ from bot.strategies.structure import exit_time
 
 
 class AiMixin:
-    def _demo(self) -> bool:
+    def _account_kind(self) -> str | None:
+        """'demo' or 'LIVE' (real money: contest and real accounts), None while the account is unknown."""
         acc = self.client.account
-        return acc is not None and acc.trade_mode is AccountTradeMode.DEMO
+        if acc is None:
+            return None
+        return "demo" if acc.trade_mode is AccountTradeMode.DEMO else "LIVE"
 
     def set_ai_auto(self, enabled: bool, actor: str, source: str) -> tuple[bool, str]:
-        """AI_AUTO: the owner switches the AI scanner on or off (FR-36). On a demo account in Auto its ideas trade
-        by themselves; in Approve (or on a live account) they come as Yes/No. Never on outside a demo account."""
-        if enabled and not self._demo():
-            return False, "the AI scanner trades by itself only on a demo account; this one is not (or MT5 is down)"
+        """AI_AUTO: the owner switches the AI scanner on or off (FR-36). In Auto its ideas trade by themselves, on a
+        demo or a live account; in Approve they come as Yes/No."""
+        kind = self._account_kind()
+        if enabled and kind is None:
+            return False, "the AI scanner needs the MT5 account: MT5 is not connected"
         was, self.ai_auto = self.ai_auto, enabled
-        self.repo.audit(actor, source, "ai_auto", {"from": was, "to": enabled, "mode": self.modes.mode.value})
+        self.repo.audit(actor, source, "ai_auto", {"from": was, "to": enabled, "mode": self.modes.mode.value,
+                                                   "account": kind})
         try:
             self.bus.remember_owner_choice(ai_auto=enabled)
         except Exception as e:
             logger.error("could not remember the AI scanner choice: {}", e)
-        what = ("on: every hour it reads each open market's chart; in Auto it trades its best idea itself (demo), "
-                "in Approve it asks Yes/No") if enabled else "off: AI ideas only when you ask, and only with Confirm"
+        money = " - LIVE account: real money" if kind == "LIVE" else ""
+        what = (f"on: every hour it reads each open market's chart; in Auto it trades its best idea itself ({kind} "
+                f"account), in Approve it asks Yes/No{money}") if enabled else \
+            "off: AI ideas only when you ask, and only with Confirm"
         self.bus.publish_event(EventType.ALERT, {"title": f"AI scanner {'ON' if enabled else 'OFF'}",
                                                  "message": f"{what} (by {actor})"})
         return True, f"AI scanner {what}"
 
     def ai_trade(self, a: dict, actor: str) -> tuple[bool, str]:
         """AI_TRADE: an AI chart idea the owner confirmed, or (auto=true) one the AI scanner trades by itself, which
-        needs the scanner on, mode Auto and a demo account. Checked again here (sides, 0.5-4 ATR stop, RR), then
-        the normal risk check and sizing; closes after AI_MAX_HOLD_MINUTES and before the daily rollover."""
+        needs the scanner on and mode Auto (demo or live account). Checked again here (sides, 0.5-4 ATR stop, RR),
+        then the normal risk check and sizing; closes after AI_MAX_HOLD_MINUTES and before the daily rollover."""
         symbol = str(a.get("symbol", "")).upper().replace("/", "").strip()
         if not self.client.connected:
             return False, "MT5 not connected"
         if not self.modes.places_orders:
             return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
         auto = bool(a.get("auto"))
-        if auto and not (self.ai_auto and self.modes.mode is Mode.AUTO and self._demo()):
-            return False, ("AI idea not traded by itself: that needs the AI scanner on (/ai on), mode Auto and a "
-                           "demo account; it needs your Yes otherwise")
+        if auto and not (self.ai_auto and self.modes.mode is Mode.AUTO):
+            return False, ("AI idea not traded by itself: that needs the AI scanner on (/ai on) and mode Auto; it "
+                           "needs your Yes otherwise")
         if auto:
             n_ai = sum(1 for p in self.client.positions({AI_MAGIC}) if p.magic == AI_MAGIC)
             if n_ai >= AI_MAX_OPEN:
@@ -77,7 +85,7 @@ class AiMixin:
         if until - now < timedelta(minutes=60):
             return False, ("AI idea refused: less than an hour before the daily rollover "
                            f"({self.risk_cfg.rollover_utc} UTC)")
-        how = "traded by the AI scanner (demo, Auto)" if auto else f"confirmed by {actor}"
+        how = f"traded by the AI scanner ({self._account_kind()}, Auto)" if auto else f"confirmed by {actor}"
         why = f"AI chart idea (untested), {how}: {str(a.get('reasoning', ''))[:300]}"
         sig = Signal(AI_STRATEGY, symbol, side, spec.round_price(entry), spec.round_price(sl), spec.round_price(tp),
                      why, now, until, 0, timeframe="H1", created_at=tick.time)

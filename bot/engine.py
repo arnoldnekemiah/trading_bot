@@ -56,9 +56,11 @@ from bot.reconciler import Reconciler
 from bot.reporting.charts import chart_from_bars
 from bot.risk import (
     AccountState,
+    BotResult,
     NewsCalendar,
     Verdict,
     account_breach,
+    bot_result,
     check_entry,
     entry_guards,
     spread_points,
@@ -126,7 +128,8 @@ class Engine(AnalysisMixin, AiMixin):
         self._day: object = None
         self._day_start_equity = 0.0
         self._peak_equity = 0.0
-        self._pnl_cache: tuple[float, datetime | None, list] | None = None  # (wall time, since, closed bot trades)
+        # (wall time, since, closed bot trades, {ticket: equity at entry} of the open ones)
+        self._pnl_cache: tuple[float, datetime | None, list, dict] | None = None
         self._login: int | None = None
         self._stop = False
         self.session_start = datetime.now(UTC)
@@ -534,32 +537,27 @@ class Engine(AnalysisMixin, AiMixin):
         syms = set(self.enabled_symbols()) | ({extra_symbol} if extra_symbol else set())
         counts = self.repo.count_trades_by_symbol(start, ("live",))
         today = {s: counts.get(s, 0) for s in syms}
-        pnl_today, drawdown = self.bot_pnl(now, positions)
+        bot = self.bot_pnl(now, positions)
         return AccountState(equity=acc.equity, day_start_equity=self._day_start_equity or acc.equity,
                             peak_equity=self._peak_equity or acc.equity, open_total=len(positions),
-                            open_by_symbol=by_sym, trades_today=today, bot_pnl_today=pnl_today,
-                            bot_drawdown=drawdown, open_positions=[(p.symbol, p.side.value) for p in positions])
+                            open_by_symbol=by_sym, trades_today=today, bot_pnl_today=bot.pnl_today,
+                            bot_drawdown=bot.drawdown, bot_day_pct=bot.day_pct, bot_drawdown_pct=bot.drawdown_pct,
+                            open_positions=[(p.symbol, p.side.value) for p in positions])
 
-    def bot_pnl(self, now: datetime, positions: list[Position]) -> tuple[float, float]:
-        """(today's net result, drawdown in money) of the bot's OWN trades: closed live trades plus the floating
-        result of its open positions. Manual trades, deposits and demo resets are not in it, so they never trip
-        the loss limits. The drawdown counts from drawdown_peak_since (the risk config) when it is set."""
+    def bot_pnl(self, now: datetime, positions: list[Position]) -> BotResult:
+        """Today's result and the drawdown of the bot's OWN trades: closed live trades plus the floating result of
+        its open positions, each in % of the equity it was sized on. Manual trades, deposits, withdrawals and
+        account switches are not in it, so they never trip the loss limits. The drawdown counts from
+        drawdown_peak_since (the risk config) when it is set."""
         day = datetime(now.year, now.month, now.day, tzinfo=UTC)
         peak_since = self.risk_cfg.drawdown_peak_since_dt
         since = None if peak_since is None else min(day, peak_since)
         w = self.wall()
         if self._pnl_cache is None or w - self._pnl_cache[0] > 5 or self._pnl_cache[1] != since:
-            self._pnl_cache = (w, since, self.repo.bot_closed_pnl(since))
-        rows = self._pnl_cache[2]
-        floating = sum(p.profit + p.swap for p in positions)
-        pnl_today = sum(net for t, net in rows if t >= day) + floating
-        cum = peak = 0.0
-        for t, net in rows:
-            if peak_since is not None and t < peak_since:
-                continue
-            cum += net
-            peak = max(peak, cum)
-        return round(pnl_today, 2), round(max(0.0, peak - (cum + floating)), 2)
+            self._pnl_cache = (w, since, self.repo.bot_closed_pnl(since), self.repo.bot_open_equity())
+        _, _, closed, at_entry = self._pnl_cache
+        floating = [(p.profit + p.swap, at_entry.get(p.ticket)) for p in positions]
+        return bot_result(closed, floating, self.client.account.equity, day, peak_since)
 
     def check_limits(self) -> None:
         if not self.modes.places_orders:
@@ -1165,7 +1163,8 @@ class Engine(AnalysisMixin, AiMixin):
                                    "tp": p.tp, "profit": p.profit, "magic": p.magic, "ours": p.magic in self.magics,
                                    "time": p.time.isoformat()} for p in positions],
                     "today": {"day_start_equity": st.day_start_equity,
-                              "pnl": st.bot_pnl_today, "account_change": round(acc.equity - st.day_start_equity, 2),
+                              "pnl": st.bot_pnl_today, "pnl_pct": st.bot_day_pct,
+                              "account_change": round(acc.equity - st.day_start_equity, 2),
                               "bot_drawdown": st.bot_drawdown,
                               "daily_loss_pct": round(st.daily_loss_pct, 3), "drawdown_pct": round(st.drawdown_pct, 3),
                               "peak_equity": st.peak_equity, "trades_today": st.trades_today},

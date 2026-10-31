@@ -315,8 +315,8 @@ and a target at the next level, and grade it strong, moderate or weak. On a demo
 mixed or quiet chart is not a reason to hold back; pick the better side and grade it weak. Decline only when the \
 market is closed, the spread is above its cap, or high-impact news for the instrument is less than 60 minutes away. \
 Never promise an outcome.
-The AI scanner (/ai on, demo only) does this by itself every hour: in Auto it trades its idea, in Approve it asks \
-Yes/No. get_status shows whether it is on ("ai_auto").
+The AI scanner (/ai on, demo or live account) does this by itself every hour: in Auto it trades its idea, in \
+Approve it asks Yes/No. get_status shows whether it is on ("ai_auto").
 6. News: use get_calendar for "news", "calendar", "what's on today".
 7. Reply briefly in plain text for Telegram: no Markdown, no tables. Give times in UTC and Kampala."""
 
