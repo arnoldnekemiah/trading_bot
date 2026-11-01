@@ -90,7 +90,8 @@ def test_market_watch_strategy_monitor_ai_scan_and_profile():
 
     state = demo_state()
     cards = tables.market_watch(state, CAPS, ENABLED)
-    assert [c["symbol"] for c in cards] == ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "BTCUSD"]  # fixed order
+    assert [c["symbol"] for c in cards] == ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "BTCUSD", "ETHUSD"]  # fixed order
+    assert next(c for c in cards if c["symbol"] == "ETHUSD")["offered"] is None  # the administrator's own account
     gbp = next(c for c in cards if c["symbol"] == "GBPUSD")
     assert gbp["open"] and gbp["trades_today"] == 1 and gbp["cap"] == 18.0
     assert "Order blocks" in gbp["strategies"] and "Volume profile" in gbp["strategies"]

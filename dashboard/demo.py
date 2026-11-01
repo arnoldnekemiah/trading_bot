@@ -4,6 +4,7 @@ the network; actions only answer "demo"."""
 
 from __future__ import annotations
 
+import copy
 import math
 import time
 from datetime import UTC, datetime, timedelta
@@ -101,9 +102,11 @@ def demo_state(now: datetime = FIXED_NOW, ai_auto: bool = True) -> dict:
                    "BTCUSD": {"bid": 81282.95, "ask": 81289.35, "spread_pts": 640.0},
                    "EURUSD": {"bid": 1.11296, "ask": 1.11304, "spread_pts": 8.0},
                    "GBPUSD": {"bid": 1.32903, "ask": 1.32917, "spread_pts": 14.0},
-                   "USDJPY": {"bid": 157.877, "ask": 157.896, "spread_pts": 19.0}},
+                   "USDJPY": {"bid": 157.877, "ask": 157.896, "spread_pts": 19.0},
+                   "ETHUSD": {"bid": 3712.41, "ask": 3713.65, "spread_pts": 124.0}},
         "decisions": decisions, "enabled_symbols": sorted({s for v in ENABLED.values() for s in v}),
-        "watchlist": ["XAUUSD", "BTCUSD", "EURUSD", "GBPUSD", "USDJPY"], "calendar": cal,
+        "watchlist": ["XAUUSD", "BTCUSD", "EURUSD", "GBPUSD", "USDJPY", "ETHUSD", "LTCUSD", "XRPUSD"],
+        "instruments": {"offered": None, "ai": None}, "calendar": cal,
         "news_guard": {"enabled": True, "feed": True, "minutes_before": 30, "minutes_after": 30, "impact": ["high"]},
         "switches": {"quiet_range": False, "volume_profile:BTCUSD": False}, "risk_missing": [],
         "server_time": _iso(now), "broker_offset_s": 0, "connection_grace_s": 60, "connection_lost_for_s": None,
@@ -147,16 +150,35 @@ def demo_accounts(now: datetime = FIXED_NOW) -> list[dict]:
     base = {"broker": "exness", "node": "local", "allow_live": False, "close_on_suspend": False,
             "created_at": _iso(now - timedelta(days=20)), "heartbeat_age_s": 1.2, "currency": "USD",
             "trade_mode": "demo"}
+    offered = list(CLIENT_INSTRUMENTS)
     return [
         {**base, "id": 1, "label": "owner", "user_id": None, "user_email": None, "mt5_login": 413344907,
          "mt5_server": "Exness-MT5Trial9", "status": "active", "risk_pct": None, "password_on_file": False,
-         "online": True, "mode": "auto", "equity": 10_442.18},
-        {**base, "id": 2, "label": "Ann demo", "user_id": 1, "user_email": "ann@example.com", "mt5_login": 81234567,
-         "mt5_server": "Exness-MT5Trial8", "status": "active", "risk_pct": 0.5, "password_on_file": True,
-         "online": True, "mode": "approve", "equity": 5_120.40},
+         "online": True, "mode": "auto", "equity": 10_442.18, "ai_auto": True, "pnl_today": 79.94, "pnl_pct": 0.77,
+         "open_trades": 1, "pending_approvals": 0, "ai_symbols": None, "offered": None, "ai_pairs": None},
+        {**base, "id": 2, "label": "Ann live", "user_id": 1, "user_email": "ann@example.com", "mt5_login": 81234567,
+         "mt5_server": "Exness-MT5Real8", "status": "active", "risk_pct": 0.5, "password_on_file": True,
+         "online": True, "mode": "approve", "equity": 5_120.40, "trade_mode": "real", "allow_live": True,
+         "ai_auto": True, "pnl_today": -12.30, "pnl_pct": -0.24, "open_trades": 0, "pending_approvals": 1,
+         "ai_symbols": ["BTCUSD", "ETHUSD"], "offered": offered, "ai_pairs": ["BTCUSD", "ETHUSD"]},
         {**base, "id": 3, "label": "Bob demo", "user_id": 2, "user_email": "bob@example.com", "mt5_login": 81239999,
          "mt5_server": "Exness-MT5Trial9", "status": "pending", "risk_pct": None, "password_on_file": True,
-         "online": False, "heartbeat_age_s": None, "mode": "off", "equity": None}]
+         "online": False, "heartbeat_age_s": None, "mode": "off", "equity": None, "ai_auto": False,
+         "pnl_today": None, "pnl_pct": None, "open_trades": None, "pending_approvals": 0, "ai_symbols": None,
+         "offered": offered, "ai_pairs": offered}]
+
+
+CLIENT_INSTRUMENTS = ("XAUUSD", "BTCUSD", "ETHUSD")  # offered to clients in the demo
+
+
+def demo_instruments(offered: list[str] | None = None) -> dict:
+    offered = list(CLIENT_INSTRUMENTS) if offered is None else offered
+    strategies = {s: [n for n, syms in ENABLED.items() if s in syms] for s in
+                  ("XAUUSD", "BTCUSD", "EURUSD", "GBPUSD", "USDJPY", "ETHUSD", "LTCUSD", "XRPUSD")}
+    return {"version": 2, "risk_version": 10, "offered": offered,
+            "instruments": [{"symbol": s, "watched": True, "max_spread_points": CAPS.get(s),
+                             "strategies": strategies[s], "ai_auto": s in ("XAUUSD", "BTCUSD", "USDJPY"),
+                             "offered": s in offered} for s in strategies]}
 
 
 def demo_users(now: datetime = FIXED_NOW) -> list[dict]:
@@ -195,11 +217,18 @@ class DemoApi:
         accts = [] if self.empty else demo_accounts(self.now)
         if self.role == "admin":
             return {"name": "owner", "role": "admin", "user_id": None, "accounts": accts, "telegram_linked": True,
-                    "telegram_bot": None, "access_until": None, "risk_ceiling_pct": 1.0}
+                    "telegram_bot": None, "access_until": None, "risk_ceiling_pct": 1.0,
+                    "client_instruments": list(CLIENT_INSTRUMENTS), "mfa": True}
         return {"name": "ann@example.com", "role": "client", "user_id": 1,
                 "accounts": [a for a in accts if a["user_id"] == 1], "telegram_linked": not self.empty,
                 "telegram_bot": "neketrader_bot", "access_until": _iso(self.now + timedelta(days=60)),
-                "risk_ceiling_pct": 1.0}
+                "risk_ceiling_pct": 1.0, "client_instruments": [] if self.empty else list(CLIENT_INSTRUMENTS),
+                "mfa": True}
+
+    def scoped(self, account: int | None) -> DemoApi:
+        out = copy.copy(self)  # shares `posted`: tests see every call
+        out.account = account
+        return out
 
     def get(self, path: str, **params: Any) -> Any:  # noqa: C901 - one switch over the API paths
         now = self.now
@@ -209,8 +238,14 @@ class DemoApi:
             return [] if self.empty else demo_users(now)
         if path == "/admin/accounts":
             return [] if self.empty else demo_accounts(now)
+        if path == "/admin/instruments":
+            return demo_instruments([] if self.empty else None)
         if path == "/status":
             state = {} if self.empty else demo_state(now)
+            if state and self.role == "client":  # Ann's executor: limited to the client instruments
+                state["instruments"] = {"offered": list(CLIENT_INSTRUMENTS), "ai": ["BTCUSD", "ETHUSD"]}
+                for q in state["quotes"].values():
+                    q["max_spread"] = 300.0
             return {"online": not self.empty, "heartbeat_age_s": None if self.empty else 1.4, "heartbeat": None,
                     "state": state, "mode": "off" if self.empty else "auto",
                     "ai_scan": None if self.empty else {
@@ -311,6 +346,8 @@ class DemoApi:
         if path == "/admin/users" or path.endswith("/reinvite"):
             email = (json or {}).get("email") or "cy@example.com"
             return {**demo_users(self.now)[2], "email": email, "invite_url": "https://bot.example.com/?invite=i_demo"}
+        if path.startswith("/configs/"):  # a saved config: the next version
+            return {"name": path.split("/")[2], "version": 11, "reload": None}
         if path == "/me/telegram-code":
             return {"code": "t_demo123", "expires_at": _iso(self.now + timedelta(minutes=30)), "bot": "neketrader_bot",
                     "link": "https://t.me/neketrader_bot?start=t_demo123", "qr_svg": DEMO_QR}
@@ -318,6 +355,12 @@ class DemoApi:
 
     def patch(self, path: str, json: dict | None = None) -> Any:
         self.posted.append((path, json))
+        return {"ok": True}
+
+    def put(self, path: str, json: dict | None = None) -> Any:
+        self.posted.append((path, json))
+        if path == "/admin/instruments":
+            return {**demo_instruments((json or {}).get("symbols") or []), "warnings": []}
         return {"ok": True}
 
     def get_bytes(self, path: str, **params: Any) -> bytes:

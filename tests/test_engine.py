@@ -337,6 +337,40 @@ def test_spread_breach_forces_off_after_duration(env, monkeypatch):
     assert env.engine.modes.mode is Mode.OFF and "spread" in env.repo.mode_changes()[0].reason
 
 
+def test_spread_guard_ignores_closed_markets_and_pairs_that_are_not_activated(env, monkeypatch):
+    """31 Oct 2026: a client account fell back to Off 22 times on the stale spreads of closed EURUSD/GBPUSD."""
+    import bot.engine as engine_mod
+
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="approve"))
+    spec = env.client.spec("EURUSD")
+    real_tick = env.client.tick
+
+    def wide(sym):
+        t = real_tick(sym)
+        return type(t)(t.symbol, t.time, t.bid, round(t.bid + 100 * spec.point, 5)) if sym == "EURUSD" else t
+
+    def breach_window():
+        env.tick(minutes=0, wall_s=1)
+        env.tick(minutes=0, wall_s=130)
+
+    monkeypatch.setattr(env.client, "tick", wide)
+    monkeypatch.setattr(engine_mod, "forex_open", lambda now: False)  # the weekend: forex is closed
+    breach_window()
+    assert env.engine.modes.mode is Mode.APPROVE
+    monkeypatch.setattr(engine_mod, "forex_open", lambda now: True)
+    env.engine.offered = {"BTCUSD"}  # a client account: EURUSD is not offered to it
+    breach_window()
+    assert env.engine.modes.mode is Mode.APPROVE
+    env.engine.offered = None
+    env.bus.set_switch("quiet_range", "EURUSD", False)  # switched off: not activated
+    breach_window()
+    assert env.engine.modes.mode is Mode.APPROVE
+    env.bus.set_switch("quiet_range", "EURUSD", True)  # activated, market open: the guard still applies
+    breach_window()
+    assert env.engine.modes.mode is Mode.OFF and "EURUSD spread" in env.repo.mode_changes()[0].reason
+
+
 def test_restart_boots_off_and_reconciles(env, settings, risk_cfg_complete):
     env.complete_risk()
     env.engine.handle_command(cmd("set_mode", mode="auto"))

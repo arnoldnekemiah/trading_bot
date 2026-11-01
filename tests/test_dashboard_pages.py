@@ -4,8 +4,8 @@ the Neketrader look must never cost a working page (the Journal once crashed on 
 import pytest
 from streamlit.testing.v1 import AppTest
 
-PAGES = ["live", "analytics", "journal", "signals", "errors", "settings", "backtest_vs_live"]
-ADMIN_PAGES = ["admin_views.users", "admin_views.accounts"]
+PAGES = ["live", "analytics", "journal", "signals", "errors", "settings", "backtest_vs_live", "strategies"]
+ADMIN_PAGES = ["admin_views.overview", "admin_views.users", "admin_views.accounts", "admin_views.instruments"]
 CLIENT_PAGES = ["live", "analytics", "journal", "signals", "client_views.my_account"]
 
 
@@ -59,13 +59,40 @@ def test_client_gets_a_telegram_link_code():
     assert at.get("image") and any("Scan it with your phone" in c.value for c in at.caption)  # the QR code
 
 
-def test_live_trading_switch_needs_a_confirmation():
-    at = _run("admin_views.accounts")
-    at.selectbox(key="acct_pick").set_value(2).run()
+def test_accounts_are_changed_in_a_manage_dialog():
+    """Each account row has Edit: a pop-up with status, risk, live trading and AI pairs (2026-11-01)."""
+    def page() -> None:
+        import streamlit as st
+
+        from dashboard import admin_views, client
+        from dashboard.demo import DemoApi
+
+        if "api" not in st.session_state:
+            st.session_state["api"] = DemoApi()
+        client.Api.from_session = classmethod(lambda cls: st.session_state["api"])
+        st.session_state["token"], st.session_state["role"] = "demo", "admin"
+        admin_views.accounts()
+
+    at = AppTest.from_function(page, default_timeout=30)
+    at.run()
     assert not at.exception, [e.value for e in at.exception]
-    assert at.button(key="alive_2").label == "Allow live trading" and at.button(key="alive_2").disabled
-    at.checkbox(key="alive_sure_2").check().run()
-    assert not at.button(key="alive_2").disabled
+    assert {b.key for b in at.button} >= {"amanage_1", "amanage_2", "amanage_3"}
+    assert [c.key for c in at.checkbox] == ["live_def_unset"]  # no account controls until a dialog opens
+    at.button(key="amanage_3").click().run()  # Bob's demo: pending, live not allowed yet
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.button(key="aact_3").label == "Activate"
+    assert at.button(key="alive_3").label == "Allow live trading" and at.button(key="alive_3").disabled
+    at.checkbox(key="alive_sure_3").check().run()
+    assert not at.button(key="alive_3").disabled
+    at.button(key="alive_3").click().run()
+    api = at.session_state["api"]
+    assert ("/admin/accounts/3", {"allow_live": True}) in api.posted
+    assert "manage_account" not in at.session_state  # saved: the dialog closed
+    at.button(key="amanage_2").click().run()
+    at.multiselect(key="apairs_2").set_value(["ETHUSD"])
+    at.checkbox(key="aevery_2").uncheck().run()
+    at.button(key="apsave_2").click().run()
+    assert ("/admin/accounts/2", {"ai_symbols": ["ETHUSD"]}) in api.posted
 
 
 def test_clients_get_their_own_ai_scanner_but_not_the_owner_controls():
@@ -127,8 +154,7 @@ def test_live_shows_kpis_tabs_and_the_ai_switch():
     labels = [m.label for m in at.metric]
     assert {"Mode", "Equity · USD", "Today · bot trades", "Open trades", "Trades today"} <= set(labels)
     assert next(m for m in at.metric if m.label == "Mode").value == "AUTO"
-    assert at.tabs and [t.label for t in at.tabs][:5] == ["Positions", "Market watch", "Strategy monitor",
-                                                          "AI scanner", "Calendar"]
+    assert at.tabs and [t.label for t in at.tabs][:4] == ["Positions", "Market watch", "AI scanner", "Calendar"]
     assert at.button(key="ai_switch").label == "Turn off"  # the scanner is on in the demo state
 
 
@@ -206,3 +232,94 @@ def test_a_refused_session_returns_to_the_login_with_the_reason():
     at = AppTest.from_function(page, default_timeout=30)
     at.run()
     assert at.session_state["login_error"] == "your access is suspended" and "token" not in at.session_state
+
+
+
+# --------------------------------------------------------------------------- FR-39 / FR-40 pages
+
+
+def test_overview_shows_every_account_and_view_opens_it():
+    at = _run("admin_views.overview")
+    assert {m.label for m in at.metric} >= {"Accounts", "Bots online", "Live (real money)", "Waiting for a Yes/No"}
+    assert next(m for m in at.metric if m.label == "Live (real money)").value == "1"
+    assert {b.key for b in at.button} >= {"ov_1", "ov_2", "ov_3"}
+    at.button(key="ov_2").click().run()
+    assert at.session_state["goto"] == {"page": "live", "account": 2}
+
+
+def test_instruments_page_saves_the_client_list_and_spread_caps():
+    def page() -> None:
+        import streamlit as st
+
+        from dashboard import admin_views, client
+        from dashboard.demo import DemoApi
+
+        if "api" not in st.session_state:
+            st.session_state["api"] = DemoApi()
+        client.Api.from_session = classmethod(lambda cls: st.session_state["api"])
+        st.session_state["token"], st.session_state["role"] = "demo", "admin"
+        admin_views.instruments()
+
+    at = AppTest.from_function(page, default_timeout=30)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("LTCUSD" in w.value and "no spread cap" in w.value.lower() for w in at.warning)
+    at.multiselect(key="inst_offered").set_value(["BTCUSD", "ETHUSD"]).run()
+    at.button(key="inst_save").click().run()
+    api = at.session_state["api"]
+    assert ("/admin/instruments", {"symbols": ["BTCUSD", "ETHUSD"]}) in api.posted
+    at.number_input(key="cap_ETHUSD").set_value(250.0).run()
+    at.button(key="caps_save").click().run()
+    saved = [b for p, b in api.posted if p == "/configs/risk"]
+    assert saved and saved[0]["data"]["symbols"]["ETHUSD"]["max_spread_points"] == 250.0
+
+
+def test_client_settings_choose_ai_pairs_within_the_offered_list():
+    def page() -> None:
+        import streamlit as st
+
+        from dashboard import client, client_views
+        from dashboard.demo import DemoApi
+
+        if "api" not in st.session_state:
+            st.session_state["api"] = DemoApi(role="client")
+        client.Api.from_session = classmethod(lambda cls: st.session_state["api"])
+        st.session_state["token"], st.session_state["role"] = "demo", "client"
+        client_views.my_account()
+
+    at = AppTest.from_function(page, default_timeout=30)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert [t.label for t in at.tabs][:4] == ["Trading", "MT5 account", "Telegram", "Security"]
+    assert at.multiselect(key="cpairs_2").options == ["XAUUSD", "BTCUSD", "ETHUSD"]
+    at.multiselect(key="cpairs_2").set_value(["ETHUSD"]).run()
+    at.button(key="cpsave_2").click().run()
+    assert ("/accounts/2", {"ai_symbols": ["ETHUSD"]}) in at.session_state["api"].posted
+
+
+def test_strategies_page_is_the_administrators_own_bot():
+    at = _run("strategies")
+    assert at.title[0].value == "Strategies" and not at.exception
+
+
+def test_accounts_page_sets_the_default_risk_for_live_client_accounts():
+    def page() -> None:
+        import streamlit as st
+
+        from dashboard import admin_views, client
+        from dashboard.demo import DemoApi
+
+        if "api" not in st.session_state:
+            st.session_state["api"] = DemoApi()
+        client.Api.from_session = classmethod(lambda cls: st.session_state["api"])
+        st.session_state["token"], st.session_state["role"] = "demo", "admin"
+        admin_views.accounts()
+
+    at = AppTest.from_function(page, default_timeout=30)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    at.checkbox(key="live_def_unset").uncheck().run()
+    at.number_input(key="live_def_pct").set_value(0.25).run()
+    at.button(key="live_def_save").click().run()
+    saved = [b for p, b in at.session_state["api"].posted if p == "/configs/risk"]
+    assert saved and saved[0]["data"]["live_default_risk_pct"] == 0.25

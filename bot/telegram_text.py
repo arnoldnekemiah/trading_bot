@@ -201,6 +201,17 @@ def report_days(text: str, default: int = 7) -> int:
         return default
 
 
+# audit actors that are the administrator (shown as "Administrator"); the Telegram service adds OWNER_USERNAME
+ADMIN_ACTORS = {"owner"}
+
+
+def who(actor) -> str:
+    """An audit actor as people read it: the administrator's login (also via Telegram) becomes "Administrator"."""
+    a = str(actor or "")
+    base = a.split(":", 1)[1] if a.startswith("telegram:") else a
+    return "Administrator" if base in ADMIN_ACTORS else a
+
+
 def _px(v) -> str:
     return f"{v:.5f}".rstrip("0").rstrip(".") if isinstance(v, float) else str(v)
 
@@ -216,17 +227,17 @@ def format_event(ev: dict) -> tuple[str, list[tuple[str, str]] | None] | None:
                 f"Tap Yes within {mins} min (price is re-checked before sending).")
         return text, [("✅ Yes, trade", f"ap:{d['signal_id']}"), ("❌ No", f"rj:{d['signal_id']}")]
     if t == EventType.APPROVAL_RESOLVED:
-        return f"Approval {d['signal_id']}: {d['result']}" + (f" by {d['by']}" if d.get("by") else ""), None
+        return f"Approval {d['signal_id']}: {d['result']}" + (f" by {who(d['by'])}" if d.get("by") else ""), None
     if t == EventType.TRADE_OPENED:
         return (f"🟢 TRADE OPENED: {d['side'].upper()} {d['volume']} lots {d['symbol']} @ {_px(d['price'])}\n"
                 f"SL {_px(d['sl'])} | TP {_px(d['tp'])} | ticket {d['ticket']}\n"
-                f"Engine: {d.get('strategy', '?')}" + (f" | approved by {d['by']}" if d.get("by") else "")), None
+                f"Engine: {d.get('strategy', '?')}" + (f" | approved by {who(d['by'])}" if d.get("by") else "")), None
     if t == EventType.TRADE_CLOSED:
         net = (d.get("profit") or 0) + (d.get("commission") or 0) + (d.get("swap") or 0)
         return (f"{'✅' if net >= 0 else '🔴'} CLOSED {d['symbol']} {d['side']} by {d['close_reason']} @ "
                 f"{_px(d['close_price'])}: {net:+.2f} ({d.get('r_multiple', 0):+.2f}R)"), None
     if t == EventType.MODE_CHANGED:
-        return (f"⚙️ Mode {d['from']} → {d['to'].upper()} by {d['actor']} via {d['source']}: "
+        return (f"⚙️ Mode {d['from']} → {d['to'].upper()} by {who(d['actor'])} via {d['source']}: "
                 f"{d.get('reason') or ''}"), None
     if t == EventType.LIMIT_BREACH:
         return f"🛑 Fell back to OFF: {d['reason']}", None

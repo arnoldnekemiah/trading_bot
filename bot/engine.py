@@ -26,10 +26,11 @@ from loguru import logger
 from sqlalchemy import exc as sa_exc
 
 from bot import retcodes as rc
-from bot.adapters.base import AdapterError
+from bot.adapters.base import AdapterError, SymbolUnavailable
 from bot.analysis import (
     AI_MAGIC,
     AI_STRATEGY,
+    forex_open,
 )
 from bot.bus import Ack, Bus, Command, CommandType, EventType
 from bot.config import (
@@ -46,6 +47,7 @@ from bot.engine_ai import AiMixin
 from bot.engine_analysis import AnalysisMixin
 from bot.feed import SignalFeed
 from bot.indicators import atr
+from bot.instruments import ai_pairs, client_symbols
 from bot.market import CandleTracker, closed_bars
 from bot.modes import ModeController
 from bot.mt5_client import MT5Client
@@ -64,6 +66,7 @@ from bot.risk import (
     check_entry,
     entry_guards,
     spread_points,
+    weekend_blocked,
 )
 from bot.strategies import STRATEGIES, MarketData, Strategy
 
@@ -76,6 +79,7 @@ MANUAL_HOLD_MINUTES = 30  # time exit, so a test never lingers
 STRATEGY_MAX_FAILURES = 3  # a strategy/pair that raises on this many candles in a row is switched off
 ACCESS_CHECK_S = 60.0  # an executor re-reads its account's access (active, user active, access_until) this often
 # Redis or Postgres unreachable (not a bug in a query): handled with the risk config's infra_grace_seconds
+EXTRA_QUOTE_S = 15.0  # watchlist pairs no strategy trades (AI-only): Market watch quotes them this often
 INFRA_ERRORS = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, sa_exc.OperationalError,
                 sa_exc.InterfaceError, sa_exc.TimeoutError)
 HEALTHCHECK_EVERY_S = 60
@@ -140,6 +144,12 @@ class Engine(AnalysisMixin, AiMixin):
         self._near_sent: set[tuple] = set()  # (day, strategy, symbol, level) already announced as "setup forming"
         self._strategy_failures: dict[tuple[str, str], int] = {}  # (strategy, symbol) -> faults in a row
         self.ai_auto = False  # AI scanner (FR-36): off at every boot, like the mode; only the owner switches it on
+        # a client account's instruments (FR-39), re-read every minute: what it may trade at all (the administrator's
+        # client list) and what its AI scanner may trade (the client's choice within it); None = no limit
+        self.offered: set[str] | None = None
+        self.ai_symbols: set[str] | None = None
+        self._settings_key: tuple | None = None  # (risk config version, the account's risk %) last applied
+        self._extra_quotes: dict[str, tuple[float, dict | None]] = {}  # watchlist-only pair -> (wall time, quote)
         self._news_stale = False  # the owner was told that the calendar feed is stale
         self._calendar: list[dict] | None = None  # calendar_events() of the last minute
         self._infra_since: float | None = None  # wall time Redis/Postgres were first seen unreachable
@@ -158,6 +168,7 @@ class Engine(AnalysisMixin, AiMixin):
             self.strat_cfgs[name] = validate_config(name, data)  # type: ignore[assignment]
         self.reconciler.magics = {c.magic for c in self.strat_cfgs.values()} | {MANUAL_MAGIC, AI_MAGIC}
         self.reconciler.risk_version = self.risk_cfg.version
+        self.apply_client_limits()
         self.news = self._news_source if self.risk_cfg.news.enabled else None  # the active (DB) risk config decides
         if hasattr(self._news_source, "use_feed"):  # the calendar is still shown (state, Telegram) with the guard off
             self._news_source.use_feed = self.risk_cfg.news.feed
@@ -174,13 +185,19 @@ class Engine(AnalysisMixin, AiMixin):
 
     def _account_risk(self, cfg: RiskConfig) -> RiskConfig:
         """An account's own risk per trade (set by its client), never above the active risk config's value, which
-        is the ceiling the owner set. Accounts without one use the ceiling itself."""
+        is the ceiling the owner set. Accounts without one use the ceiling itself, except a client account allowed
+        to trade live: it uses the owner's live_default_risk_pct when one is set (still capped by the ceiling)."""
         get = getattr(self.repo, "get_account", None)
         acct = get(self.settings.account_id) if get else None
         ceiling = cfg.limits.risk_per_trade_pct
-        if acct is None or acct.risk_pct is None or ceiling is None:
+        if acct is None or ceiling is None:
             return cfg
-        pct = min(float(acct.risk_pct), float(ceiling))
+        own = acct.risk_pct
+        if own is None and acct.user_id is not None and acct.allow_live:
+            own = cfg.live_default_risk_pct
+        if own is None:
+            return cfg
+        pct = min(float(own), float(ceiling))
         return cfg.model_copy(update={"limits": cfg.limits.model_copy(update={"risk_per_trade_pct": pct})})
 
     @property
@@ -392,6 +409,7 @@ class Engine(AnalysisMixin, AiMixin):
         problem = get(self.settings.account_id)
         if problem is None:
             self.recheck_live()
+            self.refresh_account_settings()
             return False
         logger.warning("access ended for account {}: {}", self.settings.account_id, problem)
         self.modes.force_off(f"access ended: {problem}", source="access")
@@ -408,10 +426,43 @@ class Engine(AnalysisMixin, AiMixin):
         self.stop()
         return True
 
+    def apply_client_limits(self) -> None:
+        """A client account (FR-39): only the administrator's client instruments, and for the AI only the client's
+        pairs within them. The administrator's own accounts (no user) and the single bot have no such limit."""
+        get = getattr(self.repo, "get_account", None)
+        acct = get(self.settings.account_id) if get and self.feed is not None else None
+        if acct is None or acct.user_id is None:
+            self.offered = self.ai_symbols = None
+            return
+        offered = client_symbols(self.repo)
+        self.offered, self.ai_symbols = set(offered), set(ai_pairs(acct.ai_symbols, offered))
+
+    def refresh_account_settings(self) -> None:
+        """Executor, every minute: a new risk config version or a new risk % for this account reloads the configs
+        (sizing, caps); the client instruments and AI pairs are re-read either way. No restart needed."""
+        acct = self.repo.get_account(self.settings.account_id)
+        active = self.repo.active_config("risk")
+        key = (active[0] if active else None, acct.risk_pct if acct else None, acct.allow_live if acct else None)
+        if self._settings_key is not None and key != self._settings_key:
+            logger.info("account {}: settings changed {} -> {}: reloading configs", self.settings.account_id,
+                        self._settings_key, key)
+            self.load_configs()
+        else:
+            self.apply_client_limits()
+        self._settings_key = key
+
+    def not_offered(self, symbol: str, ai: bool = False) -> str | None:
+        """Why this account may not trade `symbol` (a client account outside its instruments), else None."""
+        if self.offered is not None and symbol not in self.offered:
+            return f"{symbol} is not offered to this account (the administrator's client instruments)"
+        if ai and self.ai_symbols is not None and symbol not in self.ai_symbols:
+            return f"{symbol} is not one of this account's AI pairs"
+        return None
+
     def recheck_live(self) -> None:
-        """Executor: the admin may withdraw live trading for this account at any time (Admin -> Accounts). From the
-        next check on no order reaches a live account (order_send re-checks it) and the bot falls back to Off.
-        Allowing it again takes effect at the executor's next start."""
+        """Executor: the admin may withdraw live trading for this account at any time (Administration -> Accounts).
+        From the next check on no order reaches a live account (order_send re-checks it) and the bot falls back to
+        Off. Allowing it again takes effect at the executor's next start."""
         acct = self.repo.get_account(self.settings.account_id)
         if not self.client.allow_live or (self.settings.allow_live and acct is not None and acct.allow_live):
             return
@@ -550,7 +601,7 @@ class Engine(AnalysisMixin, AiMixin):
         start = datetime(now.year, now.month, now.day, tzinfo=UTC)
         syms = set(self.enabled_symbols()) | ({extra_symbol} if extra_symbol else set())
         counts = self.repo.count_trades_by_symbol(start, ("live",))
-        today = {s: counts.get(s, 0) for s in syms}
+        today = {**{s: 0 for s in syms}, **counts}  # every pair traded today, enabled or not (AI-only pairs)
         bot = self.bot_pnl(now, positions)
         return AccountState(equity=acc.equity, day_start_equity=self._day_start_equity or acc.equity,
                             peak_equity=self._peak_equity or acc.equity, open_total=len(positions),
@@ -580,20 +631,38 @@ class Engine(AnalysisMixin, AiMixin):
         if breach:
             self.modes.force_off(breach)
 
+    def market_open(self, symbol: str, now: datetime) -> bool:
+        """Crypto trades every day; anything else only while forex is open and outside the weekend rule."""
+        try:
+            if self.client.spec(symbol).is_crypto:
+                return True
+        except (AdapterError, KeyError):
+            return False
+        return forex_open(now) and not weekend_blocked(now, self.risk_cfg.weekend)
+
     def check_spreads(self, now: datetime) -> None:
-        """Spread above the symbol max for longer than spread_breach_seconds while it matters -> Off."""
+        """Spread above the symbol max for longer than spread_breach_seconds while it matters -> Off. It matters only
+        for an activated pair (enabled in a strategy and switched on; a client account: also offered to it, FR-39)
+        or one holding a bot position, while its market is open: a closed market's stale quote is never a breach
+        (31 Oct 2026: a client account fell back to Off 22 times on closed EURUSD/GBPUSD)."""
         if not self.modes.places_orders:
             self._spread_breach.clear()
             return
         open_syms = {p.symbol for p in self.client.positions(set(self.magics))}
+        active = {s for s in self.enabled_symbols() if self.offered is None or s in self.offered}
         for name, cfg in self.strat_cfgs.items():
             for sym in cfg.symbols:
                 max_pts = self.risk_cfg.symbol(sym).max_spread_points
-                relevant = sym in open_syms or self.strategies[name].wants(now - timedelta(minutes=5), cfg, sym)
-                if max_pts is None or not relevant:
+                relevant = sym in open_syms or (
+                    sym in active and self.strategies[name].wants(now - timedelta(minutes=5), cfg, sym))
+                if max_pts is None or not relevant or not self.market_open(sym, now):
                     self._spread_breach.pop(sym, None)
                     continue
-                spr = spread_points(self.client.tick(sym), self.client.spec(sym))
+                try:
+                    spr = spread_points(self.client.tick(sym), self.client.spec(sym))
+                except (SymbolUnavailable, KeyError):  # a pair this broker cannot price: never a breach
+                    self._spread_breach.pop(sym, None)
+                    continue
                 if spr <= max_pts:
                     self._spread_breach.pop(sym, None)
                     continue
@@ -622,17 +691,57 @@ class Engine(AnalysisMixin, AiMixin):
                 logger.info("published signal {} {} {} skipped: switched off for this account", sig.published_id,
                             sig.strategy, sig.symbol)
                 continue
+            why = self.not_offered(sig.symbol)
+            if why:
+                logger.info("published signal {} {} {} skipped: {}", sig.published_id, sig.strategy, sig.symbol, why)
+                continue
+            self._handle_one(sig)
+
+    def _handle_one(self, sig: Signal) -> None:
+        """One published signal, isolated: a pair this broker lacks or a fault in handling it fails that signal
+        only; the account keeps its mode and the next signal still runs. A lost link still interrupts the step
+        (the connection grace decides)."""
+        try:
             self.handle_signal(sig, self.strat_cfgs.get(sig.strategy))
+        except (SymbolUnavailable, KeyError) as e:
+            self._signal_failed(sig, f"{sig.symbol} not available on this account: {e}")
+        except AdapterError:
+            if not self.client.connected:
+                raise
+            self._signal_failed(sig, "MT5 call failed while handling it")
+        except INFRA_ERRORS:
+            raise
+        except Exception as e:
+            logger.exception("signal {} {} {} failed", sig.id, sig.strategy, sig.symbol)
+            self._error("engine", f"signal {sig.id} {sig.symbol} failed: {e}")
+            self._signal_failed(sig, f"failed: {e}")
+
+    def _signal_failed(self, sig: Signal, why: str) -> None:
+        logger.warning("published signal {} {} {}: {}", sig.published_id, sig.strategy, sig.symbol, why)
+        try:
+            if self.repo.get_signal(sig.id) is None:
+                self.repo.add_signal(sig, self.modes.mode.value, "failed")
+            self.repo.set_signal_status(sig.id, "failed", why[:200])
+        except INFRA_ERRORS:
+            raise
+        except Exception as e:  # recording must not stop the account either
+            logger.error("could not record signal {}: {}", sig.id, e)
 
     def run_strategies(self, now: datetime) -> None:
         for name, cfg in self.strat_cfgs.items():
             strat = self.strategies[name]
             for sym in cfg.symbols:
-                bar_open = self.candles.new_closed(self.client, sym, cfg.timeframe, now, name)
+                try:
+                    bar_open = self.candles.new_closed(self.client, sym, cfg.timeframe, now, name)
+                except (SymbolUnavailable, KeyError):  # this broker cannot read the pair: skip it, not the bot
+                    continue
                 if bar_open is None or not self.modes.trading or not self.bus.is_enabled(name, sym):
                     continue
                 try:  # a fault in one strategy's code costs that strategy/pair only, not the whole bot
                     decision, bars, tick = self._evaluate(name, cfg, strat, sym, bar_open, now)
+                except (SymbolUnavailable, KeyError) as e:  # this broker cannot read the pair: that pair only
+                    self._strategy_failed(name, sym, bar_open, e)
+                    continue
                 except AdapterError:
                     raise  # MT5 failed: the connection grace decides, as for any MT5 call
                 except Exception as e:
@@ -961,6 +1070,10 @@ class Engine(AnalysisMixin, AiMixin):
         row = self.repo.get_signal(signal_id)
         if row is None:
             return False, "unknown signal"
+        why = self.not_offered(row.symbol, ai=row.strategy == AI_STRATEGY)
+        if why:
+            self.repo.set_signal_status(signal_id, "rejected", why)
+            return False, why + "; not sent"
         if not self.modes.places_orders:  # Auto too: an AI idea asks Yes/No in Auto as well
             self.repo.set_signal_status(signal_id, "rejected", f"mode changed to {self.modes.mode.value}")
             return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
@@ -1003,7 +1116,7 @@ class Engine(AnalysisMixin, AiMixin):
     def reject(self, signal_id: str, actor: str) -> tuple[bool, str]:
         if self.bus.take_approval(signal_id) is None:
             return False, "approval expired or already handled"
-        self.repo.set_signal_status(signal_id, "rejected", "rejected by owner", decided_by=actor)
+        self.repo.set_signal_status(signal_id, "rejected", f"rejected by {actor}", decided_by=actor)
         self.bus.publish_event(EventType.APPROVAL_RESOLVED, {"signal_id": signal_id, "result": "rejected", "by": actor})
         return True, "rejected"
 
@@ -1122,7 +1235,7 @@ class Engine(AnalysisMixin, AiMixin):
         if to in (Mode.APPROVE, Mode.AUTO):
             missing = self.risk_cfg.missing(self.enabled_symbols())
             if missing:
-                return "risk settings not set by the owner: " + ", ".join(missing)
+                return "risk settings not set by the administrator: " + ", ".join(missing)
             try:
                 term = self.client.terminal_info()
                 if not term.trade_allowed:
@@ -1160,7 +1273,9 @@ class Engine(AnalysisMixin, AiMixin):
                        "decisions": dict(self._decisions), "enabled_symbols": self.enabled_symbols(),
                        "calendar": self.calendar_events(), "news_guard": self.risk_cfg.news.model_dump(),
                        "news_status": self.news_status(),
-                       "watchlist": self._watchlist(), "ai_auto": self.ai_auto}
+                       "watchlist": self._watchlist(), "ai_auto": self.ai_auto,
+                       "instruments": {"offered": sorted(self.offered) if self.offered is not None else None,
+                                       "ai": sorted(self.ai_symbols) if self.ai_symbols is not None else None}}
         if self.client.connected and self.client.account is not None:
             try:
                 now = self.now()
@@ -1189,7 +1304,7 @@ class Engine(AnalysisMixin, AiMixin):
                                     "drawdown_used": (round(st.drawdown_pct / lim.max_drawdown_pct, 3)
                                                       if lim.max_drawdown_pct else None),
                                     "open_trades": st.open_total, "max_open_trades": lim.max_open_trades_total},
-                    "quotes": {s: self._quote(s) for s in self.enabled_symbols()},
+                    "quotes": self._quotes(),
                 })
             except Exception as e:
                 state["state_error"] = str(e)
@@ -1200,8 +1315,34 @@ class Engine(AnalysisMixin, AiMixin):
             logger.error("publish state failed: {}", e)
 
     def _quote(self, sym: str) -> dict:
+        spec = self.client.spec(sym)  # first: reading the spec adds the pair to the terminal's Market Watch
         t = self.client.tick(sym)
-        return {"bid": t.bid, "ask": t.ask, "spread_pts": spread_points(t, self.client.spec(sym))}
+        return {"bid": t.bid, "ask": t.ask, "spread_pts": spread_points(t, spec),
+                "max_spread": self.risk_cfg.symbol(sym).max_spread_points}
+
+    def _quotes(self) -> dict[str, dict]:
+        """Market watch: the enabled pairs every time; the other watchlist pairs (AI-only) at most every
+        EXTRA_QUOTE_S (every call crosses the Wine bridge: NFR-9). A pair this account's broker cannot price
+        (SymbolUnavailable, which keeps the link up, or an unknown name) is left out; a link failure propagates."""
+        enabled = set(self.enabled_symbols())
+        out = {}
+        for sym in sorted(enabled):
+            try:
+                out[sym] = self._quote(sym)
+            except (SymbolUnavailable, KeyError):
+                continue
+        w = self.wall()
+        for sym in sorted(set(self._watchlist()) - enabled):
+            at, q = self._extra_quotes.get(sym, (-1e18, None))
+            if w - at >= EXTRA_QUOTE_S:
+                try:
+                    q = self._quote(sym)
+                except (SymbolUnavailable, KeyError):
+                    q = None
+                self._extra_quotes[sym] = (w, q)
+            if q is not None:
+                out[sym] = q
+        return out
 
     def _error(self, component: str, message: str, details: dict | None = None) -> None:
         try:

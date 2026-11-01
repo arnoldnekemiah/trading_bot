@@ -18,9 +18,13 @@ from pydantic import BaseModel, Field, field_validator
 from api.access import scope_for
 from api.auth import Principal, require_admin
 from api.deps import audit, repo, send_command
-from api.routes.accounts import account_dict, check_risk
+from api.routes.accounts import account_dict, check_ai_symbols, check_risk
+from bot.ai_scanner import AUTO_SYMBOLS
 from bot.bus import OWNER_ACCOUNT, CommandType
+from bot.config import RiskConfig, load_risk_config
 from bot.domain import utcnow
+from bot.instruments import CLIENT_INSTRUMENTS, client_symbols, normalise
+from bot.strategy_admin import strategy_names
 
 router = APIRouter(prefix="/admin")
 
@@ -62,6 +66,12 @@ class AccountAdminIn(BaseModel):
     # live (real-money) trading for this account: its executor also needs ALLOW_LIVE=true in its own environment;
     # allowing takes effect at its next start, withdrawing within a minute (Engine.recheck_live)
     allow_live: bool | None = None
+    ai_symbols: list[str] | None = Field(None, max_length=50)  # the account's AI pairs; null = every offered pair
+
+
+class InstrumentsIn(BaseModel):
+    symbols: list[str] = Field(max_length=50)  # the pairs client accounts may trade (FR-39)
+    comment: str | None = Field(None, max_length=200)
 
 
 def _user(request: Request, user_id: int):
@@ -136,7 +146,7 @@ def invite(body: InviteIn, request: Request, p: Principal = Depends(require_admi
     if r.user_by_email(body.email) is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "a user with this email already exists")
     if body.email == request.app.state.settings.owner_username.lower():
-        raise HTTPException(status.HTTP_409_CONFLICT, "that is the owner's login name")
+        raise HTTPException(status.HTTP_409_CONFLICT, "that is the administrator's login name")
     user_id = r.add_user(body.email, name=body.name, role=body.role, status="invited",
                          access_until=_aware(body.access_until))
     audit(request, p.name, "user_invited", {"user_id": user_id, "email": body.email, "role": body.role,
@@ -233,7 +243,7 @@ def activate_account(account_id: int, request: Request, p: Principal = Depends(r
 def suspend_account(account_id: int, request: Request, p: Principal = Depends(require_admin)) -> dict:
     a = _account(request, account_id)
     if account_id == OWNER_ACCOUNT:
-        raise HTTPException(status.HTTP_409_CONFLICT, "account 1 is the owner's own bot: switch it Off instead")
+        raise HTTPException(status.HTTP_409_CONFLICT, "account 1 is the administrator's own bot: switch it Off instead")
     r = repo(request)
     r.update_account(account_id, status="suspended")
     result = _switch_off(request, p, account_id, "account suspended by an admin")
@@ -246,11 +256,61 @@ def update_account(account_id: int, body: AccountAdminIn, request: Request,
                    p: Principal = Depends(require_admin)) -> dict:
     _account(request, account_id)
     fields = {k: v for k, v in body.model_dump(include=body.model_fields_set).items()
-              if v is not None or k == "risk_pct"}
+              if v is not None or k in ("risk_pct", "ai_symbols")}
     if "risk_pct" in fields:
         check_risk(request, fields["risk_pct"])
+    if "ai_symbols" in fields:
+        fields["ai_symbols"] = check_ai_symbols(request, fields["ai_symbols"])
     r = repo(request)
     if fields:
         r.update_account(account_id, **fields)
         audit(request, p.name, "account_updated", fields, r.for_account(account_id))
     return account_dict(request, r.get_account(account_id), r.accounts_with_secret())
+
+
+# ------------------------------------------------------------------ instruments (FR-39)
+
+
+def _instrument_table(request: Request) -> dict:
+    """Every pair the bot knows (watchlist + strategy configs), with its spread cap, strategies, AI policy and whether
+    client accounts may trade it."""
+    r, settings = repo(request), request.app.state.settings
+    active = r.active_config("risk")
+    risk = RiskConfig.model_validate(active[1]) if active else load_risk_config(settings.config_dir)
+    strategies: dict[str, list[str]] = {}
+    for name in strategy_names():
+        cfg = r.active_config(name)
+        for sym in normalise((cfg[1] or {}).get("symbols") if cfg else []):
+            strategies.setdefault(sym, []).append(name)
+    watch = normalise(settings.watchlist_symbols)
+    offered = client_symbols(r)
+    known = normalise([*watch, *strategies, *offered])
+    version = r.active_config(CLIENT_INSTRUMENTS)
+    return {"version": version[0] if version else None, "risk_version": risk.version, "offered": offered,
+            "instruments": [{"symbol": s, "watched": s in watch, "max_spread_points": risk.symbol(s).max_spread_points,
+                             "strategies": sorted(strategies.get(s, [])), "ai_auto": s in AUTO_SYMBOLS,
+                             "offered": s in offered} for s in known]}
+
+
+@router.get("/instruments")
+def get_instruments(request: Request, p: Principal = Depends(require_admin)) -> dict:
+    return _instrument_table(request)
+
+
+@router.put("/instruments")
+def put_instruments(body: InstrumentsIn, request: Request, p: Principal = Depends(require_admin)) -> dict:
+    """Save the client list as a new version: client executors pick it up within a minute; every trade on a client
+    account must be on it."""
+    table = _instrument_table(request)
+    known = {i["symbol"]: i for i in table["instruments"]}
+    symbols = normalise(body.symbols)
+    unknown = [s for s in symbols if s not in known]
+    if unknown:
+        raise HTTPException(422, f"unknown to the bot: {', '.join(unknown)} (add them to WATCHLIST or a strategy "
+                                 f"first)")
+    r = repo(request)
+    version = r.save_config(CLIENT_INSTRUMENTS, {"symbols": symbols}, p.name, body.comment)
+    audit(request, p.name, "instruments_saved", {"version": version, "symbols": symbols})
+    warnings = [f"{s}: no spread cap, so every order on it is blocked" for s in symbols
+                if known[s]["max_spread_points"] is None]
+    return {**_instrument_table(request), "warnings": warnings}

@@ -129,7 +129,7 @@ def login(body: LoginIn, request: Request) -> dict:
     sub = None
     if name == settings.owner_username:
         if not owner_login_configured(settings):
-            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "owner login not configured: set "
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "administrator login not configured: set "
                                 "OWNER_PASSWORD in .env, then restart the API")
         if check_owner_password(body.password, settings):
             sub = OWNER

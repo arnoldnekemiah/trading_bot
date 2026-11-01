@@ -20,6 +20,7 @@ from bot import sealed
 from bot.bus import EventType
 from bot.config import RiskConfig, load_risk_config
 from bot.domain import utcnow
+from bot.instruments import ai_pairs, client_symbols, normalise
 
 router = APIRouter()
 
@@ -38,11 +39,23 @@ def telegram_bot_name(request: Request) -> str | None:
         return None
 
 
-def risk_ceiling(request: Request) -> float | None:
-    """The owner's risk per trade (active risk config): no account may risk more."""
+def _risk_cfg(request: Request) -> RiskConfig:
     active = repo(request).active_config("risk")
-    cfg = RiskConfig.model_validate(active[1]) if active else load_risk_config(request.app.state.settings.config_dir)
-    return cfg.limits.risk_per_trade_pct
+    return RiskConfig.model_validate(active[1]) if active else load_risk_config(request.app.state.settings.config_dir)
+
+
+def risk_ceiling(request: Request) -> float | None:
+    """The administrator's risk per trade (active risk config): no account may risk more."""
+    return _risk_cfg(request).limits.risk_per_trade_pct
+
+
+def default_risk(request: Request, acct) -> float | None:
+    """The risk per trade an account uses while its client keeps "Default" (Engine._account_risk): the
+    administrator's live default for a client account allowed to trade live, else the risk config's value."""
+    cfg = _risk_cfg(request)
+    ceiling = cfg.limits.risk_per_trade_pct
+    live = cfg.live_default_risk_pct if acct.user_id is not None and acct.allow_live else None
+    return ceiling if live is None or ceiling is None else min(live, ceiling)
 
 
 def check_risk(request: Request, risk_pct: float | None) -> None:
@@ -51,11 +64,26 @@ def check_risk(request: Request, risk_pct: float | None) -> None:
         raise HTTPException(422, f"risk per trade is at most {ceiling:g}%")
 
 
+def check_ai_symbols(request: Request, symbols: list[str] | None) -> list[str] | None:
+    """A client's AI pairs (FR-39): None (every offered pair) or a choice within the administrator's client list."""
+    if symbols is None:
+        return None
+    chosen, offered = normalise(symbols), client_symbols(repo(request))
+    extra = [s for s in chosen if s not in offered]
+    if extra:
+        raise HTTPException(422, f"not offered to client accounts: {', '.join(extra)} (offered: "
+                                 f"{', '.join(offered) or 'none yet'})")
+    return chosen
+
+
 def account_dict(request: Request, acct, with_secret: set[int]) -> dict:
-    """An account row with its bot's live status; never the password."""
+    """An account row with its bot's live status (Overview) and its instruments; never the password."""
     b = bus(request).for_account(acct.id)
     age = b.heartbeat_age()
-    info = (b.read_state() or {}).get("account") or {}
+    state = b.read_state() or {}
+    info, today = state.get("account") or {}, state.get("today") or {}
+    client = acct.user_id is not None  # the administrator's own accounts are not limited to the client list
+    offered = client_symbols(repo(request)) if client else None
     return {"id": acct.id, "label": acct.label, "user_id": acct.user_id, "broker": acct.broker,
             "mt5_login": acct.mt5_login, "mt5_server": acct.mt5_server, "status": acct.status,
             "risk_pct": acct.risk_pct, "allow_live": acct.allow_live, "close_on_suspend": acct.close_on_suspend,
@@ -63,14 +91,19 @@ def account_dict(request: Request, acct, with_secret: set[int]) -> dict:
             "password_on_file": acct.id in with_secret,
             "online": age is not None and age <= request.app.state.settings.heartbeat_stale_s,
             "heartbeat_age_s": age, "mode": b.read_mode().value, "equity": info.get("equity"),
-            "currency": info.get("currency"), "trade_mode": info.get("trade_mode")}
+            "currency": info.get("currency"), "trade_mode": info.get("trade_mode"),
+            "ai_auto": bool(state.get("ai_auto")), "pnl_today": today.get("pnl"), "pnl_pct": today.get("pnl_pct"),
+            "open_trades": (state.get("risk_budget") or {}).get("open_trades"),
+            "pending_approvals": state.get("pending_approvals") or 0,
+            "ai_symbols": acct.ai_symbols, "offered": offered, "default_risk_pct": default_risk(request, acct),
+            "ai_pairs": ai_pairs(acct.ai_symbols, offered) if client else None}
 
 
 def _node_key(request: Request) -> str:
     key = request.app.state.settings.node_public_key
     if not sealed.valid_public_key(key):
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "the server cannot store MT5 passwords yet: the "
-                            "owner must set NODE_PUBLIC_KEY (scripts/node_keys.py)")
+                            "administrator must set NODE_PUBLIC_KEY (scripts/node_keys.py)")
     return key
 
 
@@ -92,10 +125,16 @@ class ConnectIn(BaseModel):
 class AccountIn(BaseModel):
     label: str | None = Field(None, min_length=1, max_length=80)
     risk_pct: float | None = Field(None, gt=0, le=100)
+    ai_symbols: list[str] | None = Field(None, max_length=50)  # the AI scanner's pairs; null = every offered pair
 
 
 class PasswordIn(BaseModel):
     password: str = Field(min_length=1, max_length=100)
+
+
+def _mfa_on(r, principal: str) -> bool:
+    factor = r.auth_factor(principal)
+    return factor is not None and factor.enabled_at is not None
 
 
 @router.get("/me")
@@ -110,7 +149,8 @@ def me(request: Request, p: Principal = Depends(current_user)) -> dict:
             "telegram_linked": bool(user.telegram_chat_id) if user else bool(settings.telegram_chat_id),
             "telegram_bot": telegram_bot_name(request),
             "access_until": user.access_until.isoformat() if user and user.access_until else None,
-            "risk_ceiling_pct": risk_ceiling(request)}
+            "risk_ceiling_pct": risk_ceiling(request), "client_instruments": client_symbols(r),
+            "mfa": _mfa_on(r, p.id)}
 
 
 @router.post("/accounts")
@@ -141,6 +181,8 @@ def update(account_id: int, body: AccountIn, request: Request, p: Principal = De
     fields = body.model_dump(include=body.model_fields_set)
     if "risk_pct" in fields:
         check_risk(request, fields["risk_pct"])
+    if "ai_symbols" in fields:
+        fields["ai_symbols"] = check_ai_symbols(request, fields["ai_symbols"])
     if "label" in fields and fields["label"] is None:
         del fields["label"]
     if fields:
@@ -165,7 +207,7 @@ def telegram_code(request: Request, p: Principal = Depends(current_user)) -> dic
     """A one-time code (30 min) that links a Telegram chat to this user: send `/start <code>` to the bot, or open
     the t.me link (scan its QR code with a phone) and tap Start."""
     if p.user_id is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "the owner's chat is TELEGRAM_CHAT_ID in .env")
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "the administrator's chat is TELEGRAM_CHAT_ID in .env")
     code, expires = "t_" + secrets.token_urlsafe(12), utcnow() + TELEGRAM_CODE_TTL
     repo(request).update_user(p.user_id, link_code=code, link_expires_at=expires)
     audit(request, p.name, "telegram_code", None)
@@ -178,7 +220,7 @@ def telegram_code(request: Request, p: Principal = Depends(current_user)) -> dic
 @router.post("/me/telegram-unlink")
 def telegram_unlink(request: Request, p: Principal = Depends(current_user)) -> dict:
     if p.user_id is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "the owner's chat is TELEGRAM_CHAT_ID in .env")
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "the administrator's chat is TELEGRAM_CHAT_ID in .env")
     repo(request).update_user(p.user_id, telegram_chat_id=None)
     audit(request, p.name, "telegram_unlinked", None)
     return {"ok": True}

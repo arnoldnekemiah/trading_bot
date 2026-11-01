@@ -388,3 +388,97 @@ def test_withdrawn_live_trading_stops_a_running_executor(world):
     assert ex.client.allow_live is False and ex.modes.mode is Mode.OFF
     assert "live trading withdrawn" in repo.for_account(a2).mode_changes()[0].reason
     assert repo.for_account(a2).audit_log(action="live_withdrawn")
+
+
+# ------------------------------------------------------------------ client instruments (FR-39)
+
+
+def _client_account(world, offered, ai=None):
+    from bot.instruments import CLIENT_INSTRUMENTS
+
+    repo, a2 = world["repo"], world["a2"]
+    uid = repo.add_user("ann@example.com", status="active", password_hash="x")
+    repo.update_account(a2, user_id=uid, ai_symbols=ai)
+    repo.save_config(CLIENT_INSTRUMENTS, {"symbols": offered}, "admin")
+    ex = world["execs"][a2]
+    ex.apply_client_limits()
+    return ex
+
+
+def test_a_client_account_trades_only_the_offered_instruments(world):
+    execs, repo, a2 = world["execs"], world["repo"], world["a2"]
+    ex = _client_account(world, ["BTCUSD"])  # EURUSD not offered to clients
+    world["central"].handle_command(cmd("set_mode", mode="watch"))
+    assert ex.handle_command(cmd("set_mode", mode="auto")).ok
+    assert execs[1].handle_command(cmd("set_mode", mode="auto")).ok
+    world["step"]()
+    world["step"](0)
+    assert repo.for_account(a2).signals() == [] and world["brokers"][a2].sent == []
+    assert len(world["brokers"][1].sent) == 1  # the administrator's own account is not limited
+    assert ex.publish_state(force=True) is None and ex.bus.read_state()["instruments"]["offered"] == ["BTCUSD"]
+
+
+def test_client_settings_reach_a_running_executor_within_a_minute(world):
+    from bot.instruments import CLIENT_INSTRUMENTS
+
+    repo, a2 = world["repo"], world["a2"]
+    ex = _client_account(world, ["BTCUSD", "EURUSD"], ai=["BTCUSD"])
+    assert ex.not_offered("EURUSD") is None and "not one of this account's AI pairs" in ex.not_offered("EURUSD", True)
+    ex.t.access = -1e9
+    ex.check_access()  # the first re-read only records the settings
+    repo.update_account(a2, ai_symbols=None, risk_pct=0.25)
+    repo.save_config(CLIENT_INSTRUMENTS, {"symbols": ["EURUSD"]}, "admin")
+    ex.t.access = -1e9
+    ex.check_access()
+    assert ex.offered == {"EURUSD"} and ex.ai_symbols == {"EURUSD"}
+    assert ex.risk_cfg.limits.risk_per_trade_pct == 0.25  # a new risk % without a restart
+    assert "not offered" in ex.not_offered("BTCUSD")
+
+
+def test_ai_ideas_and_approvals_outside_the_clients_pairs_are_refused(world):
+    ex = _client_account(world, ["EURUSD", "GBPUSD"], ai=["GBPUSD"])
+    ex.handle_command(cmd("ai_auto", enabled=True))
+    ex.handle_command(cmd("set_mode", mode="auto"))
+    t = ex.client.tick("EURUSD")
+    idea = dict(symbol="EURUSD", side="buy", sl=round(t.bid - 0.003, 5), tp=round(t.ask + 0.006, 5), reasoning="x",
+                auto=True)
+    ack = ex.handle_command(cmd("ai_trade", **idea))
+    assert not ack.ok and "not one of this account's AI pairs" in ack.message
+    assert not ex.handle_command(cmd("ai_paper", **idea, why="x")).ok
+    assert world["brokers"][world["a2"]].sent == []
+
+
+# ------------------------------------------------------------------ client bots keep running (2026-11-01)
+
+
+@pytest.mark.parametrize(("client_pct", "allow_live", "user", "expected"), [
+    (None, True, True, 0.25),  # a live client account that kept "Default": the administrator's live default
+    (0.5, True, True, 0.5),  # the client's own value wins
+    (None, False, True, 1.0),  # not live: the risk config's value, as before
+    (None, True, False, 1.0),  # the administrator's own account: never the client default
+])
+def test_live_client_accounts_default_to_the_administrators_live_risk(repo, redis_, settings, client,
+                                                                      risk_cfg_complete, client_pct, allow_live,
+                                                                      user, expected):
+    uid = repo.add_user("ann@example.com", status="active", password_hash="x") if user else None
+    a = repo.add_account("client", status="active", risk_pct=client_pct, allow_live=allow_live, user_id=uid)
+    repo.save_config("risk", {**risk_cfg_complete.model_dump(), "live_default_risk_pct": 0.25}, "owner")
+    eng = Engine(settings.model_copy(update={"account_id": a}), client, repo.for_account(a),
+                 Bus(redis_).for_account(a))
+    eng.load_configs()
+    assert eng.risk_cfg.limits.risk_per_trade_pct == expected
+
+
+def test_a_signal_on_a_pair_this_broker_lacks_fails_alone(world):
+    """One published signal the account cannot trade must not switch the account Off or stop the next one."""
+    ex, a2 = world["execs"][world["a2"]], world["a2"]
+    assert ex.handle_command(cmd("set_mode", mode="auto")).ok
+    good = make_signal(ex.client)
+    bad = Signal("quiet_range", "ETHUSD", Side.BUY, 3700.0, 3690.0, 3720.0, "test", good.bar_time,
+                 good.expires_at, 1, timeframe="M5", created_at=good.created_at)  # not on the mock broker
+    ex._handle_one(bad)
+    assert ex.modes.mode is Mode.AUTO
+    (row,) = [s for s in world["repo"].for_account(a2).signals() if s.symbol == "ETHUSD"]
+    assert row.status == "failed" and "not available on this account" in row.status_reason
+    ex._handle_one(good)
+    assert len(world["brokers"][a2].sent) == 1 and ex.modes.mode is Mode.AUTO

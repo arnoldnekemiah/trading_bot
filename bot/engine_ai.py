@@ -64,6 +64,8 @@ class AiMixin:
         if not self.modes.places_orders:
             return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
         auto, ask = bool(a.get("auto")), bool(a.get("ask"))
+        if why := self.not_offered(symbol, ai=auto or ask):
+            return False, f"AI idea refused: {why}"
         if ask and not self.ai_auto:
             return False, "AI idea not offered: the AI scanner is off for this account"
         if auto and not (self.ai_auto and self.modes.mode is Mode.AUTO):
@@ -115,6 +117,8 @@ class AiMixin:
         symbol = str(a.get("symbol", "")).upper().replace("/", "").strip()
         if not self.client.connected:
             return False, "MT5 not connected"
+        if why := self.not_offered(symbol, ai=True):
+            return False, f"AI paper idea refused: {why}"
         try:
             side = Side(str(a.get("side", "")).lower())
             sl, tp = float(a["sl"]), float(a["tp"])

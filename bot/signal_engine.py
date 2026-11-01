@@ -106,7 +106,7 @@ class SignalEngine(Engine):
             try:
                 now: datetime = self.now()
                 state.update({"server_time": now.isoformat(),
-                              "quotes": {s: self._quote(s) for s in self.enabled_symbols()}})
+                              "quotes": self._quotes()})
             except Exception as e:
                 state["state_error"] = str(e)
         try:

@@ -77,6 +77,8 @@ class AccountRow(Base):
     risk_pct: Mapped[float | None]  # client's risk per trade; capped by the active risk config (None = that value)
     allow_live: Mapped[bool] = mapped_column(default=False)  # non-demo accounts refused unless set by the admin
     close_on_suspend: Mapped[bool] = mapped_column(default=False)
+    # the client's AI pairs (FR-39), a subset of the administrator's client instruments; None = every offered pair
+    ai_symbols: Mapped[list[str] | None] = mapped_column(JSONType)
 
 
 class AccountSecretRow(Base):

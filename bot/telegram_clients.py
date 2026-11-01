@@ -22,6 +22,7 @@ from loguru import logger
 from bot.ai_scanner import Target
 from bot.bus import OWNER_ACCOUNT, Command, CommandType, EventType
 from bot.domain import utcnow
+from bot.instruments import ai_pairs, client_symbols
 from bot.telegram_text import EVENT_CONSUMER, MODE_COMMANDS, event_stale, format_event, format_status, parse_command
 
 CLIENT_COMMANDS = ["start", "help", "status", "off", "watch", "approve", "auto", "closeall", "ai"]
@@ -70,7 +71,7 @@ class ClientsMixin:
         if not _usable(user) or user.link_expires_at is None or user.link_expires_at <= utcnow():
             return "That code is invalid or has expired: get a new one on the dashboard's My account page."
         if chat_id == self.chat_id:
-            return "This is the owner's chat: link a client from their own Telegram."
+            return "This is the administrator's chat: link a client from their own Telegram."
         previous = self.repo.user_by_chat(chat_id)
         if previous is not None and previous.id != user.id:  # one user per chat
             self.repo.update_user(previous.id, telegram_chat_id=None)
@@ -95,16 +96,22 @@ class ClientsMixin:
                     out[a.id] = u.telegram_chat_id
         return out
 
-    def ai_client_states(self) -> list[tuple[int, dict]]:
-        """(account id, state) of every active client account whose bot is online with its AI scanner on."""
+    def ai_client_states(self) -> list[tuple[int, dict, frozenset[str] | None]]:
+        """(account id, state, AI pairs) of every active client account whose bot is online with its AI scanner on.
+        The AI pairs (FR-39) are read fresh: the client's choice within the administrator's client instruments; None
+        for an administrator's own account."""
         out = []
+        offered = None
         for a in self.repo.accounts(status="active"):
             b = self.bus.for_account(a.id)
             if a.id == OWNER_ACCOUNT or not b.bot_online(self.settings.heartbeat_stale_s):
                 continue
             state = b.read_state()
             if state and state.get("ai_auto"):
-                out.append((a.id, state))
+                if a.user_id is not None and offered is None:
+                    offered = client_symbols(self.repo)
+                pairs = frozenset(ai_pairs(a.ai_symbols, offered)) if a.user_id is not None else None
+                out.append((a.id, state, pairs))
         return out
 
     async def ai_targets(self) -> list[Target]:
@@ -114,7 +121,7 @@ class ClientsMixin:
             return lambda cmd: asyncio.to_thread(b.send_command, cmd, 30.0)
 
         rows = await asyncio.to_thread(self.ai_client_states)
-        return [Target(aid, state, sender(aid)) for aid, state in rows]
+        return [Target(aid, state, sender(aid), pairs) for aid, state, pairs in rows]
 
     # answers --------------------------------------------------------------------------------------
 
@@ -128,11 +135,14 @@ class ClientsMixin:
 
     def client_ai_status(self, accounts: list) -> str:
         parts = []
+        offered = client_symbols(self.repo)
         for a in accounts:
             b = self.bus.for_account(a.id)
             state, scan = b.read_state() or {}, b.read_ai_scan()
+            pairs = ai_pairs(a.ai_symbols, offered)
             lines = [f"#{a.id} {a.label}: AI scanner {'ON' if state.get('ai_auto') else 'off'}, mode "
-                     f"{str(state.get('mode', '?')).upper()}. /ai on | /ai off"]
+                     f"{str(state.get('mode', '?')).upper()}. /ai on | /ai off",
+                     f"AI pairs: {', '.join(pairs) or 'none (choose them in the dashboard Settings)'}"]
             if scan:
                 lines.append(f"Last scan {scan['at'][11:16]} UTC:")
                 lines += [f"• {sym}: {what}" for sym, what in (scan.get("results") or {}).items()]
@@ -152,7 +162,7 @@ class ClientsMixin:
             return CLIENT_HELP, None
         accounts = await asyncio.to_thread(self.client_accounts, user)
         if not accounts:
-            return "No active account yet: the owner activates your MT5 account after you connect it.", None
+            return "No active account yet: the administrator activates your MT5 account after you connect it.", None
         if word == "status":
             return await asyncio.to_thread(self.client_status, accounts), None
         if word == "ai":
@@ -160,7 +170,7 @@ class ClientsMixin:
             if arg not in ("on", "off"):
                 return await asyncio.to_thread(self.client_ai_status, accounts), None
             if arg == "on" and getattr(self, "scanner", None) is None:
-                return "The AI scanner is not available right now (the owner's AI service is off).", None
+                return "The AI scanner is not available right now (the administrator's AI service is off).", None
             word = f"ai_{arg}"
         if len(accounts) == 1:
             return await self.client_command(user, accounts[0].id, word), None

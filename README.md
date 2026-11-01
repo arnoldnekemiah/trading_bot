@@ -378,14 +378,25 @@ Done (phase B, 2026-10-30, tested on the mock adapter):
   Lost phone: a recovery code, the admin's "Reset 2FA", or for the owner `.venv/bin/python -m api.auth reset-2fa`.
 - **Users** (Admin → Users): invite by email (a one-time link to send yourself, 7 days), access end date, suspend
   (their bots go Off), new invite link (also resets a forgotten password), reset 2FA.
-- **Accounts** (Admin → Accounts): clients connect their Exness MT5 account on **My account**; it waits as pending
+- **Accounts** (Administration → Accounts): clients connect their Exness MT5 account on **Settings → MT5 account**;
+  it waits as pending
   until you activate it. Risk % per account, never above yours. **Allow live trading** per account (off by default,
   confirmed each way; its executor also needs `ALLOW_LIVE=true` in its own environment). The sidebar's account picker
   shows any account's Live, Journal and Analytics. To run one client account on this Mac's single terminal by hand:
   [docs/mac-client-account.md](docs/mac-client-account.md).
 - **MT5 passwords** are sealed to the trading node's key (`bot/sealed.py`); the API can seal, never read them back.
-- **Telegram per user** (`bot/telegram_clients.py`): a client links their chat with a code from My account and
+- **Telegram per user** (`bot/telegram_clients.py`): a client links their chat with a code from Settings → Telegram and
   gets their accounts' events and Yes/No approvals; your chat is unchanged.
+- **Dashboard areas (FR-40)**: you are the **Administrator** (never "owner" in what users read). Overview (every
+  account at a glance, View opens it), Trading (Live, Signals, Journal, Analytics per account: the only pages with
+  the account picker, with a banner while you view a client's account), Strategies (your bot: strategy monitor and
+  switches, backtest vs live, settings) and Administration (Users, Accounts, Instruments, Errors & audit). Clients
+  get Live, Signals, Journal, Analytics and Settings (Trading, MT5 account, Telegram, Security).
+- **Instruments for clients (FR-39)**: Administration → Instruments lists every pair with its spread cap (editable,
+  saved as a new risk version), strategies and AI policy, and the pairs offered to client accounts (a versioned
+  list; nothing until you save one). A client account trades only offered pairs, rule signals and AI alike, and
+  picks its AI pairs among them in Settings → Trading. ETHUSD, LTCUSD and XRPUSD are watched and AI Yes/No only
+  until tested; set their spread caps there first, or every order on them is blocked.
 - **AI scanner for clients** (owner decision 2026-10-31): a client switches it for their own account with `/ai on|off`
   in their chat or the Live page's AI scanner tab (off after every restart of their bot). Your hourly scan serves
   every account whose scanner is on (one AI read per pair for all): in Auto their strong/moderate ideas on XAUUSD,

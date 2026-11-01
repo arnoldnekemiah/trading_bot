@@ -9,6 +9,12 @@ import streamlit as st
 
 from dashboard import fmt
 
+ADMIN = "the administrator"  # client-facing name of the owner (FR-40); never "owner" in what users read
+
+
+def account_label(a: dict) -> str:
+    """An account's name as people read it: account 1 is stored as "owner" (DB value) but shown as "Your bot"."""
+    return "Your bot" if a.get("id") == 1 and a.get("label") in (None, "owner") else str(a.get("label") or "")
 MODE_TONE = {"off": "gray", "watch": "blue", "approve": "orange", "auto": "green"}
 MODE_ICON = {"off": ":material/power_settings_new:", "watch": ":material/visibility:",
              "approve": ":material/front_hand:", "auto": ":material/bolt:"}

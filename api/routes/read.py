@@ -54,10 +54,20 @@ def get_approvals(sc: Scope = Depends(scoped)) -> list[dict]:
     return sc.bus.pending_approvals()
 
 
+def _shown(request: Request, actor):
+    """An actor as the dashboard shows it: the administrator's login becomes "Administrator" (clients never see the
+    administrator's login name)."""
+    if actor is None:
+        return None
+    base = actor.split(":", 1)[1] if actor.startswith("telegram:") else actor
+    return "Administrator" if base in ("owner", request.app.state.settings.owner_username) else actor
+
+
 @router.get("/signals")
-def get_signals(status: str | None = None, symbol: str | None = None, limit: int = Query(200, le=2000),
-                sc: Scope = Depends(scoped)) -> list[dict]:
-    return [row_to_dict(r) for r in sc.repo.signals(limit, status, symbol)]
+def get_signals(request: Request, status: str | None = None, symbol: str | None = None,
+                limit: int = Query(200, le=2000), sc: Scope = Depends(scoped)) -> list[dict]:
+    return [{**d, "decided_by": _shown(request, d.get("decided_by"))}
+            for d in (row_to_dict(r) for r in sc.repo.signals(limit, status, symbol))]
 
 
 @router.get("/trades")
@@ -97,8 +107,9 @@ def get_equity(start: datetime | None = None, end: datetime | None = None,
 
 
 @router.get("/mode-changes")
-def get_mode_changes(limit: int = 100, sc: Scope = Depends(scoped)) -> list[dict]:
-    return [row_to_dict(r) for r in sc.repo.mode_changes(limit)]
+def get_mode_changes(request: Request, limit: int = 100, sc: Scope = Depends(scoped)) -> list[dict]:
+    return [{**d, "actor": _shown(request, d.get("actor"))}
+            for d in (row_to_dict(r) for r in sc.repo.mode_changes(limit))]
 
 
 def _admin_view(request: Request, p: Principal, account: int | None):

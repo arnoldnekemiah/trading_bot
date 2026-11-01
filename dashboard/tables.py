@@ -11,9 +11,9 @@ from dashboard.charts import SYMBOL_ORDER
 
 SIGNAL_COLUMNS = ["created_at", "strategy", "symbol", "side", "entry", "sl", "tp", "mode", "status", "status_reason",
                   "decided_by", "id"]
-ERROR_COLUMNS = ["time", "component", "message", "details"]
+ERROR_COLUMNS = ["time", "account", "component", "message", "details"]
 MODE_COLUMNS = ["time", "from_mode", "to_mode", "actor", "source", "reason"]
-REFUSAL_COLUMNS = ["time", "actor", "source", "to", "why"]
+REFUSAL_COLUMNS = ["time", "account", "actor", "source", "to", "why"]
 
 
 def _frame(rows: list[dict], columns: list[str], time_cols: tuple[str, ...]) -> pd.DataFrame:
@@ -34,8 +34,12 @@ def signals_frame(rows: list[dict]) -> pd.DataFrame:
     return _frame(rows, SIGNAL_COLUMNS, ("created_at",))
 
 
+def _account(v) -> str:
+    return "-" if v is None else f"#{v}"
+
+
 def errors_frame(rows: list[dict]) -> pd.DataFrame:
-    df = _frame(rows, ERROR_COLUMNS, ("time",))
+    df = _frame([{**r, "account": _account(r.get("account_id"))} for r in rows], ERROR_COLUMNS, ("time",))
     if len(df):
         df["details"] = df["details"].map(lambda d: json.dumps(d, default=str) if d else "")
     return df
@@ -47,7 +51,8 @@ def mode_changes_frame(rows: list[dict]) -> pd.DataFrame:
 
 def refusals_frame(audit_rows: list[dict]) -> pd.DataFrame:
     """Audit rows of action mode_change_refused: who asked for which mode and why the bot said no."""
-    rows = [{"time": r.get("time"), "actor": r.get("actor"), "source": r.get("source"),
+    rows = [{"time": r.get("time"), "account": _account(r.get("account_id")), "actor": r.get("actor"),
+             "source": r.get("source"),
              "to": (r.get("details") or {}).get("to"), "why": (r.get("details") or {}).get("why")}
             for r in audit_rows]
     return _frame(rows, REFUSAL_COLUMNS, ("time",))
@@ -116,16 +121,21 @@ def strategies_by_symbol(configs: dict[str, list[str]]) -> dict[str, list[str]]:
 
 
 def market_watch(state: dict, caps: dict[str, float | None], configs: dict[str, list[str]]) -> list[dict]:
-    """One card per quoted instrument: prices, spread against its cap, trades today, strategies on it."""
+    """One card per quoted instrument: prices, spread against its cap, trades today, strategies on it, and for a
+    client account whether it is offered to it and one of its AI pairs (the bot's own state: no admin calls)."""
     by_sym = strategies_by_symbol(configs)
     today = (state.get("today") or {}).get("trades_today") or {}
     open_syms = {p.get("symbol") for p in state.get("positions") or [] if p.get("ours")}
+    inst = state.get("instruments") or {}
+    offered, ai = inst.get("offered"), inst.get("ai")
     order = {s: i for i, s in enumerate(SYMBOL_ORDER)}
     rows = []
     for sym, q in sorted((state.get("quotes") or {}).items(), key=lambda kv: (order.get(kv[0], 99), kv[0])):
         rows.append({"symbol": sym, "bid": q.get("bid"), "ask": q.get("ask"), "spread": q.get("spread_pts"),
-                     "cap": caps.get(sym), "trades_today": today.get(sym, 0), "open": sym in open_syms,
-                     "strategies": [strategy_label(n) for n in by_sym.get(sym, [])]})
+                     "cap": caps.get(sym, q.get("max_spread")), "trades_today": today.get(sym, 0),
+                     "open": sym in open_syms, "strategies": [strategy_label(n) for n in by_sym.get(sym, [])],
+                     "offered": None if offered is None else sym in offered,
+                     "ai": None if ai is None else sym in ai})
     return rows
 
 

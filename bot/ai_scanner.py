@@ -240,6 +240,7 @@ class Target:
     account_id: int
     state: dict | None
     command: Callable[[Command], Awaitable[Ack | None]]
+    symbols: frozenset[str] | None = None  # a client account's AI pairs (FR-39); None = every watched pair
 
     @property
     def owner(self) -> bool:
@@ -326,6 +327,8 @@ class AiScanner:
         live: list[Target] = []
         for t in targets:
             why = state_skip(t.state, sym, now)
+            if why is None and t.symbols is not None and sym not in t.symbols:
+                why = "not one of this account's AI pairs"
             if why is None and t.owner and any(i.symbol == sym for i in self.ideas.values()):
                 why = "an idea on it is waiting for your Yes/No"
             if why:

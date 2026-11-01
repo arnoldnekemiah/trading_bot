@@ -153,7 +153,14 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   rule for forex, crypto swap check. The news calendar survives a failing feed (the archived week is read back at
   start-up) and reports itself stale after 12 h without an answer: a warning to the owner, entries are not blocked
   (owner decision 2026-10-30). A strategy that raises on 3 candles in a row is switched off for that pair; the other
-  pairs keep trading.
+  pairs keep trading. The spread guard (a spread above the cap for `spread_breach_seconds` -> Off) looks only at
+  activated pairs (enabled in a strategy and switched on; on a client account also offered to it) or pairs holding a
+  bot position, and only while their market is open: a closed market's stale quote is never a breach (owner decision
+  2026-11-01, after a client account fell back to Off 22 times on closed EURUSD/GBPUSD). An instrument the broker
+  cannot read (not in Market Watch, unknown name) fails only that instrument's call and that signal, never the MT5
+  link or the account's mode; one published signal that fails never stops the next one. Live client accounts whose
+  client kept "Default" use the owner's `live_default_risk_pct` (risk config, null = the risk per trade), capped by
+  the risk per trade; a client's own value always wins.
 - FR-10 Any breached limit blocks new orders and can force Off. The daily-loss and drawdown limits measure only the
   bot's own trades (closed live trades plus the floating result of its open positions; drawdown from the peak of
   their result since `drawdown_peak_since`): manual trades, deposits, withdrawals and demo resets never lock the bot
@@ -305,6 +312,24 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   trades each idea with the live exits and compares it with its mirror trade; capped spend; report
   `docs/ai-replay-report.md`. (c) Currency exposure cap `max_same_currency_direction` in the risk config (owner's
   value, null = off): no new entry while that many open bot trades hold the same currency in the same direction.
+- FR-39 Instruments for clients (owner decisions 2026-10-31). More crypto: ETHUSD, LTCUSD and XRPUSD join the watchlist
+  (crypto trades every day; the forex weekend rule skips it). Untested, they are AI Yes/No only: not in
+  `AUTO_SYMBOLS`, no rule strategy until an AI replay or a lab run proves them; every order on a pair still needs
+  its spread cap. The administrator keeps one versioned list of the pairs client accounts may trade
+  (`client_instruments`, Administration → Instruments, `GET/PUT /admin/instruments`; nothing is offered until it is
+  saved). Every trade on a client account, a published rule signal, an AI idea or a Yes on an approval, must be on
+  it; the client picks their AI pairs within it (`accounts.ai_symbols`, null = every offered pair; Settings →
+  Trading, `PATCH /accounts/{id}`). Client executors re-read the list, their AI pairs, a new risk version and their
+  risk % every minute (no restart); the AI scan skips a client's other pairs before any model call. The
+  administrator's own account is not limited. The one-trade-a-day count covers every pair traded today.
+- FR-40 Administrator and client areas (owner decision 2026-10-31, "Administrator", never "owner", in what users read).
+  Administrator: Overview of every account (bot, mode, AI, demo/LIVE, equity, today's bot result, waiting Yes/No,
+  View); Trading pages per account (the only place with the account picker; a banner while viewing a client's
+  account); Strategies (their own bot: strategy monitor, switches, backtest vs live, settings); Administration
+  (users, accounts with live switch and AI pairs, instruments with spread caps, errors & audit across accounts).
+  Client: Live (approvals first, Positions, Market watch from their bot's own state, their AI scanner, Calendar),
+  Signals, Journal, Analytics, and Settings (Trading: risk %, AI scanner and AI pairs; MT5 account; Telegram with
+  QR; Security). The administrator's login shows as "Administrator" in chats and lists.
 
 ## Non-functional requirements
 

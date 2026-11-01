@@ -27,7 +27,7 @@ import pandas as pd
 from loguru import logger
 
 from bot import retcodes as rc
-from bot.adapters.base import AdapterError, MT5Adapter
+from bot.adapters.base import AdapterError, MT5Adapter, SymbolUnavailable
 from bot.domain import (
     AccountInfo,
     AccountTradeMode,
@@ -93,6 +93,7 @@ class MT5Client:
         self.state = ConnectionState.DISCONNECTED
         self.account: AccountInfo | None = None
         self._names: dict[str, str] = {}  # base -> broker
+        self._unknown: set[str] = set()  # bases this broker does not list (this session): no symbols_get each time
         self._bases: dict[str, str] = {}  # broker -> base
         self._specs: dict[str, SymbolSpec] = {}
         self._step: dict[str, Any] | None = None  # per-step snapshot (positions, server time); None = no caching
@@ -146,6 +147,7 @@ class MT5Client:
                 self.check_account(acc)
                 self.account = acc
                 self._names.clear()
+                self._unknown.clear()
                 self._bases.clear()
                 self._specs.clear()  # contract specs are re-read every session (FR-2)
                 self._set_state(ConnectionState.CONNECTED)
@@ -193,6 +195,9 @@ class MT5Client:
         try:
             with self._lock:
                 result = fn(*args)
+        except SymbolUnavailable as e:  # one instrument, not the link: the connection stays up
+            logger.bind(mt5_call=name).warning("mt5 {} failed for one instrument: {}", name, e)
+            raise
         except AdapterError as e:
             logger.bind(mt5_call=name).error("mt5 {} failed: {}", name, e)
             self._set_state(ConnectionState.DISCONNECTED)
@@ -220,9 +225,15 @@ class MT5Client:
     # ------------------------------------------------------------------ symbols
 
     def broker_name(self, base: str) -> str:
+        if base in self._unknown:
+            raise KeyError(f"{base}: not listed by this broker")
         if base not in self._names:
             names = self._call("symbols_get", self.adapter.symbol_names)
-            broker = resolve_symbol(base, names)
+            try:
+                broker = resolve_symbol(base, names)
+            except KeyError:
+                self._unknown.add(base)
+                raise
             self._names[base], self._bases[broker] = broker, base
         return self._names[base]
 

@@ -146,7 +146,8 @@ class AnalysisMixin:
         if signal is None:
             return False, f"no {strategy} setup on {symbol} now: {view.get('decision')}"
         if not view["enabled"]:
-            signal = replace(signal, reason=f"{signal.reason} [owner-confirmed; strategy not enabled on {symbol}]")
+            signal = replace(signal, reason=f"{signal.reason} [confirmed by the administrator; strategy not enabled "
+                                            f"on {symbol}]")
         return self.take_signal(signal, actor, cfg, bars)
 
     def plan_item(self, name: str, cfg: StrategyConfig, sym: str, bars: pd.DataFrame) -> dict | None:

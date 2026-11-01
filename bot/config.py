@@ -77,7 +77,7 @@ class Settings(BaseSettings):
     heartbeat_stale_s: float = 20.0
     display_tz: str = "Africa/Kampala"
     # instruments the bot analyses and briefs on (favourites first), whether or not a strategy trades them
-    watchlist: str = "XAUUSD,BTCUSD,EURUSD,GBPUSD,USDJPY"
+    watchlist: str = "XAUUSD,BTCUSD,EURUSD,GBPUSD,USDJPY,ETHUSD,LTCUSD,XRPUSD"
     briefing_utc: str = "06:00"  # Telegram morning briefing (09:00 Kampala); empty = no briefing
     ai_scan_minutes: int = 60  # AI scanner (FR-36, /ai on): minutes between scans of the watchlist
     # dead-man's switch: the bot GETs this URL every minute while its loop, Redis and Postgres are healthy, so an
@@ -179,6 +179,10 @@ class RiskConfig(BaseModel):
     # the minimum lot anyway if it risks at most this % of equity (100 = always, as long as one stop-out cannot cost
     # more than the whole equity). With null such signals are refused ("size below the minimum").
     min_lot_max_risk_pct: float | None = Field(None, gt=0, le=100)
+    # Live client accounts (owner's choice, null = the risk per trade above): the risk per trade of a client account
+    # allowed to trade live whose client kept "Default"; never above the risk per trade above. A client's own value
+    # always wins. Set on Administration -> Accounts.
+    live_default_risk_pct: float | None = Field(None, gt=0, le=100)
     # Currency exposure cap (owner's choice, null = off): no new entry when this many open bot trades already hold
     # the same currency in the same direction (EURUSD sell + GBPUSD sell are both long USD).
     max_same_currency_direction: int | None = Field(None, ge=1)

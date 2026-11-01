@@ -40,6 +40,10 @@ class Api:
         return cls(os.environ.get("API_URL", "http://localhost:8000"), st.session_state.get("token"),
                    st.session_state.get("account_id"))
 
+    def scoped(self, account: int | None) -> Api:
+        """The same session addressed to another account (None: the administrator's default, account 1)."""
+        return Api(self.base, self.token, account)
+
     def _headers(self) -> dict:
         return {"X-Source": "dashboard", **({"Authorization": f"Bearer {self.token}"} if self.token else {})}
 
@@ -81,6 +85,9 @@ class Api:
 
     def post(self, path: str, json: dict | None = None) -> Any:
         return self._req("POST", path, json=json or {})
+
+    def put(self, path: str, json: dict | None = None) -> Any:
+        return self._req("PUT", path, json=json or {})
 
     def patch(self, path: str, json: dict | None = None) -> Any:
         return self._req("PATCH", path, json=json or {})

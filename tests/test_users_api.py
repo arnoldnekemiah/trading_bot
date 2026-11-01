@@ -178,6 +178,41 @@ def test_only_the_admin_allows_live_trading_and_it_is_audited(api):
     assert repo.get_account(acct).allow_live is False
 
 
+def test_the_administrator_offers_instruments_and_clients_pick_their_ai_pairs(api):
+    """FR-39: the administrator's versioned client list; each client's AI pairs inside it."""
+    client, repo, _, _ = api
+    h = client_login(client)
+    acct = connect(client, h)["id"]
+    me = client.get("/me", headers=h).json()
+    assert me["client_instruments"] == [] and me["mfa"] is True
+    assert client.put("/admin/instruments", json={"symbols": ["BTCUSD"]}, headers=h).status_code == 403
+    assert client.put("/admin/instruments", json={"symbols": ["DOGEUSD"]}, headers=client.owner).status_code == 422
+    out = client.put("/admin/instruments", json={"symbols": ["btcusd", "XAUUSD"]}, headers=client.owner).json()
+    assert out["offered"] == ["BTCUSD", "XAUUSD"] and isinstance(out["warnings"], list)
+    assert {i["symbol"]: i["offered"] for i in out["instruments"]}["EURUSD"] is False
+    assert repo.audit_log(action="instruments_saved")[0].details["symbols"] == ["BTCUSD", "XAUUSD"]
+    assert client.get("/me", headers=h).json()["client_instruments"] == ["BTCUSD", "XAUUSD"]
+    r = client.patch(f"/accounts/{acct}", json={"ai_symbols": ["EURUSD"]}, headers=h)
+    assert r.status_code == 422 and "not offered" in r.text
+    out = client.patch(f"/accounts/{acct}", json={"ai_symbols": ["xauusd"]}, headers=h).json()
+    assert out["ai_symbols"] == ["XAUUSD"] and out["ai_pairs"] == ["XAUUSD"] and out["offered"] == ["BTCUSD", "XAUUSD"]
+    out = client.patch(f"/accounts/{acct}", json={"ai_symbols": None}, headers=h).json()
+    assert out["ai_symbols"] is None and out["ai_pairs"] == ["BTCUSD", "XAUUSD"]
+    out = client.patch(f"/admin/accounts/{acct}", json={"ai_symbols": ["BTCUSD"]}, headers=client.owner).json()
+    assert out["ai_pairs"] == ["BTCUSD"]
+    assert client.get("/admin/instruments", headers=client.owner).json()["version"] == 1
+
+
+def test_account_dict_shows_the_default_risk_the_account_uses(api, risk_cfg_complete):
+    client, repo, _, _ = api
+    repo.save_config("risk", {**risk_cfg_complete.model_dump(), "live_default_risk_pct": 0.1}, "owner")  # ceiling 1
+    h = client_login(client)
+    acct = connect(client, h)["id"]
+    assert client.get("/me", headers=h).json()["accounts"][0]["default_risk_pct"] == 1.0  # demo: the ceiling
+    out = client.patch(f"/admin/accounts/{acct}", json={"allow_live": True}, headers=client.owner).json()
+    assert out["default_risk_pct"] == 0.1  # live allowed: the administrator's live default
+
+
 def test_login_lockout_after_five_failures(api):
     client, repo, _, _ = api
     for _ in range(5):

@@ -51,7 +51,7 @@ def password_step() -> None:
                 st.session_state["mfa"] = {"token": r["mfa_token"], "enroll": bool(r["enroll_required"]),
                                            "name": user.strip()}
                 st.rerun()
-    st.caption("Every action here is audited. Forgot your password? Ask the owner for a new invite link.")
+    st.caption("Every action here is audited. Forgot your password? Ask the administrator for a new invite link.")
 
 
 def code_step(mfa: dict) -> None:
@@ -68,8 +68,8 @@ def code_step(mfa: dict) -> None:
                     if left is not None:
                         st.session_state["recovery_warning"] = left
                     _enter(r["access_token"])
-        st.caption("Lost your phone? Type one of your recovery codes instead (each works once), or ask the owner to "
-                   "reset your 2FA.")
+        st.caption("Lost your phone? Type one of your recovery codes instead (each works once), or ask the "
+                   "administrator to reset your 2FA.")
         _restart()
 
 

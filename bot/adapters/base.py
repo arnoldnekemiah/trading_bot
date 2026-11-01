@@ -17,6 +17,11 @@ class AdapterError(RuntimeError):
     """The bridge/terminal failed (not a trade rejection). mt5_client treats it as a lost connection."""
 
 
+class SymbolUnavailable(AdapterError):
+    """One instrument cannot be read (not in this account's Market Watch, unknown to the broker): the link itself is
+    fine, so mt5_client does not mark it down. Only that instrument's step fails."""
+
+
 @runtime_checkable
 class MT5Adapter(Protocol):
     name: str

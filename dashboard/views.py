@@ -1,8 +1,9 @@
 """Dashboard pages (FR-19 to FR-23, FR-34, FR-36, FR-37) in the Neketrader look (dashboard/ui.py). Every page talks
 only to the API (dashboard/client.py); the bot applies and audits every action.
 
-Clients see the same Live, Signals, Journal and Analytics pages for their own account, without the owner's controls
-(strategy monitor and switches, AI scanner): those are admin-only in the API too."""
+Clients see the same Live, Signals, Journal and Analytics pages for their own account (with their own AI scanner),
+without the administrator's controls (Strategies, Settings, Administration): those are admin-only in the API too
+(FR-40)."""
 
 from __future__ import annotations
 
@@ -118,7 +119,7 @@ def _k(api: Api) -> tuple:
 
 
 def _is_admin() -> bool:
-    return st.session_state.get("role", "admin") == "admin"
+    return st.session_state.get("role") == "admin"  # fail closed: no role, no administrator controls
 
 
 # --------------------------------------------------------------------------- Live (FR-19)
@@ -134,8 +135,7 @@ def _status_badges(s: dict, state: dict) -> list[tuple]:
         items.append((f"{str(acc.get('trade_mode', '?')).title()} #{acc.get('login', '?')}",
                       "blue" if demo else "orange", ":material/account_balance:"))
     on = bool(state.get("ai_auto"))
-    if _is_admin():
-        items.append((f"AI scanner {'ON' if on else 'off'}", "violet" if on else "gray", ":material/psychology:"))
+    items.append((f"AI scanner {'ON' if on else 'off'}", "violet" if on else "gray", ":material/psychology:"))
     if age is not None:
         items.append((f"heartbeat {age:.0f}s", "gray" if age < 10 else "orange", ":material/favorite:"))
     return items
@@ -154,6 +154,32 @@ def _next_event(state: dict) -> str:
     return "No high-impact event ahead in the calendar."
 
 
+def _approvals(api: Api) -> None:
+    """Yes/No requests first on the page: they expire within minutes."""
+    approvals = _call(api.get, "/approvals") or []
+    if not approvals:
+        return
+    ui.card_title(f"Waiting for your answer · {len(approvals)}")
+    for a in approvals:
+        with st.container(border=True):
+            left, yes, no = st.columns([5, 1, 1], vertical_alignment="center")
+            secs = max(0, int(a.get("expires_ts", 0) - datetime.now(UTC).timestamp()))
+            with left:
+                buy = a["side"] == "buy"
+                ui.badges([(a["side"].upper(), "green" if buy else "red",
+                            ":material/trending_up:" if buy else ":material/trending_down:"),
+                           (a["symbol"], "blue"), (tables.strategy_label(a.get("strategy")), "gray"),
+                           (f"expires in {secs}s", "orange", ":material/timer:")])
+                st.markdown(f"**{a.get('volume')} lots @ {a['entry']}** · SL {a['sl']} · TP {a['tp']}  \n"
+                            f"{a.get('reason', '')}")
+                st.caption(a.get("risk", ""))
+            if yes.button("Yes", key=f"ap_{a['signal_id']}", type="primary", icon=":material/check:",
+                          width="stretch"):
+                _report(_call(api.post, f"/signals/{a['signal_id']}/approve"))
+            if no.button("No", key=f"rj_{a['signal_id']}", icon=":material/close:", width="stretch"):
+                _report(_call(api.post, f"/signals/{a['signal_id']}/reject"))
+
+
 def live() -> None:
     api = _api()
 
@@ -170,6 +196,7 @@ def live() -> None:
         ui.header("Live", f"Kampala {fmt.local(datetime.now(UTC))} · broker "
                           f"{fmt.broker(state.get('server_time'), state.get('broker_offset_s', 0))}",
                   _status_badges(s, state))
+        _approvals(api)
 
         c = st.columns(5)
         ui.kpi(c[0], "Mode", MODE_LABEL.get(mode, mode).upper(), help=MODE_HELP.get(mode))
@@ -189,8 +216,8 @@ def live() -> None:
 
         if state.get("risk_missing"):
             st.warning("Risk limits are not set, so Approve and Auto stay disabled. " +
-                       ("Set them on the Settings page: " if _is_admin() else "The owner sets them: ")
-                       + ", ".join(state["risk_missing"]), icon=":material/warning:")
+                       ("Set them on Strategies → Settings: " + ", ".join(state["risk_missing"]) if _is_admin()
+                        else f"Waiting for {ui.ADMIN} to finish the risk settings."), icon=":material/warning:")
         left, right = st.columns([3, 2])
         with left, ui.card("Risk budget · bot trades only"):
             for key, label in (("daily_loss_used", "Daily loss limit"), ("drawdown_used", "Max drawdown")):
@@ -204,49 +231,14 @@ def live() -> None:
             st.markdown(_next_event(state))
             _last_result()
 
-        approvals = _call(api.get, "/approvals") or []
-        if approvals:
-            st.subheader("Waiting for your answer")
-        for a in approvals:
-            with st.container(border=True):
-                left, yes, no = st.columns([5, 1, 1], vertical_alignment="center")
-                secs = max(0, int(a.get("expires_ts", 0) - datetime.now(UTC).timestamp()))
-                with left:
-                    buy = a["side"] == "buy"
-                    ui.badges([(a["side"].upper(), "green" if buy else "red",
-                                ":material/trending_up:" if buy else ":material/trending_down:"),
-                               (a["symbol"], "blue"), (tables.strategy_label(a.get("strategy")), "gray"),
-                               (f"expires in {secs}s", "orange", ":material/timer:")])
-                    st.markdown(f"**{a.get('volume')} lots @ {a['entry']}** · SL {a['sl']} · TP {a['tp']}  \n"
-                                f"{a.get('reason', '')}")
-                    st.caption(a.get("risk", ""))
-                if yes.button("Yes", key=f"ap_{a['signal_id']}", type="primary", icon=":material/check:",
-                              width="stretch"):
-                    _report(_call(api.post, f"/signals/{a['signal_id']}/approve"))
-                if no.button("No", key=f"rj_{a['signal_id']}", icon=":material/close:", width="stretch"):
-                    _report(_call(api.post, f"/signals/{a['signal_id']}/reject"))
-
-        if not _is_admin():  # a client: no strategy monitor (the owner's settings); their own AI scanner
-            tabs = st.tabs(["Positions", "Market watch", "AI scanner", "Calendar"], key="live_tabs")
-            with tabs[0]:
-                _positions(state)
-            with tabs[1]:
-                _market_watch(api, state)
-            with tabs[2]:
-                _ai_panel(api, state, s.get("ai_scan"))
-            with tabs[3]:
-                _events_panel(state)
-            return
-        tabs = st.tabs(["Positions", "Market watch", "Strategy monitor", "AI scanner", "Calendar"], key="live_tabs")
+        tabs = st.tabs(["Positions", "Market watch", "AI scanner", "Calendar"], key="live_tabs")
         with tabs[0]:
             _positions(state)
         with tabs[1]:
             _market_watch(api, state)
         with tabs[2]:
-            _strategy_monitor(api, state)
-        with tabs[3]:
             _ai_panel(api, state, s.get("ai_scan"))
-        with tabs[4]:
+        with tabs[3]:
             _events_panel(state)
 
     status_panel()
@@ -261,9 +253,9 @@ def _positions(state: dict) -> None:
         return
     df = pd.DataFrame(pos)
     df["opened"] = df["time"].map(fmt.short)
-    df["owner"] = df["ours"].map({True: "bot", False: "manual"})
+    df["opened by"] = df["ours"].map({True: "bot", False: "manual"})
     df["side"] = df["side"].map(lambda s: tables.SIDE_LABEL.get(s, s))
-    cols = ["symbol", "side", "volume", "price_open", "price_current", "sl", "tp", "profit", "owner", "opened",
+    cols = ["symbol", "side", "volume", "price_open", "price_current", "sl", "tp", "profit", "opened by", "opened",
             "ticket"]
     st.dataframe(ui.styled(df[[c for c in cols if c in df]], ("profit",),
                            {"profit": "{:+,.2f}", "volume": "{:.2f}", "price_open": fmt.price,
@@ -271,7 +263,9 @@ def _positions(state: dict) -> None:
 
 
 def _market_watch(api: Api, state: dict) -> None:
-    rows = tables.market_watch(state, _caps(api, _k(api)), _enabled(api, _k(api)))
+    # clients get caps and pairs from their bot's state: the strategy and risk configs are the administrator's
+    admin = _is_admin()
+    rows = tables.market_watch(state, _caps(api, _k(api)) if admin else {}, _enabled(api, _k(api)) if admin else {})
     if not rows:
         ui.empty("No quotes yet: the bot publishes them while MT5 is connected.", ":material/query_stats:")
         return
@@ -287,8 +281,13 @@ def _market_watch(api: Api, state: dict) -> None:
                      (f"{r['trades_today']}/1 today", "green" if r["trades_today"] else "gray")]
             if r["open"]:
                 items.append(("position open", "blue", ":material/work:"))
+            if r["offered"] is False:
+                items.append(("not offered", "gray", ":material/block:"))
+            elif r["ai"]:
+                items.append(("AI pair", "violet", ":material/psychology:"))
             ui.badges(items)
-            st.caption(" · ".join(r["strategies"]) or "no strategy on this pair")
+            if admin:
+                st.caption(" · ".join(r["strategies"]) or "no strategy on this pair")
 
 
 def _strategy_monitor(api: Api, state: dict) -> None:
@@ -389,12 +388,20 @@ def _controls(api: Api) -> None:
         if c2.button("Close all", disabled=not sure, icon=":material/cancel:", width="stretch"):
             _report(_call(api.post, "/close-all"))
 
-    if not _is_admin():
-        return
-    with st.expander("Strategy & pair switches", icon=":material/toggle_on:"):
+
+
+# --------------------------------------------------------------------------- Strategies (administrator, FR-40)
+
+
+def _owner_api() -> Api:
+    """The administrator's own bot (account 1), whatever account the sidebar picked: strategies are global."""
+    return _api().scoped(None)
+
+
+def _switches(api: Api, state: dict) -> None:
+    with ui.card("Strategy & pair switches"):
         st.caption("Pause a strategy, or one pair of it, without changing its settings (Settings or a profile "
                    "choose the pairs).")
-        state = ((_call(api.get, "/status") or {}).get("state")) or {}
         switches = state.get("switches", {})
 
         def toggle(key: str, strat: str, symbol: str | None) -> None:
@@ -412,6 +419,20 @@ def _controls(api: Api) -> None:
                 k = f"sw_{strat}_{sym}"
                 col.toggle(sym, value=switches.get(f"{strat}:{sym}", True), key=k, on_change=toggle,
                            args=(k, strat, sym))
+
+
+def strategies() -> None:
+    """The rule strategies of the administrator's bot: why each did or did not trade, and their switches. Client
+    accounts trade the signals it publishes, on the pairs offered to clients (Administration → Instruments)."""
+    api = _owner_api()
+    s = _call(api.get, "/status") or {}
+    state = s.get("state") or {}
+    ui.header("Strategies", "Your bot (account 1): each strategy's check on its last closed candle, and the "
+                            "switches. Client accounts trade the signals it publishes.",
+              [("account 1 · your bot", "blue", ":material/smart_toy:")])
+    _last_result()
+    _strategy_monitor(api, state)
+    _switches(api, state)
 
 
 # --------------------------------------------------------------------------- filters
@@ -560,9 +581,11 @@ def trade_detail(api: Api, trade_id: int) -> None:
         c[0].metric("Slippage", f"{fmt.num(trade.get('slippage_points'), 1)} pts")
         c[1].metric("Spread at entry", f"{fmt.num(trade.get('spread_at_entry'), 1)} pts")
         st.markdown(f"**Why:** {sig.get('reason', '-')}")
+        versions = (f" · config v{trade.get('config_version')}, risk v{trade.get('risk_config_version')}"
+                    if _is_admin() else "")  # the administrator's config versions mean nothing to a client
         st.caption(f"Opened {fmt.local(trade.get('open_time'))} · closed {fmt.local(trade.get('close_time'))}  \n"
-                   f"Signal {sig.get('mode', '-')} · {sig.get('status', '-')} ({sig.get('status_reason') or ''}) · "
-                   f"config v{trade.get('config_version')}, risk v{trade.get('risk_config_version')}")
+                   f"Signal {sig.get('mode', '-')} · {sig.get('status', '-')} ({sig.get('status_reason') or ''})"
+                   + versions)
     if trade.get("orders"):
         with st.expander("MT5 order attempts and return codes", icon=":material/receipt_long:"):
             st.dataframe(pd.DataFrame(trade["orders"]), hide_index=True)
@@ -602,9 +625,15 @@ def signals() -> None:
 
 
 def errors() -> None:
-    api = _api()
-    ui.header("Errors & modes", "Who changed the mode and why, what the bot refused, and what went wrong.")
-    modes = _call(api.get, "/mode-changes", limit=100) or []
+    """Administration: errors and refusals of every account (an account column), mode changes of one account."""
+    api = _owner_api()  # no account: every account's errors and audit rows
+    ui.header("Errors & audit", "What went wrong and what the bots refused, on every account; who changed an "
+                                "account's mode and why.")
+    accts = _call(api.get, "/admin/accounts") or []
+    ids = [a["id"] for a in accts] or [1]
+    names = {a["id"]: f"#{a['id']} {a['label']}" for a in accts}
+    pick = st.selectbox("Mode changes of", ids, format_func=lambda i: names.get(i, f"#{i}"), key="er_account")
+    modes = _call(api.scoped(pick).get, "/mode-changes", limit=100) or []
     refused = _call(api.get, "/audit", action="mode_change_refused", limit=50) or []
     errs = _call(api.get, "/errors", limit=100) or []
     fallback = next((r for r in modes if r.get("to_mode") == "off" and r.get("actor") == "system"

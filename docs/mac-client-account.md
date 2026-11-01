@@ -12,7 +12,7 @@ What protects the accounts:
 - A client executor only attaches to the terminal: it never logs it in (it ignores `MT5_LOGIN` in `.env`), refuses a
   terminal on another MT5 login at connect, and refuses every order if the terminal is switched to another login
   while it runs.
-- A live account also needs **Allow live trading** on that account (Admin -> Accounts). Withdrawing it puts the
+- A live account also needs **Allow live trading** on that account (Administration -> Accounts). Withdrawing it puts the
   running executor Off within a minute and refuses every live order.
 - The executor boots in Off; the client (or you) chooses the mode on the Live page.
 
@@ -24,8 +24,12 @@ What protects the accounts:
 docker compose up -d --build api dashboard telegram
 ```
 
-Dashboard -> Admin -> Accounts -> Change an account -> pick the client's account -> Live trading -> tick
+Dashboard -> Administration -> Accounts -> Change an account -> pick the client's account -> Live trading -> tick
 "I understand: real money on the client's account" -> **Allow live trading**.
+
+Dashboard -> Administration -> Instruments: choose the pairs **offered to client accounts** and save (and a spread
+cap for every pair you offer). A client account trades nothing until this list exists; the client then picks their AI
+pairs among them in Settings -> Trading.
 
 ## 2. Stop your own bot and start the bridge alone
 
@@ -58,7 +62,7 @@ switch it to Watch (publishing) once:
 
 ## 4. The client's executor
 
-In a third tab (account 2 here; use the account's number from Admin -> Accounts):
+In a third tab (account 2 here; use the account's number from Administration -> Accounts):
 
 ```bash
 ROLE=executor ACCOUNT_ID=2 .venv/bin/python -m bot.main
@@ -66,7 +70,7 @@ ROLE=executor ACCOUNT_ID=2 .venv/bin/python -m bot.main
 
 Its log should say `connected via mt5linux to <client login> ... (real)`. It refuses to start while the terminal is on
 another login ("terminal is logged in to ..., not ...") and when live trading is not allowed for the account
-("refusing (live trading is not allowed for account 2: Admin -> Accounts -> Allow live trading ...)"): click it,
+("refusing (live trading is not allowed for account 2: Administration -> Accounts -> Allow live trading ...)"): click it,
 then restart the executor. The client's Live page then shows the bot online, in Off: choose Approve first
 (Yes/No in the dashboard and the client's Telegram), Auto once you trust it.
 

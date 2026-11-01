@@ -39,6 +39,7 @@ from bot.telegram_clients import CLIENT_COMMANDS, ClientsMixin
 from bot.telegram_events import EventsMixin
 from bot.telegram_schedule import ScheduleMixin
 from bot.telegram_text import (  # noqa: F401  (re-exported: tests and the assistant import them from here)
+    ADMIN_ACTORS,
     BLOCKED_ALERT_WINDOW_S,
     EVENT_CONSUMER,
     EVENT_MAX_AGE_S,
@@ -74,6 +75,8 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
     def __init__(self, settings, bus: Bus, repo, summary_utc: str = "21:30", dedupe_s: float = 60):
         self.settings, self.bus, self.repo = settings, bus, repo
         self.chat_id = settings.telegram_chat_id
+        if getattr(settings, "owner_username", None):  # shown as "Administrator" in every chat
+            ADMIN_ACTORS.add(settings.owner_username)
         self.summary_utc = summary_utc
         self.dedupe_s = dedupe_s
         self._recent: dict[str, float] = {}

@@ -16,7 +16,7 @@ from typing import Any
 
 import pandas as pd
 
-from bot.adapters.base import BAR_COLUMNS, AdapterError
+from bot.adapters.base import BAR_COLUMNS, AdapterError, SymbolUnavailable
 from bot.domain import (
     AccountInfo,
     AccountTradeMode,
@@ -283,7 +283,12 @@ class MT5ApiAdapter:
         )
 
     def tick(self, name: str) -> Tick:
-        t = self._must("symbol_info_tick", name)
+        t = self._call("symbol_info_tick", name)
+        if t is None:  # "Not found": not in this account's Market Watch yet; select it once and ask again
+            self._call("symbol_select", name, True)
+            t = self._call("symbol_info_tick", name)
+        if t is None:
+            raise SymbolUnavailable(f"symbol_info_tick {name} returned None: {self._last_error}")
         ts = t["time_msc"] / 1000 if t.get("time_msc") else t["time"]
         return Tick(name, self._to_utc(ts), t["bid"], t["ask"])
 

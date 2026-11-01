@@ -39,7 +39,7 @@ APP_TITLE = "Neketrader trading bot"
 MAX_STEPS = 6  # model turns per message (tool calls in between)
 CONFIRM_TTL_S = 300  # a proposed action expires after 5 minutes
 ANALYSIS_TTL_S = 600  # an AI trade idea must rest on an analysis from the last 10 minutes
-DEFAULT_SYMBOLS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "BTCUSD")
+DEFAULT_SYMBOLS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "BTCUSD", "ETHUSD", "LTCUSD", "XRPUSD")
 MODES = ("off", "watch", "approve", "auto")
 STRATEGY_INFO = {
     "session_breakout": "Asian-range breakout at the London open (15-minute chart)",
@@ -104,7 +104,8 @@ def _fn(name: str, description: str, properties: dict | None = None, required: l
         "type": "object", "properties": properties or {}, "required": required or []}}}
 
 
-SYMBOL = {"type": "string", "description": "instrument, e.g. XAUUSD (gold), EURUSD, GBPUSD, USDJPY, BTCUSD"}
+SYMBOL = {"type": "string", "description": "instrument, e.g. XAUUSD (gold), EURUSD, GBPUSD, USDJPY, BTCUSD, "
+                                         "ETHUSD, LTCUSD, XRPUSD"}
 STRATEGY = {"type": "string", "enum": list(STRATEGY_INFO)}
 
 READ_TOOLS = [
@@ -335,7 +336,8 @@ Approve it asks Yes/No. get_status shows whether it is on ("ai_auto").
 
     def _symbol(self, value) -> str:
         sym = str(value or "").upper().replace("/", "").strip()
-        aliases = {"GOLD": "XAUUSD", "BITCOIN": "BTCUSD", "BTC": "BTCUSD"}
+        aliases = {"GOLD": "XAUUSD", "BITCOIN": "BTCUSD", "BTC": "BTCUSD", "ETHEREUM": "ETHUSD", "ETH": "ETHUSD",
+                   "LITECOIN": "LTCUSD", "LTC": "LTCUSD", "RIPPLE": "XRPUSD", "XRP": "XRPUSD"}
         sym = aliases.get(sym, sym)
         if sym not in self._symbols():
             raise ToolInputError(f"unknown instrument {value!r}; known: {sorted(self._symbols())}")

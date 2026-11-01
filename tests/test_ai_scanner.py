@@ -371,3 +371,23 @@ def test_each_account_applies_its_own_state():
     run(sc.scan(NOW))  # no account may act: no AI call at all
     assert sc.last == {1: {"XAUUSD": "skipped: a bot position is open on it"},
                        2: {"XAUUSD": "skipped: a bot position is open on it"}}
+
+
+def test_a_client_scans_only_its_own_ai_pairs():
+    from bot.ai_scanner import Target
+
+    llm = LLM()
+    sc, sent, notes, _ = scanner(llm, state(ai_auto=False))
+    client_sent = []
+
+    async def client_command(cmd):
+        client_sent.append(cmd)
+        return Ack(cmd.id, True, "ok")
+
+    async def clients():
+        return [Target(2, state(), client_command, frozenset({"BTCUSD"}))]
+
+    sc.clients = clients
+    run(sc.scan(NOW))
+    assert sc.last[2]["XAUUSD"] == "skipped: not one of this account's AI pairs"
+    assert llm.calls == [] and client_sent == []  # nobody may act on gold: no AI call at all

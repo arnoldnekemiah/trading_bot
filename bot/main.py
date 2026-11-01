@@ -89,8 +89,8 @@ def build_engine(settings, repo: Repo, bus: Bus, news) -> Engine:
         acct = executor_account(repo, settings.account_id)
         allow_live = settings.allow_live and acct.allow_live  # both the node and the admin must allow it
         if settings.allow_live and not acct.allow_live:
-            refusal = (f"live trading is not allowed for account {acct.id}: Admin -> Accounts -> Allow live trading, "
-                       "then restart this executor")
+            refusal = (f"live trading is not allowed for account {acct.id}: Administration -> Accounts -> Allow "
+                       "live trading, then restart this executor")
         elif not settings.allow_live:
             refusal = "ALLOW_LIVE is not true in this executor's environment"
         expect_login = acct.mt5_login  # trade only a terminal on this account's own MT5 login

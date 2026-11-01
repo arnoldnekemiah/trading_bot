@@ -1,9 +1,11 @@
-"""Admin pages (FR-28): users (invite, access end date, suspend, new invite link, 2FA reset) and MT5 accounts
-(activate, suspend, risk %). Every action goes through the API, which audits it. Buttons, never toggles: these pages
-must not send anything on a rerun."""
+"""Administrator pages (FR-28, FR-39, FR-40): the Overview of every account, users (invite, access end date,
+suspend, new invite link, 2FA reset), MT5 accounts (activate, suspend, risk %, live trading, AI pairs) and the
+instruments offered to clients (with their spread caps). Every action goes through the API, which audits it.
+Buttons, never toggles: these pages must not send anything on a rerun."""
 
 from __future__ import annotations
 
+import html
 from datetime import UTC, date, datetime, time
 
 import pandas as pd
@@ -23,6 +25,7 @@ def _until(d: date | None) -> str | None:
 
 def _done(msg: str) -> None:
     st.session_state["admin_note"] = msg
+    st.session_state.pop("manage_account", None)  # a saved change closes the Manage dialog
     st.rerun()
 
 
@@ -46,7 +49,7 @@ def _invite_form(api) -> None:
         email = c[0].text_input("Email")
         name = c[1].text_input("Name", placeholder="optional")
         until = c[2].date_input("Access until", value=None, min_value=date.today(), help="Empty: no end date")
-        role = c[3].selectbox("Role", ["client", "admin"], help="Admins see and change everything, like you.")
+        role = c[3].selectbox("Role", ["client", "admin"], help="Administrators see and change everything.")
         if st.form_submit_button("Create invite link", type="primary", icon=":material/person_add:"):
             r = _call(api.post, "/admin/users", {"email": email, "name": name or None, "access_until": _until(until),
                                                  "role": role})
@@ -138,68 +141,120 @@ def users() -> None:
 # --------------------------------------------------------------------------- Accounts
 
 
-def _accounts_frame(rows: list[dict]) -> pd.DataFrame:
-    return pd.DataFrame([{
-        "id": a["id"], "label": a["label"],
-        "user": a.get("user_email") or ("owner" if a.get("user_id") is None else "?"),
-        "MT5": f"{a.get('mt5_login') or '-'} · {a.get('mt5_server') or '-'}", "status": a["status"],
-        "bot": "online" if a.get("online") else "offline", "mode": MODE_LABEL.get(a.get("mode"), a.get("mode")),
-        "equity": fmt.money(a.get("equity"), a.get("currency") or ""),
-        "risk %": f"{a['risk_pct']:g}" if a.get("risk_pct") else "default",
-        "password": "on file" if a.get("password_on_file") else "-",
-        "live allowed": "yes" if a.get("allow_live") else "no",
-    } for a in rows])
+COLS = [2.5, 2.0, 2.4, 1.5, 1.0, 1.5]  # account, MT5, state, equity, type, Manage
 
 
-def _account_actions(api, rows: list[dict], ceiling: float | None) -> None:
-    with ui.card("Change an account"):
-        aid = st.selectbox("Account", [a["id"] for a in rows], key="acct_pick",
-                           format_func=lambda i: next(f"#{a['id']} {a['label']}" for a in rows if a["id"] == i))
-        a = next(r for r in rows if r["id"] == aid)
+def _muted(text: str) -> str:
+    """Grey text as HTML: markdown would turn an email into a link."""
+    return f'<div class="nk-muted">{html.escape(text)}</div>'
+
+
+def _account_row(a: dict) -> None:
+    """One account in the list: what it is and its state at a glance; Edit opens the dialog."""
+    aid = a["id"]
+    with st.container(border=True):
+        c = st.columns(COLS, vertical_alignment="center")
+        who = a.get("user_email") or ("administrator" if a.get("user_id") is None else "?")
+        with c[0]:
+            st.markdown(f"**#{aid} {ui.account_label(a)}**")
+            st.html(_muted(who))
+        c[1].markdown(f"{a.get('mt5_login') or '-'}  \n:gray[{a.get('mt5_server') or '-'}]")
+        with c[2]:
+            ui.badges([(a["status"], ACCOUNT_TONE.get(a["status"], "gray")),
+                       ("online" if a.get("online") else "offline", "green" if a.get("online") else "gray",
+                        ":material/smart_toy:"),
+                       (MODE_LABEL.get(a.get("mode"), a.get("mode") or "?"), ui.mode_tone(a.get("mode")))])
+        c[3].markdown(fmt.money(a.get("equity"), a.get("currency") or ""))
+        with c[4]:
+            live = a.get("trade_mode") not in (None, "demo")
+            ui.badges([("LIVE" if live else "demo", "orange" if live else "blue")] if a.get("trade_mode") else
+                      [("live allowed" if a.get("allow_live") else "demo only",
+                        "orange" if a.get("allow_live") else "gray")])
+        if c[5].button("Edit", key=f"amanage_{aid}", icon=":material/edit:", width="stretch"):
+            st.session_state["manage_account"] = aid
+
+
+def _manage(api, a: dict, ceiling: float | None, offered: list[str]) -> None:
+    """The account's settings in a pop-up: status, risk, live trading and (a client's) AI pairs. Every button
+    saves through the API, then the page re-reads and the dialog closes."""
+    aid = a["id"]
+
+    @st.dialog(f"#{aid} {ui.account_label(a)}", width="large", on_dismiss=lambda: st.session_state.pop(
+        "manage_account", None))
+    def dialog() -> None:
+        live = a.get("trade_mode") not in (None, "demo")
         ui.badges([(a["status"], ACCOUNT_TONE.get(a["status"], "gray")),
                    ("bot online" if a.get("online") else "bot offline", "green" if a.get("online") else "gray",
                     ":material/smart_toy:"),
-                   (f"mode {MODE_LABEL.get(a.get('mode'), a.get('mode'))}", ui.mode_tone(a.get("mode")))])
-        c = st.columns(2)
-        with c[0]:
-            st.markdown("**Status**")
-            if a["status"] != "active":
-                st.caption("Activating lets its bot start; it starts in Off and its owner chooses the mode.")
-                if st.button("Activate", key=f"aact_{aid}", type="primary", icon=":material/play_circle:"):
-                    _act(api.post, f"/admin/accounts/{aid}/activate", None, f"Account #{aid} activated.")
-            elif aid != 1:
-                st.caption("Its bot goes Off; open positions keep their SL/TP unless 'close on suspend' is set.")
-                sure = st.checkbox("I understand", key=f"asure_{aid}")
-                if st.button("Suspend", key=f"asus_{aid}", disabled=not sure, icon=":material/block:"):
-                    r = _call(api.post, f"/admin/accounts/{aid}/suspend")
-                    if r:
-                        _done(f"Account #{aid} suspended ({r.get('bot')}).")
-            else:
-                st.caption("Account 1 is your own bot: switch it Off on the Live page instead.")
-        with c[1]:
-            st.markdown("**Risk**")
-            use_default = st.checkbox(f"Your risk per trade ({ceiling:g}%)" if ceiling else "Your risk per trade",
-                                      value=a.get("risk_pct") is None, key=f"adef_{aid}")
-            pct = st.number_input("Risk per trade %", min_value=0.01, max_value=float(ceiling or 100),
-                                  value=float(a.get("risk_pct") or ceiling or 0.5), step=0.05, key=f"apct_{aid}",
-                                  disabled=use_default)
-            close = st.checkbox("Close its positions when suspended", value=bool(a.get("close_on_suspend")),
-                                key=f"aclose_{aid}")
-            if st.button("Save", key=f"asave_{aid}", icon=":material/save:"):
-                _act(api.patch, f"/admin/accounts/{aid}", {"risk_pct": None if use_default else pct,
-                                                           "close_on_suspend": close}, f"Account #{aid} saved.")
-        if aid != 1:
+                   (f"mode {MODE_LABEL.get(a.get('mode'), a.get('mode'))}", ui.mode_tone(a.get("mode"))),
+                   *([("LIVE · real money" if live else "demo", "orange" if live else "blue")]
+                     if a.get("trade_mode") else [])])
+        who = a.get("user_email") or ("the administrator" if a.get("user_id") is None else "?")
+        risk = f"risk {a['risk_pct']:g}%" if a.get("risk_pct") else "default risk"
+        st.html(_muted(f"{who} · {risk} · MT5 {a.get('mt5_login') or '-'} on {a.get('mt5_server') or '-'} · "
+                       f"equity {fmt.money(a.get('equity'), a.get('currency') or '')} · password "
+                       f"{'on file' if a.get('password_on_file') else 'not stored'}"))
+        client = a.get("user_id") is not None
+        tabs = st.tabs(["Status & risk", "Live trading", "AI pairs"] if client else ["Status & risk"],
+                       key=f"mtabs_{aid}")
+        with tabs[0]:
+            c = st.columns(2)
+            with c[0]:
+                st.markdown("**Status**")
+                if a["status"] != "active":
+                    st.caption("Activating lets its bot start; it starts in Off and its client chooses the mode.")
+                    if st.button("Activate", key=f"aact_{aid}", type="primary", icon=":material/play_circle:"):
+                        _act(api.post, f"/admin/accounts/{aid}/activate", None, f"Account #{aid} activated.")
+                elif aid != 1:
+                    st.caption("Its bot goes Off; open positions keep their SL/TP unless 'close on suspend' is set.")
+                    sure = st.checkbox("I understand", key=f"asure_{aid}")
+                    if st.button("Suspend", key=f"asus_{aid}", disabled=not sure, icon=":material/block:"):
+                        r = _call(api.post, f"/admin/accounts/{aid}/suspend")
+                        if r:
+                            _done(f"Account #{aid} suspended ({r.get('bot')}).")
+                else:
+                    st.caption("Account 1 is the administrator's own bot: switch it Off on the Live page instead.")
+            with c[1]:
+                st.markdown("**Risk**")
+                default = a.get("default_risk_pct", ceiling)
+                use_default = st.checkbox(f"Default risk per trade ({default:g}%)" if default
+                                          else "Default risk per trade",
+                                          value=a.get("risk_pct") is None, key=f"adef_{aid}")
+                pct = st.number_input("Risk per trade %", min_value=0.01, max_value=float(ceiling or 100),
+                                      value=float(a.get("risk_pct") or ceiling or 0.5), step=0.05,
+                                      key=f"apct_{aid}", disabled=use_default)
+                close = st.checkbox("Close its positions when suspended", value=bool(a.get("close_on_suspend")),
+                                    key=f"aclose_{aid}")
+                if st.button("Save", key=f"asave_{aid}", icon=":material/save:"):
+                    _act(api.patch, f"/admin/accounts/{aid}", {"risk_pct": None if use_default else pct,
+                                                               "close_on_suspend": close}, f"Account #{aid} saved.")
+        if not client:
+            return
+        with tabs[1]:
             _live_switch(api, a)
+        with tabs[2]:
+            if not offered:
+                st.caption("Nothing is offered to client accounts yet: choose the pairs on Instruments.")
+                return
+            every = st.checkbox("Every pair offered to clients", value=a.get("ai_symbols") is None,
+                                key=f"aevery_{aid}", help="The client can change this in their own Settings.")
+            chosen = st.multiselect("Pairs its AI may trade", offered,
+                                    default=[s for s in a.get("ai_pairs") or [] if s in offered],
+                                    key=f"apairs_{aid}", disabled=every)
+            if st.button("Save AI pairs", key=f"apsave_{aid}", icon=":material/save:"):
+                _act(api.patch, f"/admin/accounts/{aid}", {"ai_symbols": None if every else chosen},
+                     f"Account #{aid}: AI pairs saved.")
+
+    dialog()
 
 
 def _live_switch(api, a: dict) -> None:
     """Live (real-money) trading for a client account: off by default, an explicit confirmed choice each way."""
     aid, live = a["id"], bool(a.get("allow_live"))
-    st.markdown("**Live trading**")
     ui.badges([("live allowed: real money" if live else "demo only", "orange" if live else "gray",
                 ":material/warning:" if live else ":material/science:")])
-    st.caption("Its executor also needs ALLOW_LIVE=true in its own environment. Allowing takes effect when its bot "
-               "next starts; withdrawing puts a running bot Off within a minute and refuses every live order.")
+    st.caption("Its bot also needs ALLOW_LIVE=true on the trading server. Allowing takes effect when its bot next "
+               "starts; withdrawing puts a running bot Off within a minute and refuses every live order.")
     sure = st.checkbox("I understand: real money on the client's account" if not live else "I understand",
                        key=f"alive_sure_{aid}")
     if st.button("Withdraw live trading" if live else "Allow live trading", key=f"alive_{aid}", disabled=not sure,
@@ -211,7 +266,7 @@ def _live_switch(api, a: dict) -> None:
 def accounts() -> None:
     api = _api()
     ui.header("Accounts", "Every MT5 account. Clients connect theirs; it waits for you to activate it. Live trading "
-                          "stays off for client accounts (demo first).")
+                          "stays off for a client account until you allow it. Edit opens an account's settings.")
     _note()
     rows = _call(api.get, "/admin/accounts") or []
     if not rows:
@@ -220,8 +275,164 @@ def accounts() -> None:
     pending = [a for a in rows if a["status"] == "pending"]
     if pending:
         st.info(f"{len(pending)} account(s) waiting for activation: "
+                + ", ".join(f"#{a['id']} {ui.account_label(a)}" for a in pending), icon=":material/hourglass_top:")
+    _live_default(api)
+    head = st.columns(COLS)
+    for col, title in zip(head, ["account", "MT5", "state", "equity", "type", ""], strict=True):
+        col.caption(title)
+    for a in rows:
+        _account_row(a)
+    picked = next((a for a in rows if a["id"] == st.session_state.get("manage_account")), None)
+    if picked is not None:
+        me = _call(api.get, "/me") or {}
+        _manage(api, picked, me.get("risk_ceiling_pct"), me.get("client_instruments") or [])
+
+
+# --------------------------------------------------------------------------- Overview (FR-40)
+
+
+def _go_to(account_id: int | None) -> None:
+    """Open that account's Live page (dashboard/app.py switches page before the sidebar is drawn)."""
+    st.session_state["goto"] = {"page": "live", "account": account_id}
+    st.rerun()
+
+
+def overview() -> None:
+    api = _api()
+    ui.header("Overview", "Every account at a glance: its bot, mode, AI scanner, today's bot result and what waits "
+                          "for an answer. View opens its Live page.")
+    rows = _call(api.get, "/admin/accounts") or []
+    if not rows:
+        ui.empty("No accounts yet.", ":material/dashboard:")
+        return
+    online = sum(1 for a in rows if a.get("online"))
+    waiting = sum(a.get("pending_approvals") or 0 for a in rows)
+    c = st.columns(4)
+    ui.kpi(c[0], "Accounts", len(rows), help=f"{sum(1 for a in rows if a['status'] == 'active')} active")
+    ui.kpi(c[1], "Bots online", f"{online} / {len(rows)}")
+    ui.kpi(c[2], "Live (real money)", sum(1 for a in rows if a.get("trade_mode") not in (None, "demo")))
+    ui.kpi(c[3], "Waiting for a Yes/No", waiting)
+    if pending := [a for a in rows if a["status"] == "pending"]:
+        st.info(f"{len(pending)} account(s) waiting for activation on Accounts: "
                 + ", ".join(f"#{a['id']} {a['label']}" for a in pending), icon=":material/hourglass_top:")
-    st.dataframe(_accounts_frame(rows).style.map(lambda v: ui.tone_css(ACCOUNT_TONE.get(v, "gray")),
-                                                 subset=["status"]), hide_index=True)
-    me = _call(api.get, "/me") or {}
-    _account_actions(api, rows, me.get("risk_ceiling_pct"))
+    cols = st.columns(3)
+    for i, a in enumerate(rows):
+        with cols[i % 3], st.container(border=True):
+            who = a.get("user_email") or ("administrator" if a.get("user_id") is None else "client")
+            ui.card_title(f"#{a['id']} {ui.account_label(a)} · {who}")
+            live = a.get("trade_mode") not in (None, "demo")
+            items = [("online" if a.get("online") else "OFFLINE", "green" if a.get("online") else "red",
+                      ":material/smart_toy:"),
+                     (MODE_LABEL.get(a.get("mode"), a.get("mode") or "?").upper(), ui.mode_tone(a.get("mode")))]
+            if a.get("trade_mode"):
+                items.append(("LIVE" if live else "demo", "orange" if live else "blue",
+                              ":material/warning:" if live else ":material/science:"))
+            if a.get("ai_auto"):
+                items.append(("AI on", "violet", ":material/psychology:"))
+            if a["status"] != "active":
+                items.append((a["status"], ACCOUNT_TONE.get(a["status"], "gray")))
+            ui.badges(items)
+            pnl, pct = a.get("pnl_today"), a.get("pnl_pct")
+            st.markdown(f"**{fmt.money(a.get('equity'), a.get('currency') or '')}** equity · today "
+                        f"{ui.signed(pnl)}" + (f" ({pct:+.2f}%)" if pct is not None else ""))
+            st.caption(f"{a.get('open_trades') or 0} open trade(s) · {a.get('pending_approvals') or 0} waiting · "
+                       f"AI pairs: " + ("all" if a.get("user_id") is None else ", ".join(a.get("ai_pairs") or [])
+                                        or "none"))
+            if st.button("View", key=f"ov_{a['id']}", icon=":material/open_in_new:"):
+                _go_to(None if a["id"] == 1 else a["id"])
+
+
+# --------------------------------------------------------------------------- Instruments (FR-39)
+
+
+def _save_risk(api, update: dict, comment: str, msg: str) -> None:
+    """Fields of the risk config saved as a new version (the bots reload it; client bots within a minute)."""
+    owner = api.scoped(None)
+    risk = _call(owner.get, "/configs/risk")
+    if not risk:
+        return
+    data = {k: v for k, v in risk["data"].items() if k != "version"}
+    r = _call(owner.post, "/configs/risk", {"data": {**data, **update}, "comment": comment})
+    if r:
+        _done(f"{msg} Saved as risk version {r['version']}.")
+
+
+def _live_default(api) -> None:
+    """The risk per trade of live client accounts whose client kept "Default" (the administrator's choice)."""
+    risk = _call(api.scoped(None).get, "/configs/risk") or {}
+    data = risk.get("data") or {}
+    ceiling = (data.get("limits") or {}).get("risk_per_trade_pct")
+    current = data.get("live_default_risk_pct")
+    with ui.card("Default risk for live client accounts"):
+        st.caption("Used by a client account allowed to trade live while its client keeps \"Default\" in Settings; "
+                   f"never above the risk per trade ({ceiling:g}%). A client's own value always wins. Below the "
+                   "broker's minimum lot (0.01) the risk config's minimum-lot rule decides whether the trade is "
+                   "taken." if ceiling else "Used by live client accounts whose client kept \"Default\".")
+        c = st.columns([2, 1], vertical_alignment="bottom")
+        unset = c[0].checkbox(f"Same as the risk per trade ({ceiling:g}%)" if ceiling else "Same as the risk per "
+                              "trade", value=current is None, key="live_def_unset")
+        pct = c[0].number_input("Risk per trade % for live client accounts", min_value=0.01,
+                                max_value=float(ceiling or 100), value=float(current or min(ceiling or 0.5, 0.5)),
+                                step=0.01, key="live_def_pct", disabled=unset)
+        if c[1].button("Save", key="live_def_save", icon=":material/save:"):
+            _save_risk(api, {"live_default_risk_pct": None if unset else pct},
+                       "default risk for live client accounts", "Default risk for live client accounts saved.")
+
+
+def _save_caps(api, edits: dict[str, float | None]) -> None:
+    """Spread caps are risk settings: saved as a new risk config version (the bots reload it)."""
+    risk = _call(api.scoped(None).get, "/configs/risk")
+    if not risk:
+        return
+    syms = {k: dict(v) for k, v in (risk["data"].get("symbols") or {}).items()}
+    for sym, cap in edits.items():
+        syms.setdefault(sym, {})["max_spread_points"] = cap
+    _save_risk(api, {"symbols": syms}, "spread caps from Administration → Instruments: " + ", ".join(edits),
+               "Spread caps saved.")
+
+
+def instruments() -> None:
+    api = _api()
+    ui.header("Instruments", "Every pair the bot knows: its spread cap, the strategies on it, whether the AI may "
+                             "trade it by itself, and whether client accounts may trade it.")
+    _note()
+    t = _call(api.get, "/admin/instruments")
+    if not t:
+        return
+    rows = t.get("instruments") or []
+    no_cap = [i["symbol"] for i in rows if i["max_spread_points"] is None]
+    if no_cap:
+        st.warning("No spread cap, so every order on it is blocked: " + ", ".join(no_cap), icon=":material/block:")
+    df = pd.DataFrame([{
+        "pair": i["symbol"], "watched": "yes" if i["watched"] else "-",
+        "spread cap (points)": i["max_spread_points"], "strategies": ", ".join(i["strategies"]) or "-",
+        "AI": "trades by itself in Auto" if i["ai_auto"] else "Yes/No only (untested)",
+        "clients": "offered" if i["offered"] else "-"} for i in rows])
+    st.dataframe(df.style.map(lambda v: ui.tone_css("green" if v == "offered" else "gray"), subset=["clients"]),
+                 hide_index=True)
+    left, right = st.columns(2)
+    with left, ui.card("Offered to client accounts"):
+        st.caption("Every trade on a client account, rule signal or AI idea, must be on this list; each client picks "
+                   "their AI pairs within it. Saved as a new version; client bots pick it up within a minute."
+                   + (f" Now version {t['version']}." if t.get("version") else " Nothing is offered yet."))
+        chosen = st.multiselect("Pairs", [i["symbol"] for i in rows], default=t.get("offered") or [],
+                                key="inst_offered")
+        if st.button("Save the client list", type="primary", icon=":material/save:", key="inst_save"):
+            r = _call(api.put, "/admin/instruments", {"symbols": chosen})
+            if r is not None:
+                _done("Client instruments saved." + (" " + " ".join(r.get("warnings") or []) if r.get("warnings")
+                                                     else ""))
+    with right, ui.card("Spread caps"):
+        st.caption(f"Points, per pair (risk config v{t.get('risk_version')}). A pair without a cap cannot be "
+                   "traded. Set them from what your broker quotes during the hours you trade.")
+        edits: dict[str, float | None] = {}
+        for i in rows:
+            v = st.number_input(i["symbol"], min_value=0.0, value=float(i["max_spread_points"] or 0.0), step=1.0,
+                                key=f"cap_{i['symbol']}", help="0 = no cap (orders blocked)")
+            new = v or None
+            if new != i["max_spread_points"]:
+                edits[i["symbol"]] = new
+        if st.button("Save spread caps", disabled=not edits, icon=":material/save:", key="caps_save"):
+            _save_caps(api, edits)
+    st.caption("New pairs (ETHUSD, LTCUSD, XRPUSD) ask Yes/No until an AI replay proves them; rule strategies need a "
+               "lab run first.")

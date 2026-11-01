@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 import pandas as pd
 
 from bot import retcodes as rc
-from bot.adapters.base import AdapterError
+from bot.adapters.base import AdapterError, SymbolUnavailable
 from bot.domain import (
     AccountInfo,
     AccountTradeMode,
@@ -175,7 +175,7 @@ class MockAdapter:
 
     def _profile(self, name: str) -> SymbolProfile:
         if name not in self.profiles:
-            raise AdapterError(f"unknown symbol {name}")
+            raise SymbolUnavailable(f"unknown symbol {name}")
         return self.profiles[name]
 
     def _closed_bars(self, name: str, seconds: int) -> pd.DataFrame:

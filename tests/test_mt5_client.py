@@ -147,3 +147,14 @@ def test_no_order_reaches_a_terminal_switched_to_another_login(broker):
     with pytest.raises(WrongLogin, match="not 12345678"):
         client.order_send(req)
     assert broker.sent == []
+
+
+def test_one_unreadable_instrument_keeps_the_link_up(client):
+    """XAUUSDm is listed by the mock broker but has no data: like a pair missing from a real account's Market
+    Watch. Only that call fails; the connection stays up (31 Oct 2026: 'Terminal: Not found')."""
+    from bot.adapters.base import SymbolUnavailable
+
+    with pytest.raises(SymbolUnavailable):
+        client.tick("XAUUSD")
+    assert client.connected and client.state is ConnectionState.CONNECTED
+    assert client.tick("EURUSD").bid > 0

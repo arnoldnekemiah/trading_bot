@@ -4,9 +4,11 @@
     streamlit run dashboard/app.py        (Docker: http://127.0.0.1:8501)
     streamlit run dashboard/demo_app.py   (canned data, no API or login: to look at the design)
 
-Admins (the owner) see every page, the Admin section (users, accounts) and an account picker; clients see their own
-account's Live, Signals, Journal, Analytics and My account. The look (light and dark, following the computer) is in
-.streamlit/config.toml and dashboard/ui.py.
+The administrator (FR-40) gets an Overview of every account, the per-account Trading pages (Live, Signals, Journal,
+Analytics: the only place with the account picker, and a banner while viewing a client's account), Strategies (their
+own bot: strategy monitor and switches, backtest vs live, settings) and Administration (users, accounts,
+instruments, errors & audit). Clients get their own account's Trading pages, Analytics and Settings. The look (light
+and dark, following the computer) is in .streamlit/config.toml and dashboard/ui.py.
 """
 
 from __future__ import annotations
@@ -20,7 +22,8 @@ from dashboard.client import Api, ApiError
 
 STATIC = Path(__file__).resolve().parent / "static"
 LOGO, MARK = str(STATIC / "logo.svg"), str(STATIC / "mark.svg")
-SESSION_KEYS = ("token", "me", "role", "account_id", "mfa", "enrol", "recovery_warning")
+SESSION_KEYS = ("token", "me", "role", "account_id", "mfa", "enrol", "recovery_warning", "account_pick", "goto")
+PER_ACCOUNT = {"Live", "Signals", "Journal", "Analytics"}  # administrator pages that follow the account picker
 
 st.set_page_config(page_title="Neketrader", page_icon=MARK, layout="wide")
 ui.inject_css()
@@ -35,7 +38,7 @@ def _sidebar_status(_api: Api, key: tuple) -> dict:
         return {}
     state = s.get("state") or {}
     return {"mode": s.get("mode", "off"), "online": s.get("online"), "account": state.get("account") or {},
-            "ai": bool(state.get("ai_auto"))}
+            "ai": bool(state.get("ai_auto")), "waiting": state.get("pending_approvals") or 0}
 
 
 def _me() -> dict | None:
@@ -51,18 +54,19 @@ def _me() -> dict | None:
 
 
 def _account_label(a: dict) -> str:
-    who = a.get("user_email") or ("owner" if a.get("user_id") is None else "")
-    return f"#{a['id']} {a['label']}" + (f" · {who}" if who and who != a["label"] else "")
+    who = a.get("user_email") or ("administrator" if a.get("user_id") is None else "")
+    name = ui.account_label(a)
+    return f"#{a['id']} {name}" + (f" · {who}" if who and who != name else "")
 
 
 def _pick_account(me: dict) -> None:
-    """Sidebar account picker: an admin may look at any account (default the owner's account 1, no ?account), a
-    client at any of their own."""
+    """Sidebar account picker: the administrator may look at any account (default their own account 1, no
+    ?account), a client at any of their own."""
     accts = me.get("accounts") or []
     admin = me.get("role") == "admin"
     if admin:
         ids = [None] + [a["id"] for a in accts if a["id"] != 1]
-        labels = {None: "#1 owner (your bot)", **{a["id"]: _account_label(a) for a in accts}}
+        labels = {None: "#1 your bot (administrator)", **{a["id"]: _account_label(a) for a in accts}}
     else:
         ids = [a["id"] for a in accts]
         labels = {a["id"]: _account_label(a) for a in accts}
@@ -96,41 +100,55 @@ role = me.get("role", "client")
 has_account = bool(me.get("accounts"))
 
 if role == "admin":
+    live_page = st.Page(views.live, title="Live", icon=":material/monitoring:")
     nav = st.navigation({
-        "Trading": [st.Page(views.live, title="Live", icon=":material/monitoring:", default=True),
+        "": [st.Page(admin_views.overview, title="Overview", icon=":material/dashboard:", default=True)],
+        "Trading": [live_page,
                     st.Page(views.signals, title="Signals", icon=":material/notifications_active:"),
-                    st.Page(views.journal, title="Journal", icon=":material/menu_book:")],
-        "Performance": [st.Page(views.analytics, title="Analytics", icon=":material/insights:"),
-                        st.Page(views.backtest_vs_live, title="Backtest vs live", icon=":material/compare_arrows:")],
-        "Admin": [st.Page(admin_views.users, title="Users", icon=":material/group:"),
-                  st.Page(admin_views.accounts, title="Accounts", icon=":material/account_balance:")],
-        "System": [st.Page(views.errors, title="Errors & modes", icon=":material/report:"),
-                   st.Page(views.settings, title="Settings", icon=":material/tune:")],
+                    st.Page(views.journal, title="Journal", icon=":material/menu_book:"),
+                    st.Page(views.analytics, title="Analytics", icon=":material/insights:")],
+        "Strategies": [st.Page(views.strategies, title="Strategies", icon=":material/rule:"),
+                       st.Page(views.backtest_vs_live, title="Backtest vs live", icon=":material/compare_arrows:"),
+                       st.Page(views.settings, title="Settings", icon=":material/tune:")],
+        "Administration": [st.Page(admin_views.users, title="Users", icon=":material/group:"),
+                           st.Page(admin_views.accounts, title="Accounts", icon=":material/account_balance:"),
+                           st.Page(admin_views.instruments, title="Instruments", icon=":material/currency_bitcoin:"),
+                           st.Page(views.errors, title="Errors & audit", icon=":material/report:")],
     })
+    if goto := st.session_state.pop("goto", None):  # Overview → View: that account's Live page
+        st.session_state["account_id"] = st.session_state["account_pick"] = goto.get("account")
+        st.switch_page(live_page)
 elif has_account:
     nav = st.navigation({
         "Trading": [st.Page(views.live, title="Live", icon=":material/monitoring:", default=True),
                     st.Page(views.signals, title="Signals", icon=":material/notifications_active:"),
-                    st.Page(views.journal, title="Journal", icon=":material/menu_book:")],
-        "Performance": [st.Page(views.analytics, title="Analytics", icon=":material/insights:")],
-        "Account": [st.Page(client_views.my_account, title="My account", icon=":material/person:")],
+                    st.Page(views.journal, title="Journal", icon=":material/menu_book:"),
+                    st.Page(views.analytics, title="Analytics", icon=":material/insights:")],
+        "Account": [st.Page(client_views.my_account, title="Settings", icon=":material/settings:")],
     })
 else:  # a new client: connect an MT5 account first
-    nav = st.navigation([st.Page(client_views.my_account, title="My account", icon=":material/person:",
+    nav = st.navigation([st.Page(client_views.my_account, title="Settings", icon=":material/settings:",
                                  default=True)])
+per_account = role != "admin" or nav.title in PER_ACCOUNT
 
 with st.sidebar:
-    _pick_account(me)
+    ui.badges([("Administrator" if role == "admin" else "Client", "blue" if role == "admin" else "green",
+                ":material/shield_person:" if role == "admin" else ":material/person:")])
+    if per_account:
+        _pick_account(me)
     api = Api.from_session()
-    s = _sidebar_status(api, (api.base, api.token, api.account)) if role == "admin" or has_account else {}
+    s = _sidebar_status(api, (api.base, api.token, api.account)) if per_account and (role == "admin" or has_account) \
+        else {}
     st.divider()
     if s:
         acc = s["account"]
         items = [(f"{views.MODE_LABEL.get(s['mode'], s['mode']).upper()}", ui.mode_tone(s["mode"]),
                   ui.MODE_ICON.get(s["mode"])),
                  ("online" if s["online"] else "OFFLINE", "green" if s["online"] else "red")]
-        if s["ai"] and role == "admin":
+        if s["ai"]:
             items.append(("AI scanner", "violet", ":material/psychology:"))
+        if s["waiting"]:
+            items.append((f"{s['waiting']} waiting for Yes/No", "orange", ":material/pending_actions:"))
         ui.badges(items)
         if acc:
             st.caption(f"{acc.get('login')} · {acc.get('server', '')} · {acc.get('trade_mode', '')}  \n"
@@ -140,10 +158,17 @@ with st.sidebar:
     left = st.session_state.get("recovery_warning")
     if left is not None:
         st.warning(f"You logged in with a recovery code: {left} left.", icon=":material/key:")
-    st.caption(me.get("name", ""))
+    st.caption("Administrator" if role == "admin" else me.get("name", ""))
     if st.button("Log out", type="tertiary", icon=":material/logout:"):
         for k in SESSION_KEYS:
             st.session_state.pop(k, None)
         st.rerun()
+
+if role == "admin" and per_account and st.session_state.get("account_id"):  # looking at a client's account
+    a = next((x for x in me.get("accounts") or [] if x["id"] == st.session_state["account_id"]), None)
+    if a:
+        live = a.get("trade_mode") not in (None, "demo")
+        st.warning(f"Viewing client account {_account_label(a)}" + (" · LIVE, real money" if live else "")
+                   + ". Actions here go to that account's bot.", icon=":material/visibility:")
 
 nav.run()

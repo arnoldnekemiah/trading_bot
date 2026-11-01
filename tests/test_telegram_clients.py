@@ -59,7 +59,7 @@ def test_linking_a_chat_with_a_one_time_code(svc):
     user(repo, "inv@example.com", code="i_invite")  # an invite code is not a Telegram code
     assert "invalid" in run(svc.client_reply(BOB_CHAT, "/start i_invite"))[0]
     user(repo, "own@example.com", code="t_own")
-    assert "owner's chat" in svc.link_chat("t_own", OWNER_CHAT)
+    assert "administrator's chat" in svc.link_chat("t_own", OWNER_CHAT)
     assert run(svc.client_reply(ANN_CHAT, "/help")) == (CLIENT_HELP, None)
 
 
@@ -206,3 +206,15 @@ def test_analysis_falls_back_to_the_signal_engine_while_the_owners_bot_is_stoppe
     svc.bus.beat()
     run(svc.analyze("XAUUSD"))
     assert asked[-1] == "bot"  # the owner's bot first when it runs
+
+
+def test_the_administrator_is_shown_as_administrator():
+    from bot.bus import EventType as E
+    from bot.telegram_text import ADMIN_ACTORS, format_event, who
+
+    ADMIN_ACTORS.add("boss@example.com")
+    assert who("owner") == who("boss@example.com") == who("telegram:owner") == "Administrator"
+    assert who("ann@example.com") == "ann@example.com"
+    text, _ = format_event({"type": E.MODE_CHANGED, "data": {"from": "off", "to": "auto", "actor": "boss@example.com",
+                                                              "source": "dashboard", "reason": None}})
+    assert "by Administrator via dashboard" in text
