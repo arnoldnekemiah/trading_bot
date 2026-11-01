@@ -42,7 +42,9 @@ OUT_CSV = REPORTS / "ai_replay.csv"
 DOCS_MD = PROJECT_ROOT / "docs" / "ai-replay-report.md"
 SYMBOLS = ["XAUUSD", "BTCUSD", "EURUSD", "GBPUSD", "USDJPY"]
 SHIFT = timedelta(days=5 * 364)  # what the model sees: same weekday and hour, years ahead
-SLIPPAGE_POINTS = {"XAUUSD": 30, "GBPUSD": 3, "EURUSD": 2, "USDJPY": 3, "BTCUSD": 300}
+# about 0.15 x the median M1 spread of the 2023-2026 export, as for BTCUSD (300 / 2040) and XAUUSD (30 / 200)
+SLIPPAGE_POINTS = {"XAUUSD": 30, "GBPUSD": 3, "EURUSD": 2, "USDJPY": 3, "BTCUSD": 300, "ETHUSD": 27,
+                   "LTCUSD": 15, "XRPUSD": 40}
 TF_SECONDS = {"M15": 900, "H1": 3600, "H4": 14400}
 
 

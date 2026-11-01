@@ -72,7 +72,9 @@ TRAIN_MONTHS, TEST_MONTHS = 12, 3
 MIN_TRADES_TRAIN, MIN_TRADES_FULL, MIN_TRADES_OOS = 20, 40, 25
 WARMUP_DAYS = 30
 # Exness Standard: no commission. Adverse slippage on market fills, in points.
-SLIPPAGE_POINTS = {"XAUUSD": 30, "GBPUSD": 3, "EURUSD": 2, "USDJPY": 3, "BTCUSD": 300}
+# about 0.15 x the median M1 spread of the 2023-2026 export, as for BTCUSD (300 / 2040) and XAUUSD (30 / 200)
+SLIPPAGE_POINTS = {"XAUUSD": 30, "GBPUSD": 3, "EURUSD": 2, "USDJPY": 3, "BTCUSD": 300, "ETHUSD": 27,
+                   "LTCUSD": 15, "XRPUSD": 40}
 PDF_DIR = PROJECT_ROOT / "reports" / "research"
 RESULTS_CACHE = REPORTS_DIR / "lab_results.parquet"
 HOLDOUT_LOOKS = PROJECT_ROOT / "research" / "holdout_looks.json"
