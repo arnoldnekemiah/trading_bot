@@ -28,9 +28,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from bot.ai_scanner import CRYPTO_HOURS_UTC, SCAN_SESSIONS, decide
+from bot.ai_scanner import decide, entry_hours, entry_kind
 from bot.analysis import AI_MAX_HOLD_MINUTES, ANALYSIS_TIMEFRAMES, forex_open, market_view, open_sessions
-from bot.config import PROJECT_ROOT, load_risk_config
+from bot.config import PROJECT_ROOT, AiLimits, load_risk_config
 from bot.domain import Side
 from bot.fills import r_multiple, resolve_bar_exit
 from bot.strategies.structure import exit_time
@@ -49,11 +49,13 @@ TF_SECONDS = {"M15": 900, "H1": 3600, "H4": 14400}
 # --------------------------------------------------------------------------- moments and views (pure)
 
 
-def eligible(now: datetime, is_crypto: bool) -> bool:
-    """Inside the live scanner's hours; NFP Fridays 11:00-15:00 UTC are left out (no historical calendar)."""
+def eligible(now: datetime, is_crypto: bool, lim: AiLimits | None = None) -> bool:
+    """Inside the live scanner's hours (its default AI limits); NFP Fridays 11:00-15:00 UTC are left out (no
+    historical calendar)."""
+    lim = lim or AiLimits()
     if is_crypto:
-        return CRYPTO_HOURS_UTC[0] <= now.hour < CRYPTO_HOURS_UTC[1]
-    if not forex_open(now) or not any(s in SCAN_SESSIONS for s in open_sessions(now)):
+        return lim.crypto_start_utc <= now.hour < lim.crypto_end_utc
+    if not forex_open(now) or not any(s in lim.sessions for s in open_sessions(now)):
         return False
     return not (now.weekday() == 4 and now.day <= 7 and 11 <= now.hour < 15)
 
@@ -122,6 +124,20 @@ def simulate(m1: pd.DataFrame, spec, side: str, entry: float, sl: float, tp: flo
     return round(r_multiple(s, entry, close - s.sign * slip, sl), 3), "time"
 
 
+def touch(m1: pd.DataFrame, spec, side: str, kind: str, price: float, start: datetime,
+          until: datetime) -> datetime | None:
+    """When an entry plan's price is first reached on M1 bars (bid bars; a buy fills at the ask), else None. A buy
+    limit needs the ask down to the price, a buy stop the ask up to it; a sell limit the bid up, a sell stop down."""
+    seg = m1.iloc[m1.index.searchsorted(pd.Timestamp(start)):m1.index.searchsorted(pd.Timestamp(until))]
+    if seg.empty:
+        return None
+    spr = seg["spread"].astype(float) * spec.point if side == "buy" else 0.0
+    low, high = seg["low"].astype(float) + spr, seg["high"].astype(float) + spr
+    hit = (low <= price) if (side == "buy") == (kind == "limit") else (high >= price)
+    first = hit.to_numpy().nonzero()[0]
+    return seg.index[first[0]].to_pydatetime() + timedelta(minutes=1) if len(first) else None
+
+
 def mirror(side: str, bid: float, ask: float, entry: float, sl: float, tp: float) -> tuple[str, float, float, float]:
     """The opposite trade with the same stop and target distances from its own entry."""
     stop, target = abs(entry - sl), abs(tp - entry)
@@ -188,14 +204,26 @@ async def replay(llm, todo: list, data: dict, specs: dict, caps: dict, rollover:
                 row["note"] = note
                 if idea is not None:
                     side, sl, tp = idea["side"], float(idea["stop_loss"]), float(idea["take_profit"])
-                    entry = a["ask"] if side == "buy" else a["bid"]
-                    r, why = simulate(m1, spec, side, entry, sl, tp, now, rollover, SLIPPAGE_POINTS.get(sym, 2))
-                    ms, me, msl, mtp = mirror(side, a["bid"], a["ask"], entry, sl, tp)
-                    mr, _ = simulate(m1, spec, ms, me, msl, mtp, now, rollover, SLIPPAGE_POINTS.get(sym, 2))
-                    row.update({"traded": True, "side": side, "grade": str(idea.get("grade", "?")).lower(),
-                                "entry": entry, "sl": sl, "tp": tp, "rr": round(abs(tp - entry) / abs(entry - sl), 2),
-                                "r": r, "exit": why, "mirror_r": mr, "h1": a["trend"].get("H1", {}).get("bias"),
-                                "h4": a["trend"].get("H4", {}).get("bias"), "reasoning": idea.get("reasoning", "")})
+                    kind, at, bid, ask = entry_kind(idea), now, a["bid"], a["ask"]
+                    entry = ask if side == "buy" else bid
+                    row["entry_kind"] = kind
+                    if kind != "market":  # an entry plan (FR-41): traded at its price, if it comes in time
+                        entry = float(idea["entry_price"])
+                        at = touch(m1, spec, side, kind, entry, now, now + timedelta(hours=entry_hours(idea)))
+                        spr = float(a.get("spread_points") or 0) * spec.point
+                        bid, ask = (entry - spr, entry) if side == "buy" else (entry, entry + spr)
+                    if at is None:
+                        row["note"] = f"entry plan ({kind} at {entry:g}) not reached"
+                    else:
+                        slip = SLIPPAGE_POINTS.get(sym, 2)
+                        r, why = simulate(m1, spec, side, entry, sl, tp, at, rollover, slip)
+                        ms, me, msl, mtp = mirror(side, bid, ask, entry, sl, tp)
+                        mr, _ = simulate(m1, spec, ms, me, msl, mtp, at, rollover, slip)
+                        row.update({"traded": True, "side": side, "grade": str(idea.get("grade", "?")).lower(),
+                                    "entry": entry, "sl": sl, "tp": tp,
+                                    "rr": round(abs(tp - entry) / abs(entry - sl), 2), "r": r, "exit": why,
+                                    "mirror_r": mr, "h1": a["trend"].get("H1", {}).get("bias"),
+                                    "h4": a["trend"].get("H4", {}).get("bias"), "reasoning": idea.get("reasoning", "")})
             pd.DataFrame([row]).to_csv(out_csv, mode="a", header=not out_csv.exists(), index=False)
             done += 1
             if done % 10 == 0:
@@ -213,6 +241,9 @@ def write_report(df: pd.DataFrame, spent: float, meta: dict, note: str = "") -> 
     rows += [{"group": f"grade {g}", **summary(df[df.get("grade") == g])} for g in ("strong", "moderate", "weak")
              if "grade" in df]
     rows += [{"group": s, **summary(df[df["symbol"] == s])} for s in SYMBOLS]
+    if "entry_kind" in df:  # entry plans (FR-41) apart from market entries; a plan not reached is not traded
+        rows += [{"group": f"{k} entries", **summary(df[df["entry_kind"] == k])} for k in ("market", "limit", "stop")
+                 if (df["entry_kind"] == k).any()]
     if len(t):
         aligned = (((t["side"] == "buy") & (t["h1"] == "up")) | ((t["side"] == "sell") & (t["h1"] == "down")))
         h4_ok = ~(((t["side"] == "buy") & (t["h4"] == "down")) | ((t["side"] == "sell") & (t["h4"] == "up")))

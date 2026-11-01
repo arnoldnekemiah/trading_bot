@@ -215,4 +215,4 @@ def test_ai_scanner_never_holds_more_than_two_ai_trades(env, monkeypatch):
                         lambda magics=None: [SimpleNamespace(magic=AI_MAGIC), SimpleNamespace(magic=AI_MAGIC)])
     sl, tp = _ai_levels(env)
     ack = eng.handle_command(cmd("ai_trade", symbol="EURUSD", side="buy", sl=sl, tp=tp, reasoning="x", auto=True))
-    assert not ack.ok and "2 AI trades already open (max 2)" in ack.message and env.broker.sent == []
+    assert not ack.ok and "2 AI trades open or waiting as entry plans (max 2)" in ack.message and env.broker.sent == []

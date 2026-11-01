@@ -200,7 +200,12 @@ def test_analysis_falls_back_to_the_signal_engine_while_the_owners_bot_is_stoppe
         return Ack(cmd.id, True, "analysed", {"symbol": cmd.args["symbol"], "bid": 1.0})
 
     monkeypatch.setattr(Bus, "send_command", send)
-    assert "offline" in run(svc.analyze("XAUUSD"))["error"] and asked == []
+    assert "no bot is online" in run(svc.analyze("XAUUSD"))["error"] and asked == []
+    uid = user(svc.repo, "ann@example.com", chat=ANN_CHAT)
+    a = svc.repo.add_account("Ann live", user_id=uid, status="active")
+    svc.bus.for_account(a).beat()  # only a client's bot is online (the Mac, 1 Nov 2026)
+    assert run(svc.analyze("XAUUSD"))["bid"] == 1.0 and asked == [f"acct:{a}"]
+    asked.clear()
     svc.bus.central().beat()
     assert run(svc.analyze("XAUUSD"))["bid"] == 1.0 and asked == ["central"]
     svc.bus.beat()

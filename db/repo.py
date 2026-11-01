@@ -202,9 +202,13 @@ class Repo:
         with self.session() as s:
             return list(s.scalars(q))
 
-    def count_trades_since(self, symbol: str, since: datetime, kinds: tuple[str, ...] = ("live",)) -> int:
-        q = self._scope(sa.select(sa.func.count(TradeRow.id)).where(
-            TradeRow.symbol == symbol, TradeRow.open_time >= since, TradeRow.kind.in_(kinds)), TradeRow)
+    def count_trades_since(self, symbol: str, since: datetime, kinds: tuple[str, ...] = ("live",),
+                           exclude_strategy: str | None = None) -> int:
+        q = sa.select(sa.func.count(TradeRow.id)).where(
+            TradeRow.symbol == symbol, TradeRow.open_time >= since, TradeRow.kind.in_(kinds))
+        if exclude_strategy is not None:
+            q = q.where(TradeRow.strategy != exclude_strategy)
+        q = self._scope(q, TradeRow)
         with self.session() as s:
             return s.scalar(q) or 0
 
@@ -214,6 +218,20 @@ class Repo:
             TradeRow.open_time >= since, TradeRow.kind.in_(kinds)).group_by(TradeRow.symbol), TradeRow)
         with self.session() as s:
             return {sym: n for sym, n in s.execute(q).all()}
+
+    def count_trades_split(self, since: datetime, ai_strategy: str,
+                           kinds: tuple[str, ...] = ("live",)) -> tuple[dict[str, int], dict[str, int]]:
+        """Trades opened since `since` per symbol, in one query: (every other strategy's, `ai_strategy`'s). The
+        rule strategies and the AI scanner each have their own daily count (FR-41)."""
+        is_ai = TradeRow.strategy == ai_strategy
+        q = self._scope(sa.select(TradeRow.symbol, is_ai, sa.func.count(TradeRow.id)).where(
+            TradeRow.open_time >= since, TradeRow.kind.in_(kinds)).group_by(TradeRow.symbol, is_ai), TradeRow)
+        rules: dict[str, int] = {}
+        ai: dict[str, int] = {}
+        with self.session() as s:
+            for sym, flag, n in s.execute(q).all():
+                (ai if flag else rules)[sym] = n
+        return rules, ai
 
     @staticmethod
     def _equity_at_open():

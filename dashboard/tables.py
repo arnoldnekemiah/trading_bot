@@ -125,6 +125,8 @@ def market_watch(state: dict, caps: dict[str, float | None], configs: dict[str, 
     client account whether it is offered to it and one of its AI pairs (the bot's own state: no admin calls)."""
     by_sym = strategies_by_symbol(configs)
     today = (state.get("today") or {}).get("trades_today") or {}
+    ai_today = (state.get("today") or {}).get("ai_trades_today") or {}
+    lim = state.get("ai_limits") or {}
     open_syms = {p.get("symbol") for p in state.get("positions") or [] if p.get("ours")}
     inst = state.get("instruments") or {}
     offered, ai = inst.get("offered"), inst.get("ai")
@@ -133,6 +135,8 @@ def market_watch(state: dict, caps: dict[str, float | None], configs: dict[str, 
     for sym, q in sorted((state.get("quotes") or {}).items(), key=lambda kv: (order.get(kv[0], 99), kv[0])):
         rows.append({"symbol": sym, "bid": q.get("bid"), "ask": q.get("ask"), "spread": q.get("spread_pts"),
                      "cap": caps.get(sym, q.get("max_spread")), "trades_today": today.get(sym, 0),
+                     "day_cap": lim.get("rule_trades_per_day") or 1, "ai_today": ai_today.get(sym, 0),
+                     "ai_day_cap": lim.get("max_trades_per_symbol_per_day") or 1,
                      "open": sym in open_syms, "strategies": [strategy_label(n) for n in by_sym.get(sym, [])],
                      "offered": None if offered is None else sym in offered,
                      "ai": None if ai is None else sym in ai})
@@ -170,6 +174,16 @@ def ai_result_tone(text: str) -> str:
 def ai_scan_frame(scan: dict | None) -> pd.DataFrame:
     rows = [{"pair": sym, "result": what} for sym, what in ((scan or {}).get("results") or {}).items()]
     return pd.DataFrame(rows, columns=["pair", "result"])
+
+
+def ai_entries_frame(entries: list[dict]) -> pd.DataFrame:
+    """The AI entry plans a bot is watching (FR-41), from its state."""
+    cols = ["pair", "plan", "SL", "TP", "until", "kind"]
+    rows = [{"pair": e.get("symbol"), "plan": f"{str(e.get('side', '')).upper()} {e.get('kind')} at "
+                                              f"{fmt.price(e.get('price'))}",
+             "SL": fmt.price(e.get("sl")), "TP": fmt.price(e.get("tp")), "until": fmt.local(e.get("until"))[11:16],
+             "kind": "paper" if e.get("paper") else "trades"} for e in entries]
+    return pd.DataFrame(rows, columns=cols)
 
 
 def active_profile(audit_rows: list[dict]) -> tuple[str, str] | None:

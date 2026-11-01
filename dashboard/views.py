@@ -210,9 +210,12 @@ def live() -> None:
                     "Account change today (incl. manual trades and deposits): "
                     f"{fmt.money(today.get('account_change'))}")
         ui.kpi(c[3], "Open trades", f"{budget.get('open_trades', 0)} / {budget.get('max_open_trades') or '-'}")
-        per_sym = today.get("trades_today") or {}
-        ui.kpi(c[4], "Trades today", f"{sum(per_sym.values())} / {len(per_sym) or '-'}",
-               help="One trade per instrument per day (rule setups, AI and test trades together).")
+        per_sym, ai_sym = today.get("trades_today") or {}, today.get("ai_trades_today") or {}
+        lim = state.get("ai_limits") or {}
+        ui.kpi(c[4], "Trades today", sum(per_sym.values()) + sum(ai_sym.values()),
+               help=f"Rule setups and test trades: up to {lim.get('rule_trades_per_day') or 1} per pair a day; the "
+                    f"AI scanner: up to {lim.get('max_trades_per_symbol_per_day') or 1} per pair a day, counted "
+                    "apart (Administration → Instruments).")
 
         if state.get("risk_missing"):
             st.warning("Risk limits are not set, so Approve and Auto stay disabled. " +
@@ -262,9 +265,25 @@ def _positions(state: dict) -> None:
                             "price_current": fmt.price, "sl": fmt.price, "tp": fmt.price}), hide_index=True)
 
 
+def go_to_instruments() -> None:
+    """Administrator: open Administration → Instruments (dashboard/app.py switches page)."""
+    st.session_state["goto"] = {"page": "instruments"}
+    st.session_state.pop("manage_account", None)
+    st.rerun()
+
+
 def _market_watch(api: Api, state: dict) -> None:
     # clients get caps and pairs from their bot's state: the strategy and risk configs are the administrator's
     admin = _is_admin()
+    if (state.get("instruments") or {}).get("offered") == []:  # a client account with nothing offered to it
+        if admin:
+            left, right = st.columns([4, 1.4], vertical_alignment="center")
+            left.info("No pair is offered to client accounts yet, so this account cannot trade. Choose the pairs on "
+                      "Administration → Instruments.", icon=":material/info:")
+            if right.button("Choose pairs", key="mw_go_inst", icon=":material/currency_bitcoin:", width="stretch"):
+                go_to_instruments()
+        else:
+            st.info(f"No pair is offered to your account yet: {ui.ADMIN} chooses them.", icon=":material/info:")
     rows = tables.market_watch(state, _caps(api, _k(api)) if admin else {}, _enabled(api, _k(api)) if admin else {})
     if not rows:
         ui.empty("No quotes yet: the bot publishes them while MT5 is connected.", ":material/query_stats:")
@@ -278,7 +297,9 @@ def _market_watch(api: Api, state: dict) -> None:
                     f'<div class="nk-muted">ask {fmt.price(r["ask"])}</div>')
             spread = f"spread {r['spread']:g}" + (f" / {r['cap']:g}" if r["cap"] else " (no cap)")
             items = [(spread, ui.spread_tone(r["spread"], r["cap"]), ":material/swap_vert:"),
-                     (f"{r['trades_today']}/1 today", "green" if r["trades_today"] else "gray")]
+                     (f"{r['trades_today']}/{r['day_cap']} today" + (f" · AI {r['ai_today']}/{r['ai_day_cap']}"
+                                                                         if r["ai_today"] else ""),
+                      "green" if r["trades_today"] or r["ai_today"] else "gray")]
             if r["open"]:
                 items.append(("position open", "blue", ":material/work:"))
             if r["offered"] is False:
@@ -306,7 +327,8 @@ def _strategy_monitor(api: Api, state: dict) -> None:
                                 "last candle": st.column_config.TextColumn(help="Kampala time of the last closed "
                                                                                  "candle the strategy checked")})
     st.caption("Each strategy checks its rules on every closed candle inside its entry hours; the decision says why "
-               "it did or did not trade. One trade per pair per day across all strategies.")
+               "it did or did not trade. Trades per pair per day: the administrator's limit, counted apart from the "
+               "AI scanner's.")
 
 
 def _ai_panel(api: Api, state: dict, scan: dict | None) -> None:
@@ -338,6 +360,11 @@ def _ai_panel(api: Api, state: dict, scan: dict | None) -> None:
         df = tables.ai_scan_frame(scan)
         st.dataframe(df.style.map(lambda v: ui.tone_css(tables.ai_result_tone(v)), subset=["result"]),
                      hide_index=True, column_config={"result": st.column_config.TextColumn(width="large")})
+    if entries := state.get("ai_entries"):
+        with ui.card("AI entry plans waiting for their price"):
+            st.dataframe(tables.ai_entries_frame(entries), hide_index=True)
+            st.caption("The bot enters when price reaches the level before the time shown (Kampala), through the "
+                       "normal risk checks; paper plans become paper trades. A restart drops them.")
     with ui.card("AI ideas, last 30 days · paper = ideas it did not trade"):
         rows = _ai_scorecard(api, _k(api))
         if not rows:

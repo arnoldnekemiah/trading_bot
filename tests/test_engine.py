@@ -568,7 +568,7 @@ def test_switch_enabling_symbol_without_spread_falls_back_to_off(env, risk_cfg_c
 def test_blocked_signal_in_auto_is_logged_and_published(env, monkeypatch):
     env.complete_risk()
     assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
-    monkeypatch.setattr(env.repo, "count_trades_by_symbol", lambda *a, **k: {"EURUSD": 1})  # "already traded today"
+    monkeypatch.setattr(env.repo, "count_trades_split", lambda *a, **k: ({"EURUSD": 1}, {}))  # "already traded today"
     events = []
     monkeypatch.setattr(env.bus, "publish_event", lambda t, d=None: events.append((t, d)))
     messages = []

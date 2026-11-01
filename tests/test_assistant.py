@@ -356,3 +356,21 @@ def test_get_calendar_reads_the_bot_state(world):
     run(a.reply(7, "any news today?", "telegram:me"))
     cal = json.loads(a.llm.seen[1][-1]["content"])["calendar"]
     assert "USD Core CPI → XAUUSD" in cal and "pause 30 min before" in cal
+
+
+def test_the_prompt_names_the_ai_scanners_pairs_not_only_the_strategies(world):
+    """1 Nov 2026: asked which crypto pairs are enabled, the assistant said only BTCUSD (the rule strategies), though
+    the AI scanner reads ETHUSD, LTCUSD and XRPUSD too."""
+    prompt = world["make"]().system_prompt()
+    assert "every watchlist pair (XAUUSD, BTCUSD, EURUSD, GBPUSD, USDJPY, ETHUSD, LTCUSD, XRPUSD)" in prompt
+    assert "only on BTCUSD, USDJPY, XAUUSD" in prompt and "name both the rule strategies' pairs" in prompt
+
+
+def test_the_prompt_follows_the_administrators_ai_limits(world):
+    """FR-41: the pairs and grades the AI trades by itself are the administrator's, as the bot publishes them."""
+    bus = world["bus"]
+    bus.write_state({**bus.read_state(), "ai_limits": {"auto_symbols": ["ETHUSD", "XAUUSD"],
+                                                       "auto_grades": ["strong", "moderate", "weak"]}})
+    prompt = world["make"]().system_prompt()
+    assert "trades its strong and moderate and weak ideas by itself only on ETHUSD, XAUUSD" in prompt
+    assert "entry plan" in prompt and '"ai_entries"' in prompt

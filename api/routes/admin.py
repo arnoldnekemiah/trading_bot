@@ -19,7 +19,6 @@ from api.access import scope_for
 from api.auth import Principal, require_admin
 from api.deps import audit, repo, send_command
 from api.routes.accounts import account_dict, check_ai_symbols, check_risk
-from bot.ai_scanner import AUTO_SYMBOLS
 from bot.bus import OWNER_ACCOUNT, CommandType
 from bot.config import RiskConfig, load_risk_config
 from bot.domain import utcnow
@@ -272,8 +271,8 @@ def update_account(account_id: int, body: AccountAdminIn, request: Request,
 
 
 def _instrument_table(request: Request) -> dict:
-    """Every pair the bot knows (watchlist + strategy configs), with its spread cap, strategies, AI policy and whether
-    client accounts may trade it."""
+    """Every pair the bot knows (watchlist + strategy configs), with its spread cap, strategies, whether the AI trades
+    it by itself in Auto and whether client accounts may trade it; plus the risk config's trade-frequency limits."""
     r, settings = repo(request), request.app.state.settings
     active = r.active_config("risk")
     risk = RiskConfig.model_validate(active[1]) if active else load_risk_config(settings.config_dir)
@@ -287,8 +286,10 @@ def _instrument_table(request: Request) -> dict:
     known = normalise([*watch, *strategies, *offered])
     version = r.active_config(CLIENT_INSTRUMENTS)
     return {"version": version[0] if version else None, "risk_version": risk.version, "offered": offered,
+            "ai": risk.ai.model_dump(), "rule_trades_per_day": risk.max_trades_per_symbol_per_day,
+            "limits": risk.limits.model_dump(),
             "instruments": [{"symbol": s, "watched": s in watch, "max_spread_points": risk.symbol(s).max_spread_points,
-                             "strategies": sorted(strategies.get(s, [])), "ai_auto": s in AUTO_SYMBOLS,
+                             "strategies": sorted(strategies.get(s, [])), "ai_auto": s in risk.ai.auto_symbols,
                              "offered": s in offered} for s in known]}
 
 

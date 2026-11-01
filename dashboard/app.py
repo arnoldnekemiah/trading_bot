@@ -101,6 +101,7 @@ has_account = bool(me.get("accounts"))
 
 if role == "admin":
     live_page = st.Page(views.live, title="Live", icon=":material/monitoring:")
+    instruments_page = st.Page(admin_views.instruments, title="Instruments", icon=":material/currency_bitcoin:")
     nav = st.navigation({
         "": [st.Page(admin_views.overview, title="Overview", icon=":material/dashboard:", default=True)],
         "Trading": [live_page,
@@ -112,12 +113,13 @@ if role == "admin":
                        st.Page(views.settings, title="Settings", icon=":material/tune:")],
         "Administration": [st.Page(admin_views.users, title="Users", icon=":material/group:"),
                            st.Page(admin_views.accounts, title="Accounts", icon=":material/account_balance:"),
-                           st.Page(admin_views.instruments, title="Instruments", icon=":material/currency_bitcoin:"),
+                           instruments_page,
                            st.Page(views.errors, title="Errors & audit", icon=":material/report:")],
     })
-    if goto := st.session_state.pop("goto", None):  # Overview → View: that account's Live page
-        st.session_state["account_id"] = st.session_state["account_pick"] = goto.get("account")
-        st.switch_page(live_page)
+    if goto := st.session_state.pop("goto", None):  # Overview → View (an account's Live), or → Instruments
+        if "account" in goto:
+            st.session_state["account_id"] = st.session_state["account_pick"] = goto["account"]
+        st.switch_page(instruments_page if goto.get("page") == "instruments" else live_page)
 elif has_account:
     nav = st.navigation({
         "Trading": [st.Page(views.live, title="Live", icon=":material/monitoring:", default=True),

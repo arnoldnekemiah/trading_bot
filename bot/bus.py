@@ -66,6 +66,8 @@ class CommandType(StrEnum):
     # account) or (ask=true) one it offers as a Yes/No approval (a client account's scanner on) (FR-36)
     AI_AUTO = "ai_auto"  # args: enabled: the owner switches the AI scanner on/off (off at every boot)
     AI_PAPER = "ai_paper"  # args: symbol, side, sl, tp, reasoning, why: an AI idea not traded, tracked as paper
+    AI_ENTRY = "ai_entry"  # args: symbol, side, kind (limit|stop), price, until (ISO UTC), sl, tp, reasoning,
+    # paper (bool), why: an AI entry plan the bot watches; at its price it trades (Auto, scanner on) or papers (FR-41)
     PING = "ping"
 
 

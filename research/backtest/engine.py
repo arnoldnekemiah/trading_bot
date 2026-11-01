@@ -31,7 +31,7 @@ from bot.config import RiskConfig, StrategyConfig
 from bot.domain import Side, Signal, SymbolSpec, Tick, Timeframe
 from bot.fills import exit_label, managed_sl, r_multiple, resolve_bar_exit
 from bot.indicators import atr
-from bot.risk import MAX_TRADES_PER_SYMBOL_PER_DAY, AccountState, NewsCalendar, Verdict, check_entry, spread_points
+from bot.risk import AccountState, NewsCalendar, Verdict, check_entry, spread_points
 from bot.strategies.base import MarketData, Strategy
 from research.backtest.costs import CostModel
 
@@ -224,7 +224,7 @@ class Backtester:
                 trades_today.clear()
             if halted or sym in open_:
                 continue
-            if trades_today[sym] >= MAX_TRADES_PER_SYMBOL_PER_DAY:  # the guard would block it: skip evaluating
+            if trades_today[sym] >= self.risk.max_trades_per_symbol_per_day:  # the guard would block it: skip
                 result.blocks[f"already traded {sym} today"] += 1
                 continue
             sd, spec = data[sym], self.specs[sym]

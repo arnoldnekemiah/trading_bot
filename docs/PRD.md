@@ -330,6 +330,27 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   Client: Live (approvals first, Positions, Market watch from their bot's own state, their AI scanner, Calendar),
   Signals, Journal, Analytics, and Settings (Trading: risk %, AI scanner and AI pairs; MT5 account; Telegram with
   QR; Security). The administrator's login shows as "Administrator" in chats and lists.
+- FR-41 Trade frequency and AI entry plans (owner decisions 2026-11-01: "the bot should trade more often, several
+  trades on one pair or on different pairs, with less AI usage"). (a) The fixed limits become the administrator's
+  settings in the risk config, edited on Administration → Instruments ("How often the bot trades"; one risk config
+  version per save; defaults = the rules before that day): trades per pair per day of the rule strategies and manual
+  trades (`max_trades_per_symbol_per_day`) and, counted apart, of the AI (`ai.max_trades_per_symbol_per_day`), so an
+  AI trade never uses up a strategy's turn on the pair; open trades per pair and in total (the existing limits);
+  the AI's ideas acted on per scan (`ai.max_per_scan`), AI trades open or waiting at once (`ai.max_open`), the pairs
+  (`ai.auto_symbols`, a "By itself" tick per pair) and grades (`ai.auto_grades`) it trades by itself in Auto, and its
+  scan hours (`ai.sessions`, `ai.crypto_start_utc`-`ai.crypto_end_utc`). Shared with the backtester. Each bot
+  publishes them in its state (`ai_limits`); the scanner reads them per account. The scanner looks at a pair with a
+  bot position open as long as the per-pair open limit allows another; the currency exposure guard of the scanner
+  counts only other pairs. (b) Entry plans: the AI's idea may be an entry at a level instead of at the market
+  (`entry` limit = a pull-back, stop = a break; `entry_price` at most 2 x ATR(H1) away; `valid_hours` 1-4). The bot
+  holds it in memory (`AI_ENTRY`, dropped at a restart, by `/ai off` or a mode other than Auto) and checks the price
+  every loop; when it is reached the idea trades like the scanner's own market ideas (Auto, scanner on, re-checked at
+  the price of that moment, the full risk check and sizing; a price that jumped past the level by more than
+  `max_entry_drift_r` of the stop is a miss). A waiting plan holds one AI slot, and no AI call is made on a pair
+  while a plan waits on it, so one call can trade later without another. A plan never asks Yes/No: where a market
+  idea would ask (Approve, a grade not traded by itself) or be paper-tracked, the plan becomes a paper plan (a paper
+  trade when its price comes). `/ai`, the Live page and the assistant show the limits and the waiting plans; the AI
+  replay simulates plans on M1 bars.
 
 ## Non-functional requirements
 

@@ -1,28 +1,34 @@
 """AI scanner (FR-36): every AI_SCAN_MINUTES, while its market is open, the AI reads each watched instrument (the
-bot's ANALYZE: the numbers and the M15 chart image) and gives its best trade.
+bot's ANALYZE: the numbers and the M15 chart image) and gives its best trade: at the market now, or as an entry plan
+at a level (FR-41) that the bot watches for a few hours, so one AI call can still trade later.
 
 One scan serves every account whose AI scanner is on (owner decision 2026-10-31): the owner's (account 1) and each
 client account's, switched by that account's owner (/ai on, the dashboard). Each pair is analysed and asked once;
 each account then applies its own state (mode, positions, trades today, slots) and the discipline below.
 
+How often it trades is the administrator's choice (the risk config's `ai` limits, Administration -> Instruments;
+owner decision 2026-11-01), read from each bot's state. The defaults are the rules before that day.
+
 Discipline (after 28 Oct 2026, when one scan opened three correlated trades at once): every pair's idea is collected
-first, then at most MAX_AI_PER_SCAN is acted on per account, the best by grade:
-- Auto (demo or live account), scanner on (/ai on), a pair in AUTO_SYMBOLS, grade in AUTO_GRADES, fewer than
-  AI_MAX_OPEN AI trades open: sent as AI_TRADE auto=true; the bot trades it by itself with the normal risk check,
-  sizing, SL/TP and the 8 h time exit.
-- Approve, or a weak idea in Auto: Yes/No. The owner's comes to the owner's Telegram (Yes sends AI_TRADE as the
-  owner); a client's goes to that account's bot as AI_TRADE ask=true, a normal approval request (dashboard and the
-  client's Telegram).
-- Every other idea is tracked as a paper trade (AI_PAPER), with why it was not traded: lower-ranked, against the
-  H1 / H4 trend, or betting a currency direction an open bot trade already holds. Analytics (paper, ai_chart) then
-  shows whether the AI's ideas have an edge.
+first, then at most ai.max_per_scan are acted on per account, the best by grade first:
+- Auto (demo or live account), scanner on (/ai on), a pair in ai.auto_symbols, a grade in ai.auto_grades, fewer
+  than ai.max_open AI trades open or waiting as entry plans: a market idea is sent as AI_TRADE auto=true (the bot
+  trades it by itself with the normal risk check, sizing, SL/TP and the 8 h time exit); an entry plan as AI_ENTRY
+  (the bot trades it the same way when its price is reached).
+- Approve, or a grade not in ai.auto_grades in Auto: a market idea asks Yes/No. The owner's comes to the owner's
+  Telegram (Yes sends AI_TRADE as the owner); a client's goes to that account's bot as AI_TRADE ask=true, a normal
+  approval request (dashboard and the client's Telegram). An entry plan never asks: it becomes a paper plan.
+- Every other idea is tracked as a paper trade (AI_PAPER, or a paper AI_ENTRY that opens when its price comes), with
+  why it was not traded: lower-ranked, against the H1 / H4 trend, or betting a currency direction an open bot trade
+  on another pair already holds. Analytics (paper, ai_chart) then shows whether the AI's ideas have an edge.
 - Off, Watch or scanner off: nothing.
 
-An instrument is skipped before any AI call (no credits used) when the market is closed or outside London/New
-York hours (crypto: CRYPTO_HOURS_UTC), a bot position is open on it, it already traded today (one trade per
-instrument per day), every open-trade slot is used, a high-impact event on its currencies is less than
-NEWS_BUFFER_MIN away (or just happened), the spread is above its cap, an idea on it is still waiting for Yes/No,
-or a tested strategy signals on it now (the rules take that trade).
+An instrument is skipped before any AI call (no credits used) when the market is closed or outside the scan hours
+(ai.sessions; crypto: ai.crypto_start_utc-ai.crypto_end_utc), the pair holds as many bot positions as the risk
+limits allow per pair, an AI entry plan waits on it, the AI already traded it ai.max_trades_per_symbol_per_day times
+today, every open-trade slot is used, a high-impact event on its currencies is less than NEWS_BUFFER_MIN away (or
+just happened), the spread is above its cap, an idea on it is still waiting for Yes/No, or a tested strategy signals
+on it now (the rules take that trade).
 """
 
 from __future__ import annotations
@@ -37,40 +43,49 @@ from datetime import UTC, datetime, timedelta
 
 from loguru import logger
 
-from bot.analysis import AI_MAGIC, AI_MAX_OPEN, check_ai_trade
+from bot.analysis import AI_ENTRY_MAX_ATR, AI_ENTRY_MAX_HOURS, AI_MAGIC, check_ai_entry, check_ai_trade
 from bot.bus import OWNER_ACCOUNT, Ack, Command, CommandType
+from bot.config import AiLimits
 from bot.news import symbol_currencies
 from bot.risk import exposure_block
 
-CRYPTO_HOURS_UTC = (7, 21)
-SCAN_SESSIONS = ("London", "New York")
 NEWS_BUFFER_MIN = 120  # no AI entry this long before a high-impact event on the pair's currencies
 IDEA_TTL_S = 900  # a Yes/No idea expires after 15 minutes (price moves on)
 LATE_ACK_WAIT_S = 60  # an AI_TRADE that timed out: look for the bot's answer again after this long
 SCAN_OFFSET_MIN = 2  # scan just after the hour's candle has closed
-MAX_AI_PER_SCAN = 1  # ideas acted on (traded or asked) per scan; the rest are paper-tracked
-AUTO_GRADES = ("strong", "moderate")  # grades the scanner may trade by itself in Auto; weak ones ask Yes/No
-# Pairs the scanner may trade by itself. The AI replay (docs/ai-replay-report.md, 400 past moments of the 2025-26
-# holdout year) found its ideas that pass the rules above won on gold (+0.28R a trade), BTC (+0.26R) and USDJPY
-# (+0.43R) and lost on EURUSD (-0.32R) and GBPUSD (-0.37R). Small samples: ideas on the other pairs are still
-# tracked as paper trades, and in Approve they still ask Yes/No.
-AUTO_SYMBOLS = ("XAUUSD", "BTCUSD", "USDJPY")
 GRADE_RANK = {"strong": 3, "moderate": 2, "weak": 1}
+ENTRY_KINDS = ("market", "limit", "stop")
 
-IDEA_SYSTEM = """You are the AI trader of an automated MetaTrader 5 bot. The owner wants the bot to trade: give your \
-single best intraday trade on this instrument NOW, from the analysis numbers and the M15 chart image.
-- Market entry now: a buy fills at the ask, a sell at the bid.
+IDEA_SYSTEM = f"""You are the AI trader of an automated MetaTrader 5 bot. The owner wants the bot to trade: give your \
+single best intraday trade on this instrument from the analysis numbers and the M15 chart image, either at the market \
+now or as an entry plan at a level that the bot watches for the next hours.
+- Entry "market": now; a buy fills at the ask, a sell at the bid. Use it when price is at a good entry now.
+- Entry "limit" (a pull-back to a level: a buy below the price, a sell above it) or "stop" (a break through a level: a \
+buy above the price, a sell below it): give entry_price, at most {AI_ENTRY_MAX_ATR:g} x ATR(H1) from the price, and \
+valid_hours (1-{AI_ENTRY_MAX_HOURS}). The bot enters at the market if price reaches entry_price in that time; \
+otherwise nothing happens. Prefer a plan when price sits in the middle of a range or has run away from the level that \
+proves the idea.
 - Side: with the H4/H1 trend when it is clear; in a range, fade the edge price is closest to; just after a key level \
 breaks, trade the break.
 - Stop loss beyond the nearest swing or key level that proves the idea wrong, between 0.5 and 4 x ATR(H1) from the \
-entry.
+entry (entry_price for a plan).
 - Take profit at the next key level or swing, at least 1.5 x the stop distance (never below 1.2).
 - No trade ONLY if the market is closed, the spread is above its cap, or high-impact news for this instrument is \
 less than 60 minutes away. A mixed or quiet chart is not a reason: pick the better side and grade it.
 Answer with one JSON object and nothing else:
-{"trade": true, "side": "buy" or "sell", "stop_loss": price, "take_profit": price, "grade": "strong" or "moderate" \
-or "weak", "reasoning": "one or two sentences: trend, level, trigger"}
-or {"trade": false, "reasoning": "why"}"""
+{{"trade": true, "side": "buy" or "sell", "entry": "market" or "limit" or "stop", "entry_price": price (limit or \
+stop only), "valid_hours": 1-{AI_ENTRY_MAX_HOURS} (limit or stop only), "stop_loss": price, "take_profit": price, \
+"grade": "strong" or "moderate" or "weak", "reasoning": "one or two sentences: trend, level, trigger"}}
+or {{"trade": false, "reasoning": "why"}}"""
+
+
+def limits(state: dict | None) -> AiLimits:
+    """The administrator's AI limits as the account's bot published them (defaults for a bot that publishes none)."""
+    data = (state or {}).get("ai_limits") or {}
+    try:
+        return AiLimits.model_validate({k: v for k, v in data.items() if k in AiLimits.model_fields})
+    except ValueError:
+        return AiLimits()
 
 
 def next_scan(now: datetime, every_min: int, offset_min: int = SCAN_OFFSET_MIN) -> datetime:
@@ -82,12 +97,36 @@ def next_scan(now: datetime, every_min: int, offset_min: int = SCAN_OFFSET_MIN) 
     return base
 
 
-def in_scan_hours(a: dict, now: datetime) -> bool:
+def in_scan_hours(a: dict, now: datetime, lim: AiLimits | None = None) -> bool:
+    lim = lim or AiLimits()
     if not a.get("market_open"):
         return False
     if a.get("is_crypto"):
-        return CRYPTO_HOURS_UTC[0] <= now.hour < CRYPTO_HOURS_UTC[1]
-    return any(s in SCAN_SESSIONS for s in a.get("sessions") or [])
+        return lim.crypto_start_utc <= now.hour < lim.crypto_end_utc
+    return any(s in lim.sessions for s in a.get("sessions") or [])
+
+
+def scan_hours_text(lim: AiLimits) -> str:
+    return f"{', '.join(lim.sessions) or 'no session'}; crypto {lim.crypto_start_utc:02d}-{lim.crypto_end_utc:02d} UTC"
+
+
+def limits_text(state: dict | None) -> str:
+    """/ai: what the administrator lets the scanner do (FR-41)."""
+    lim = limits(state)
+    return (f"Trades by itself (Auto): {', '.join(lim.auto_symbols) or 'no pair'}, {'/'.join(lim.auto_grades) or 'no'} "
+            f"ideas; up to {lim.max_per_scan} per scan, {lim.max_open} open or waiting, "
+            f"{lim.max_trades_per_symbol_per_day} per pair a day. Scans: {scan_hours_text(lim)}.")
+
+
+def entries_lines(state: dict | None) -> list[str]:
+    """/ai: the entry plans the bot is watching."""
+    def g(v: object) -> str:
+        return f"{v:g}" if isinstance(v, int | float) else "?"
+
+    out = [f"⏳ {str(e.get('side', '')).upper()} {e.get('symbol')} {e.get('kind')} at {g(e.get('price'))} until "
+           f"{str(e.get('until', ''))[11:16]} UTC (SL {g(e.get('sl'))} TP {g(e.get('tp'))})"
+           + (" - paper" if e.get("paper") else "") for e in (state or {}).get("ai_entries") or []]
+    return ["Entry plans waiting for their price:", *out] if out else []
 
 
 def news_soon(state: dict, symbol: str, now: datetime) -> str | None:
@@ -117,6 +156,16 @@ def trend_problem(side: str, a: dict) -> str | None:
     return None
 
 
+NO_CREDITS = "the AI provider is out of credits"
+CREDITS_ALERT_S = 6 * 3600  # the administrator's "out of credits" alert repeats at most this often
+
+
+def out_of_credits(error: object) -> bool:
+    """OpenRouter's refusal for an empty balance (HTTP 402, "requires more credits")."""
+    text = str(error).lower()
+    return "402" in text and "credit" in text
+
+
 def scanning(state: dict | None) -> bool:
     """An account's scanner is working: switched on and its mode may trade (Approve or Auto)."""
     return bool(state and state.get("ai_auto") and state.get("mode") in ("approve", "auto"))
@@ -124,6 +173,11 @@ def scanning(state: dict | None) -> bool:
 
 def open_ai_trades(state: dict | None) -> int:
     return sum(1 for p in (state or {}).get("positions") or [] if p.get("ours") and p.get("magic") == AI_MAGIC)
+
+
+def waiting_entries(state: dict | None, paper: bool = False) -> int:
+    """The account's AI entry plans waiting for their price (trading ones, or paper ones)."""
+    return sum(1 for e in (state or {}).get("ai_entries") or [] if bool(e.get("paper")) == paper)
 
 
 def state_skip(state: dict | None, symbol: str, now: datetime) -> str | None:
@@ -136,10 +190,18 @@ def state_skip(state: dict | None, symbol: str, now: datetime) -> str | None:
         return f"mode {state.get('mode')}"
     if not state.get("connected"):
         return "MT5 not connected"
-    if any(p.get("ours") and p.get("symbol") == symbol for p in state.get("positions") or []):
-        return "a bot position is open on it"
-    if ((state.get("today") or {}).get("trades_today") or {}).get(symbol, 0) >= 1:
-        return "already traded today (one trade per instrument per day)"
+    lim, today = limits(state), state.get("today") or {}
+    per_pair = (state.get("ai_limits") or {}).get("max_open_per_symbol") or 1
+    here = sum(1 for p in state.get("positions") or [] if p.get("ours") and p.get("symbol") == symbol)
+    if here >= per_pair:
+        return "a bot position is open on it" if per_pair == 1 else \
+            f"{here} bot positions open on it (max {per_pair} per pair)"
+    if any(e.get("symbol") == symbol for e in state.get("ai_entries") or []):
+        return "an AI entry plan is waiting on it"
+    done = (today.get("ai_trades_today") if "ai_trades_today" in today else today.get("trades_today") or {}) or {}
+    if done.get(symbol, 0) >= lim.max_trades_per_symbol_per_day:
+        return (f"already traded today ({done[symbol]} AI trade(s); max {lim.max_trades_per_symbol_per_day} per pair "
+                "a day)")
     budget = state.get("risk_budget") or {}
     if budget.get("max_open_trades") and budget.get("open_trades", 0) >= budget["max_open_trades"]:
         return "every open-trade slot is used"
@@ -149,8 +211,8 @@ def state_skip(state: dict | None, symbol: str, now: datetime) -> str | None:
 def analysis_skip(a: dict, now: datetime) -> str | None:
     if a.get("error"):
         return a["error"]
-    if not in_scan_hours(a, now):
-        return "market closed or outside London/New York hours"
+    if not a.get("market_open"):
+        return "market closed"
     if a.get("spread_ok") is False:
         return f"spread {a.get('spread_points')} above the cap {a.get('max_spread_points')}"
     rules = [s["strategy"] for s in a.get("strategies") or [] if s.get("enabled") and s.get("signal")]
@@ -183,14 +245,36 @@ def parse_idea(text: str) -> dict:
     return out if isinstance(out, dict) else {"trade": False, "reasoning": "the answer was not an object"}
 
 
+def entry_kind(idea: dict) -> str:
+    """"market" (also when the answer gives none), "limit" or "stop"; anything else as written (refused)."""
+    return str(idea.get("entry") or "market").lower().strip()
+
+
 def check_idea(idea: dict, a: dict) -> str | None:
     side = str(idea.get("side", "")).lower()
     try:
         sl, tp = float(idea["stop_loss"]), float(idea["take_profit"])
     except (KeyError, TypeError, ValueError):
         return "the idea needs numeric stop_loss and take_profit"
-    entry = a.get("ask") if side == "buy" else a.get("bid")
-    return check_ai_trade(side, float(entry or 0), sl, tp, (a.get("atr") or {}).get("H1"))
+    now_price = float((a.get("ask") if side == "buy" else a.get("bid")) or 0)
+    atr_h1 = (a.get("atr") or {}).get("H1")
+    kind = entry_kind(idea)
+    if kind == "market":
+        return check_ai_trade(side, now_price, sl, tp, atr_h1)
+    if kind not in ENTRY_KINDS:
+        return f"entry must be market, limit or stop, not {kind!r}"
+    try:
+        price = float(idea["entry_price"])
+    except (KeyError, TypeError, ValueError):
+        return f"a {kind} entry needs a numeric entry_price"
+    return check_ai_entry(side, kind, price, now_price, sl, tp, atr_h1)
+
+
+def entry_hours(idea: dict) -> int:
+    try:
+        return max(1, min(AI_ENTRY_MAX_HOURS, round(float(idea.get("valid_hours") or AI_ENTRY_MAX_HOURS))))
+    except (TypeError, ValueError):
+        return AI_ENTRY_MAX_HOURS
 
 
 async def decide(llm, a: dict, png: bytes | None) -> tuple[dict | None, str]:
@@ -208,8 +292,8 @@ async def decide(llm, a: dict, png: bytes | None) -> tuple[dict | None, str]:
             return idea, "ok"
         if attempt == 0:
             messages += [{"role": "assistant", "content": answer},
-                         {"role": "user", "content": f"That idea fails the checks: {problem}. Correct the stop and "
-                                                     "target (or answer no trade), JSON only."}]
+                         {"role": "user", "content": f"That idea fails the checks: {problem}. Correct the entry, "
+                                                     "stop and target (or answer no trade), JSON only."}]
     return None, f"idea refused: {problem}"
 
 
@@ -231,6 +315,7 @@ class Candidate:
     head: str
     png: bytes | None
     problem: str | None  # why no account may act on it (against the trend), else None
+    entry: dict | None = None  # an entry plan: {kind, price, until (ISO UTC)}; None = at the market now
 
 
 @dataclass
@@ -267,6 +352,7 @@ class AiScanner:
         self.ideas: dict[str, Idea] = {}  # the owner's, waiting for Yes/No in Telegram
         self.follow_ups: set[asyncio.Task] = set()
         self.last: dict[int, dict[str, str]] = {}  # the last scan's results per account id
+        self.no_credits = False  # this scan: the AI provider refused for credits, so no more AI calls
 
     def _follow_up(self, cmd: Command, head: str) -> None:
         """A trade command that timed out may still have been carried out: report it when the late ack arrives."""
@@ -299,6 +385,7 @@ class AiScanner:
         """The owner's {symbol: what happened}; every account's results are in self.last and logged. Ideas are
         collected for every pair first (one AI call per pair for all accounts), then each account acts."""
         self._expire()
+        self.no_credits = False
         targets = targets if targets is not None else await self.targets()
         out: dict[int, dict[str, str]] = {t.account_id: {} for t in targets}
         cands: list[tuple[Candidate, set[int]]] = []
@@ -306,15 +393,23 @@ class AiScanner:
             try:
                 res = await self.consider(sym, now, targets, out)
             except Exception as e:  # one instrument must not stop the others
-                logger.exception("ai scanner {} failed", sym)
+                if out_of_credits(e):  # every later call would fail the same way: stop asking, tell the admin
+                    self.no_credits = True
+                    logger.error("ai scanner {}: {}", sym, NO_CREDITS)
+                else:
+                    logger.exception("ai scanner {} failed", sym)
                 for t in targets:
-                    out[t.account_id].setdefault(sym, f"error: {e}")
+                    out[t.account_id].setdefault(sym, f"error: {NO_CREDITS}" if self.no_credits else f"error: {e}")
                 continue
             if res is not None:
                 cands.append(res)
         for t in targets:
             out[t.account_id].update(await self.act([c for c, who in cands if t.account_id in who], t))
         self.last = {aid: {sym: res[sym] for sym in self.symbols if sym in res} for aid, res in out.items()}
+        if self.no_credits:
+            await self.notify(f"⚠️ AI scanner: {NO_CREDITS} (OpenRouter refused with 402), so no AI ideas for any "
+                              "account. Add credits at openrouter.ai → Settings → Credits; the next hourly scan "
+                              "picks them up.", key="ai-credits", window_s=CREDITS_ALERT_S)
         for aid, res in self.last.items():
             for sym, what in res.items():
                 logger.info("ai scanner {}{}: {}", "" if aid == OWNER_ACCOUNT else f"account {aid} ", sym, what)
@@ -337,52 +432,72 @@ class AiScanner:
                 live.append(t)
         if not live:
             return None
-
-        def every(text: str) -> None:
-            for t in live:
-                out[t.account_id][sym] = text
-
         a = await self.analyze(sym)
-        why = analysis_skip(a, now)
+        why = analysis_skip(a, now) or (NO_CREDITS if self.no_credits else None)
         if why:
-            every(f"skipped: {why}")
+            for t in live:
+                out[t.account_id][sym] = f"skipped: {why}"
+            return None
+        for t in live:  # each account's scan hours (the administrator's ai limits)
+            if not in_scan_hours(a, now, lim := limits(t.state)):
+                out[t.account_id][sym] = f"skipped: outside the AI scan hours ({scan_hours_text(lim)})"
+        live = [t for t in live if sym not in out[t.account_id]]
+        if not live:
             return None
         png = await self.chart(a)
         idea, note = await decide(self.llm, a, png)
         if idea is None:
-            every(note)
+            for t in live:
+                out[t.account_id][sym] = note
             return None
         grade = str(idea.get("grade", "weak")).lower()
         args = {"symbol": sym, "side": idea["side"], "sl": float(idea["stop_loss"]), "tp": float(idea["take_profit"]),
                 "reasoning": f"[{grade}] {idea.get('reasoning', '')}"[:300]}
         price = a.get("ask") if idea["side"] == "buy" else a.get("bid")
-        head = (f"🤖 AI idea (untested) {idea['side'].upper()} {sym} @ ~{price}  SL {args['sl']:g}  "
-                f"TP {args['tp']:g}\n{args['reasoning']}")
-        return Candidate(sym, args, grade, head, png, trend_problem(idea["side"], a)), {t.account_id for t in live}
+        entry = None
+        kind = entry_kind(idea)
+        if kind == "market":
+            head = f"🤖 AI idea (untested) {idea['side'].upper()} {sym} @ ~{price}"
+        else:
+            until = now + timedelta(hours=entry_hours(idea))
+            entry = {"kind": kind, "price": float(idea["entry_price"]), "until": until.isoformat()}
+            head = (f"🤖 AI entry plan (untested) {idea['side'].upper()} {sym} {kind} at {entry['price']:g} until "
+                    f"{until:%H:%M} UTC (now ~{price})")
+        head += f"  SL {args['sl']:g}  TP {args['tp']:g}\n{args['reasoning']}"
+        problem = trend_problem(idea["side"], a)
+        return Candidate(sym, args, grade, head, png, problem, entry), {t.account_id for t in live}
 
     async def act(self, cands: list[Candidate], target: Target) -> dict[str, str]:
-        """For one account: the best idea (by grade) is traded (Auto, strong/moderate, AI slots free) or asked
-        (Yes/No); every other idea becomes a paper trade with the reason."""
+        """For one account: the best ideas (by grade, up to ai.max_per_scan) are traded or watched as entry plans
+        (Auto, a grade in ai.auto_grades, AI slots free) or asked (Yes/No; an entry plan then becomes a paper plan);
+        every other idea becomes a paper trade with the reason."""
         state = target.state or {}
+        lim = limits(state)
         auto = state.get("mode") == "auto"
-        n_open = open_ai_trades(state)
+        n_open = open_ai_trades(state) + waiting_entries(state)
         held = [(p["symbol"], p["side"]) for p in state.get("positions") or [] if p.get("ours")]
-        problem = {c.symbol: c.problem or exposure_block(c.symbol, c.args["side"], held, 1) for c in cands}
+        # the currency exposure guard is about other pairs; more trades on the same pair follow the per-pair limits
+        problem = {c.symbol: c.problem or exposure_block(c.symbol, c.args["side"],
+                                                         [h for h in held if h[0] != c.symbol], 1) for c in cands}
         results: dict[str, str] = {}
         acted = 0
         for c in sorted((c for c in cands if problem[c.symbol] is None), key=lambda c: -GRADE_RANK.get(c.grade, 0)):
-            if acted >= MAX_AI_PER_SCAN:
+            if acted >= lim.max_per_scan:
                 results[c.symbol] = await self.paper(target, c, "lower-ranked idea this scan")
-            elif auto and c.symbol not in AUTO_SYMBOLS:
-                results[c.symbol] = await self.paper(target, c,
-                                                     f"AI ideas on {c.symbol} lost in the replay: paper only")
-            elif auto and c.grade in AUTO_GRADES:
-                if n_open >= AI_MAX_OPEN:
-                    results[c.symbol] = await self.paper(target, c,
-                                                         f"{n_open} AI trades already open (max {AI_MAX_OPEN})")
+            elif auto and c.symbol not in lim.auto_symbols:
+                results[c.symbol] = await self.paper(target, c, f"the AI does not trade {c.symbol} by itself "
+                                                                "(Administration → Instruments): paper only")
+            elif auto and c.grade in lim.auto_grades:
+                if n_open >= lim.max_open:
+                    results[c.symbol] = await self.paper(target, c, f"{n_open} AI trades open or waiting "
+                                                                    f"(max {lim.max_open})")
                     continue
-                results[c.symbol] = await self.trade(target, c)
+                ok, results[c.symbol] = await self.trade(target, c)
                 acted += 1
+                n_open += ok
+            elif c.entry is not None:
+                why = f"a {c.grade} idea" if auto else f"mode {state.get('mode')}"
+                results[c.symbol] = await self.paper(target, c, f"entry plans trade only by themselves in Auto ({why})")
             else:
                 results[c.symbol] = await self.ask(target, c)
                 acted += 1
@@ -391,20 +506,29 @@ class AiScanner:
                 results[c.symbol] = await self.paper(target, c, problem[c.symbol])
         return results
 
-    async def trade(self, target: Target, c: Candidate) -> str:
-        cmd = Command(CommandType.AI_TRADE, {**c.args, "auto": True}, actor="ai-scanner", source="telegram")
+    async def trade(self, target: Target, c: Candidate) -> tuple[bool, str]:
+        """(sent ok, what happened): a market idea traded now, or an entry plan the bot now watches."""
+        if c.entry is not None:
+            cmd = Command(CommandType.AI_ENTRY, {**c.args, **c.entry, "paper": False}, actor="ai-scanner",
+                          source="telegram")
+        else:
+            cmd = Command(CommandType.AI_TRADE, {**c.args, "auto": True}, actor="ai-scanner", source="telegram")
         ack = await target.command(cmd)
-        if ack is None and target.owner:
+        if ack is None and target.owner and c.entry is None:
             self._follow_up(cmd, c.head)
         result = "no answer from the bot yet (its answer follows)" if ack is None else ack.message
         ok = ack is not None and ack.ok
+        done = ("⏳ waiting for its price" if c.entry is not None else "✅ traded") if ok else \
+            ("❌ not watched" if c.entry is not None else "❌ not traded")
         if target.owner:  # a client's trade reaches the client's chat as its bot's "trade opened" event
-            await self.notify(f"{c.head}\n{'✅ traded' if ok else '❌ not traded'}: {result}",
+            await self.notify(f"{c.head}\n{done}: {result}",
                               key=f"ai:{c.symbol}:{result if not ok else self.clock()}", window_s=3 * 3600)
-        return ("traded: " if ok else "not traded: ") + result
+        if c.entry is not None:
+            return ok, ("entry plan: " if ok else "entry plan not watched: ") + result
+        return ok, ("traded: " if ok else "not traded: ") + result
 
     async def ask(self, target: Target, c: Candidate) -> str:
-        weak = "" if c.grade in AUTO_GRADES else f" ({c.grade} idea)"
+        weak = "" if c.grade in limits(target.state).auto_grades else f" ({c.grade} idea)"
         if not target.owner:  # the client account's own approval: dashboard and the client's Telegram
             ack = await target.command(Command(CommandType.AI_TRADE, {**c.args, "ask": True}, actor="ai-scanner",
                                                source="telegram"))
@@ -419,10 +543,16 @@ class AiScanner:
         return "sent for Yes/No" + weak
 
     async def paper(self, target: Target, c: Candidate, why: str) -> str:
-        ack = await target.command(Command(CommandType.AI_PAPER, {**c.args, "why": why}, actor="ai-scanner",
-                                           source="telegram"))
+        """Tracked without risk: a market idea opens a paper trade now, an entry plan when its price comes."""
+        if c.entry is not None:
+            cmd = Command(CommandType.AI_ENTRY, {**c.args, **c.entry, "paper": True, "why": why}, actor="ai-scanner",
+                          source="telegram")
+        else:
+            cmd = Command(CommandType.AI_PAPER, {**c.args, "why": why}, actor="ai-scanner", source="telegram")
+        ack = await target.command(cmd)
         ok = ack is not None and ack.ok
-        return f"paper: {why}" if ok else f"not tracked ({why}): {ack.message if ack else 'no answer'}"
+        what = "paper plan" if c.entry is not None else "paper"
+        return f"{what}: {why}" if ok else f"not tracked ({why}): {ack.message if ack else 'no answer'}"
 
     async def resolve(self, idea_id: str, yes: bool, actor: str) -> str:
         """The owner's Yes/No on an idea: Yes sends AI_TRADE as the owner (the bot re-checks it at the new price)."""

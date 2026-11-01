@@ -247,7 +247,8 @@ def test_overview_shows_every_account_and_view_opens_it():
     assert at.session_state["goto"] == {"page": "live", "account": 2}
 
 
-def test_instruments_page_saves_the_client_list_and_spread_caps():
+def test_instruments_page_offers_pairs_and_sets_caps_in_one_save():
+    """One row per pair: tick Offer, set the spread cap, Save changes (2026-11-01: the old cards were missed)."""
     def page() -> None:
         import streamlit as st
 
@@ -263,15 +264,43 @@ def test_instruments_page_saves_the_client_list_and_spread_caps():
     at = AppTest.from_function(page, default_timeout=30)
     at.run()
     assert not at.exception, [e.value for e in at.exception]
-    assert any("LTCUSD" in w.value and "no spread cap" in w.value.lower() for w in at.warning)
-    at.multiselect(key="inst_offered").set_value(["BTCUSD", "ETHUSD"]).run()
+    assert at.button(key="inst_save").disabled  # nothing changed yet
+    assert at.checkbox(key="offer_BTCUSD").value and not at.checkbox(key="offer_LTCUSD").value
+    at.checkbox(key="offer_LTCUSD").check().run()
+    assert any("LTCUSD" in w.value and "blocked" in w.value for w in at.warning)  # offered without a cap
+    at.number_input(key="cap_LTCUSD").set_value(250.0).run()
+    assert not any("LTCUSD" in w.value for w in at.warning)
     at.button(key="inst_save").click().run()
     api = at.session_state["api"]
-    assert ("/admin/instruments", {"symbols": ["BTCUSD", "ETHUSD"]}) in api.posted
-    at.number_input(key="cap_ETHUSD").set_value(250.0).run()
-    at.button(key="caps_save").click().run()
+    assert ("/admin/instruments", {"symbols": ["XAUUSD", "BTCUSD", "ETHUSD", "LTCUSD"]}) in api.posted
     saved = [b for p, b in api.posted if p == "/configs/risk"]
-    assert saved and saved[0]["data"]["symbols"]["ETHUSD"]["max_spread_points"] == 250.0
+    assert saved and saved[0]["data"]["symbols"]["LTCUSD"]["max_spread_points"] == 250.0
+
+
+def test_market_watch_points_the_administrator_to_instruments_when_nothing_is_offered():
+    def page() -> None:
+        import streamlit as st
+
+        from dashboard import client, views
+        from dashboard.demo import DemoApi
+
+        class Empty(DemoApi):
+            def get(self, path, **params):
+                out = super().get(path, **params)
+                if path == "/status" and out.get("state"):
+                    out["state"]["instruments"] = {"offered": [], "ai": []}  # a client account, nothing offered
+                return out
+
+        client.Api.from_session = classmethod(lambda cls: Empty())
+        st.session_state["token"], st.session_state["role"] = "demo", "admin"
+        views._market_watch(Empty(), Empty().get("/status")["state"])
+
+    at = AppTest.from_function(page, default_timeout=30)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("No pair is offered" in i.value for i in at.info)
+    at.button(key="mw_go_inst").click().run()
+    assert at.session_state["goto"] == {"page": "instruments"}
 
 
 def test_client_settings_choose_ai_pairs_within_the_offered_list():
@@ -323,3 +352,47 @@ def test_accounts_page_sets_the_default_risk_for_live_client_accounts():
     at.button(key="live_def_save").click().run()
     saved = [b for p, b in at.session_state["api"].posted if p == "/configs/risk"]
     assert saved and saved[0]["data"]["live_default_risk_pct"] == 0.25
+
+
+def _instruments_page() -> None:
+    import streamlit as st
+
+    from dashboard import admin_views, client
+    from dashboard.demo import DemoApi
+
+    if "api" not in st.session_state:
+        st.session_state["api"] = DemoApi()
+    client.Api.from_session = classmethod(lambda cls: st.session_state["api"])
+    st.session_state["token"], st.session_state["role"] = "demo", "admin"
+    admin_views.instruments()
+
+
+def test_instruments_page_sets_how_often_the_bot_trades():
+    """FR-41: the trade limits card shows today's values and saves them as one risk config version."""
+    at = AppTest.from_function(_instruments_page, default_timeout=30)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.number_input(key="tf_rules_day").value == 1 and at.number_input(key="tf_ai_scan").value == 1
+    assert at.multiselect(key="tf_sessions").value == ["London", "New York"]
+    at.number_input(key="tf_ai_day").set_value(3).run()
+    at.number_input(key="tf_per_pair").set_value(2).run()
+    at.multiselect(key="tf_grades").select("weak").run()
+    at.button(key="tf_save").click().run()
+    (saved,) = [b for p, b in at.session_state["api"].posted if p == "/configs/risk"]
+    data = saved["data"]
+    assert data["ai"]["max_trades_per_symbol_per_day"] == 3 and data["ai"]["auto_grades"][-1] == "weak"
+    assert data["limits"]["max_open_trades_per_symbol"] == 2 and data["max_trades_per_symbol_per_day"] == 1
+    assert data["ai"]["auto_symbols"] == ["BTCUSD", "USDJPY", "XAUUSD"]  # kept
+    assert "trade limits" in saved["comment"]
+
+
+def test_instruments_page_picks_the_pairs_the_ai_trades_by_itself():
+    at = AppTest.from_function(_instruments_page, default_timeout=30)
+    at.run()
+    assert at.checkbox(key="aiauto_XAUUSD").value and not at.checkbox(key="aiauto_ETHUSD").value
+    at.checkbox(key="aiauto_ETHUSD").check().run()
+    assert not at.button(key="inst_save").disabled
+    at.button(key="inst_save").click().run()
+    (saved,) = [b for p, b in at.session_state["api"].posted if p == "/configs/risk"]
+    assert saved["data"]["ai"]["auto_symbols"] == ["BTCUSD", "ETHUSD", "USDJPY", "XAUUSD"]
+    assert "AI trades by itself: BTCUSD, ETHUSD, USDJPY, XAUUSD" in saved["comment"]

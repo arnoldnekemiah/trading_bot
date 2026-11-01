@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 
 from loguru import logger
 
+from bot.ai_scanner import limits
 from bot.analysis import AI_MAX_HOLD_MINUTES, chart_lines, check_ai_trade
 from bot.bus import Bus, Command, CommandType
 from bot.news import format_calendar
@@ -284,13 +285,20 @@ class Assistant:
         now = datetime.now(UTC)
         local = now.astimezone(ZoneInfo(getattr(self.settings, "display_tz", "Africa/Kampala")))
         strategies = "\n".join(f"- {k}: {v}" for k, v in STRATEGY_INFO.items())
+        watch = ", ".join(getattr(self.settings, "watchlist_symbols", None) or DEFAULT_SYMBOLS)
+        try:  # the administrator's AI limits, as the bot publishes them (FR-41)
+            lim = limits(self.bus.read_state())
+        except Exception:
+            lim = limits(None)
+        auto, grades = ", ".join(lim.auto_symbols) or "no pair", " and ".join(lim.auto_grades)
         return f"""You are the assistant in the owner's Telegram chat for an automated trading bot on an Exness \
 MetaTrader 5 account (demo unless the account says otherwise). Now: {now:%a %d %b %Y %H:%M} UTC \
 ({local:%H:%M} {local.tzname()}, Kampala).
 
 How the bot works: each instrument is assigned a strategy by walk-forward testing; on every closed candle the \
-enabled strategy checks its exact rules; a signal then passes risk checks (one open trade and one trade per \
-instrument per day, a cap on open trades, a daily loss stop, a drawdown stop, spread caps, a news blackout). The \
+enabled strategy checks its exact rules; a signal then passes risk checks (open trades per instrument and trades \
+per instrument per day as the administrator set them - the rule strategies and the AI each have their own daily \
+count -, a cap on open trades, a daily loss stop, a drawdown stop, spread caps, a news blackout). The \
 mode decides what happens: off = nothing, watch = paper trades only, approve = the owner gets Yes/No, auto = the \
 order is sent. Every order carries a stop loss and a take profit, sized by the risk settings.
 Strategies:
@@ -316,8 +324,13 @@ and a target at the next level, and grade it strong, moderate or weak. On a demo
 mixed or quiet chart is not a reason to hold back; pick the better side and grade it weak. Decline only when the \
 market is closed, the spread is above its cap, or high-impact news for the instrument is less than 60 minutes away. \
 Never promise an outcome.
-The AI scanner (/ai on, demo or live account) does this by itself every hour: in Auto it trades its idea, in \
-Approve it asks Yes/No. get_status shows whether it is on ("ai_auto").
+The AI scanner (/ai on, demo or live account) does this by itself every hour for every watchlist pair ({watch}), \
+whether or not a rule strategy trades it: in Auto it trades its {grades} ideas by itself only on {auto} (the \
+administrator's choice) and tracks the others as paper trades; in Approve it asks Yes/No. Its idea may be an entry \
+plan at a level instead of at the market: the bot watches it for up to a few hours and trades when price gets there. \
+So a pair with no rule strategy (e.g. ETHUSD) is still traded through the AI: when asked which pairs are enabled, \
+name both the rule strategies' pairs and the AI scanner's. get_status shows whether it is on ("ai_auto"), its limits \
+("ai_limits") and the entry plans waiting ("ai_entries").
 6. News: use get_calendar for "news", "calendar", "what's on today".
 7. Reply briefly in plain text for Telegram: no Markdown, no tables. Give times in UTC and Kampala."""
 

@@ -150,6 +150,39 @@ class AdaptiveRisk(BaseModel):
     high_vol_multiplier: float = Field(1.0, gt=0, le=1)
 
 
+AI_GRADES = ("strong", "moderate", "weak")
+SCAN_SESSION_NAMES = ("Sydney", "Tokyo", "London", "New York")
+
+
+class AiLimits(BaseModel):
+    """How often the AI scanner trades (FR-36, FR-41): the administrator's choices, saved with the risk config and
+    edited on Administration -> Instruments. The defaults are the scanner's rules before 2026-11-01."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # pairs the scanner trades by itself in Auto; its ideas on other pairs are paper-tracked (Approve: Yes/No)
+    auto_symbols: list[str] = ["BTCUSD", "USDJPY", "XAUUSD"]
+    # grades it trades by itself in Auto; the others ask Yes/No (entry plans: paper)
+    auto_grades: list[Literal["strong", "moderate", "weak"]] = ["strong", "moderate"]
+    max_per_scan: int = Field(1, ge=1, le=10)  # ideas acted on (traded, planned or asked) per scan, per account
+    max_open: int = Field(2, ge=1, le=20)  # AI trades open at once; a waiting entry plan holds one too
+    max_trades_per_symbol_per_day: int = Field(1, ge=1, le=20)  # the AI's own count, apart from the strategies'
+    sessions: list[Literal["Sydney", "Tokyo", "London", "New York"]] = ["London", "New York"]  # forex/gold scans
+    crypto_start_utc: int = Field(7, ge=0, le=23)  # crypto scans from this hour (UTC) ...
+    crypto_end_utc: int = Field(21, ge=1, le=24)  # ... to this one (21 = until 21:00)
+
+    @field_validator("auto_symbols")
+    @classmethod
+    def _upper(cls, v: list[str]) -> list[str]:
+        return sorted({s.upper().replace("/", "").strip() for s in v if s.strip()})
+
+    @model_validator(mode="after")
+    def _hours(self) -> AiLimits:
+        if self.crypto_end_utc <= self.crypto_start_utc:
+            raise ValueError("ai.crypto_end_utc must be after ai.crypto_start_utc")
+        return self
+
+
 class RiskConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -186,6 +219,10 @@ class RiskConfig(BaseModel):
     # Currency exposure cap (owner's choice, null = off): no new entry when this many open bot trades already hold
     # the same currency in the same direction (EURUSD sell + GBPUSD sell are both long USD).
     max_same_currency_direction: int | None = Field(None, ge=1)
+    # Trades per pair per UTC day of the rule strategies (and manual test trades); the AI scanner has its own count,
+    # ai.max_trades_per_symbol_per_day, so one never uses up the other's turn (owner decision 2026-11-01).
+    max_trades_per_symbol_per_day: int = Field(1, ge=1, le=20)
+    ai: AiLimits = AiLimits()
     news: NewsGuard = NewsGuard()
     weekend: WeekendGuard = WeekendGuard()
     adaptive: AdaptiveRisk = AdaptiveRisk()
@@ -211,6 +248,10 @@ class RiskConfig(BaseModel):
 
     def symbol(self, base: str) -> SymbolRisk:
         return self.symbols.get(base, SymbolRisk())
+
+    def max_trades_per_day(self, ai: bool) -> int:
+        """Trades per pair per UTC day: the AI scanner's own count, or the rule strategies' (and manual trades')."""
+        return self.ai.max_trades_per_symbol_per_day if ai else self.max_trades_per_symbol_per_day
 
     def missing(self, symbols: list[str]) -> list[str]:
         """Settings the owner still has to fill before orders can be placed."""

@@ -11,8 +11,8 @@ from datetime import UTC, date, datetime, time
 import pandas as pd
 import streamlit as st
 
-from dashboard import fmt, ui
-from dashboard.views import MODE_LABEL, _api, _call
+from dashboard import fmt, tables, ui
+from dashboard.views import MODE_LABEL, _api, _call, go_to_instruments
 
 USER_TONE = {"active": "green", "invited": "orange", "suspended": "red"}
 ACCOUNT_TONE = {"active": "green", "pending": "orange", "suspended": "red"}
@@ -234,7 +234,10 @@ def _manage(api, a: dict, ceiling: float | None, offered: list[str]) -> None:
             _live_switch(api, a)
         with tabs[2]:
             if not offered:
-                st.caption("Nothing is offered to client accounts yet: choose the pairs on Instruments.")
+                st.caption("Nothing is offered to client accounts yet, so this account cannot trade.")
+                if st.button("Choose the pairs on Instruments", key=f"ago_inst_{aid}",
+                             icon=":material/currency_bitcoin:"):
+                    go_to_instruments()
                 return
             every = st.checkbox("Every pair offered to clients", value=a.get("ai_symbols") is None,
                                 key=f"aevery_{aid}", help="The client can change this in their own Settings.")
@@ -345,16 +348,21 @@ def overview() -> None:
 # --------------------------------------------------------------------------- Instruments (FR-39)
 
 
-def _save_risk(api, update: dict, comment: str, msg: str) -> None:
+def _risk_update(api, update: dict, comment: str) -> int | None:
     """Fields of the risk config saved as a new version (the bots reload it; client bots within a minute)."""
     owner = api.scoped(None)
     risk = _call(owner.get, "/configs/risk")
     if not risk:
-        return
+        return None
     data = {k: v for k, v in risk["data"].items() if k != "version"}
     r = _call(owner.post, "/configs/risk", {"data": {**data, **update}, "comment": comment})
-    if r:
-        _done(f"{msg} Saved as risk version {r['version']}.")
+    return r["version"] if r else None
+
+
+def _save_risk(api, update: dict, comment: str, msg: str) -> None:
+    version = _risk_update(api, update, comment)
+    if version is not None:
+        _done(f"{msg} Saved as risk version {version}.")
 
 
 def _live_default(api) -> None:
@@ -379,60 +387,153 @@ def _live_default(api) -> None:
                        "default risk for live client accounts", "Default risk for live client accounts saved.")
 
 
-def _save_caps(api, edits: dict[str, float | None]) -> None:
-    """Spread caps are risk settings: saved as a new risk config version (the bots reload it)."""
+def _caps_update(api, edits: dict[str, float | None], auto_symbols: list[str] | None = None) -> int | None:
+    """Spread caps (and the pairs the AI trades by itself) are risk settings: saved as a new risk config version (the
+    bots reload it)."""
     risk = _call(api.scoped(None).get, "/configs/risk")
     if not risk:
-        return
+        return None
     syms = {k: dict(v) for k, v in (risk["data"].get("symbols") or {}).items()}
     for sym, cap in edits.items():
         syms.setdefault(sym, {})["max_spread_points"] = cap
-    _save_risk(api, {"symbols": syms}, "spread caps from Administration → Instruments: " + ", ".join(edits),
-               "Spread caps saved.")
+    update: dict = {"symbols": syms}
+    what = [f"spread caps: {', '.join(edits)}"] if edits else []
+    if auto_symbols is not None:
+        update["ai"] = {**(risk["data"].get("ai") or {}), "auto_symbols": auto_symbols}
+        what.append("AI trades by itself: " + (", ".join(auto_symbols) or "no pair"))
+    return _risk_update(api, update, "Administration → Instruments: " + "; ".join(what))
+
+
+INST_COLS = [1.5, 2.7, 1.5, 1.7, 1.4]  # pair, strategies, AI, spread cap, offer to clients
+
+
+def _instrument_row(i: dict) -> tuple[bool, bool, float | None]:
+    """One pair: what it is, whether the AI trades it by itself, its spread cap and whether client accounts may trade
+    it (all edited in place)."""
+    sym = i["symbol"]
+    with st.container(border=True):
+        c = st.columns(INST_COLS, vertical_alignment="center")
+        with c[0]:
+            st.markdown(f"**{sym}**")
+            st.html(_muted("watched" if i["watched"] else "not on the watchlist"))
+        c[1].markdown(", ".join(tables.strategy_label(n) for n in i["strategies"]) or ":gray[no strategy (AI only)]")
+        ai = c[2].checkbox("By itself", value=bool(i["ai_auto"]), key=f"aiauto_{sym}",
+                           help="In Auto with the AI scanner on, the AI trades this pair by itself; otherwise its "
+                                "ideas here are paper trades (Approve: Yes/No)")
+        cap = c[3].number_input(f"{sym} spread cap", min_value=0.0, value=float(i["max_spread_points"] or 0.0),
+                                step=1.0, key=f"cap_{sym}", label_visibility="collapsed",
+                                help="Points; 0 = no cap, and then every order on this pair is blocked")
+        offer = c[4].checkbox("Offer", value=bool(i["offered"]), key=f"offer_{sym}",
+                              help="Client accounts may trade this pair (rule signals and AI)")
+    return offer, ai, (cap or None)
+
+
+GRADES = ("strong", "moderate", "weak")
+SESSIONS = ("Sydney", "Tokyo", "London", "New York")
+
+
+def _int_field(col, label: str, current: int | None, help: str, key: str, hi: int = 20) -> int:
+    return int(col.number_input(label, min_value=1, max_value=hi, value=int(current or 1), step=1, key=key, help=help))
+
+
+def _trade_frequency(api, t: dict) -> None:
+    """How often the bot may trade (FR-41): the rule strategies' and the AI scanner's limits, saved as one risk
+    config version. The administrator sets the values; the defaults are the rules before 2026-11-01."""
+    ai, lim = t.get("ai") or {}, t.get("limits") or {}
+    with ui.card("How often the bot trades"):
+        def pct(key: str) -> str:
+            return f"{lim[key]:g}%" if lim.get(key) else "not set"
+
+        st.caption("More trades also put more at risk at the same time: each trade risks the risk per trade "
+                   f"({pct('risk_per_trade_pct')}), and only the daily loss limit ({pct('max_daily_loss_pct')}) and "
+                   f"the drawdown limit ({pct('max_drawdown_pct')}) stop a losing run. The AI and the rule "
+                   "strategies each count their own trades per pair per day.")
+        c = st.columns(3)
+        rules_day = _int_field(c[0], "Rule strategies: trades per pair per day", t.get("rule_trades_per_day"),
+                               "Rule strategies and manual test trades", "tf_rules_day")
+        per_pair = _int_field(c[1], "Open trades per pair (rules + AI)", lim.get("max_open_trades_per_symbol"),
+                              "Above 1, the AI and the strategies can hold several trades on one pair", "tf_per_pair")
+        total = _int_field(c[2], "Open trades in total", lim.get("max_open_trades_total"),
+                           "Across every pair, rules and AI", "tf_total", hi=50)
+        c = st.columns(3)
+        ai_day = _int_field(c[0], "AI: trades per pair per day", ai.get("max_trades_per_symbol_per_day"),
+                            "The AI scanner's own count", "tf_ai_day")
+        ai_scan = _int_field(c[1], "AI: ideas acted on per scan", ai.get("max_per_scan"),
+                             "The best ideas of each hourly scan, by grade; the rest are paper trades", "tf_ai_scan",
+                             hi=10)
+        ai_open = _int_field(c[2], "AI: trades open or waiting at once", ai.get("max_open"),
+                             "A waiting entry plan holds one too", "tf_ai_open")
+        c = st.columns([2, 2, 1, 1])
+        grades = c[0].multiselect("AI: grades it trades by itself", GRADES, default=ai.get("auto_grades") or [],
+                                  key="tf_grades", help="Other grades ask Yes/No (entry plans: paper)")
+        sessions = c[1].multiselect("AI: scan sessions (forex, gold)", SESSIONS, default=ai.get("sessions") or [],
+                                    key="tf_sessions", help="More sessions: more trades, and more AI calls")
+        start = c[2].number_input("Crypto from (UTC h)", 0, 23, int(ai.get("crypto_start_utc", 7)), key="tf_c_from")
+        end = c[3].number_input("to (UTC h)", 1, 24, int(ai.get("crypto_end_utc", 21)), key="tf_c_to")
+        if st.button("Save trade limits", key="tf_save", icon=":material/save:"):
+            limits = dict(lim)
+            for k, v in (("max_open_trades_per_symbol", per_pair), ("max_open_trades_total", total)):
+                if lim.get(k) is not None or v != 1:  # an unset limit stays unset unless changed
+                    limits[k] = v
+            new_ai = {**ai, "max_trades_per_symbol_per_day": ai_day, "max_per_scan": ai_scan, "max_open": ai_open,
+                      "auto_grades": grades, "sessions": sessions, "crypto_start_utc": int(start),
+                      "crypto_end_utc": int(end)}
+            _save_risk(api, {"max_trades_per_symbol_per_day": rules_day, "limits": limits, "ai": new_ai},
+                       "trade limits from Administration → Instruments", "Trade limits saved.")
 
 
 def instruments() -> None:
     api = _api()
-    ui.header("Instruments", "Every pair the bot knows: its spread cap, the strategies on it, whether the AI may "
-                             "trade it by itself, and whether client accounts may trade it.")
+    ui.header("Instruments", "Every pair the bot knows and how often the bot trades. Tick By itself for the pairs "
+                             "the AI trades by itself in Auto, Offer for the pairs client accounts may trade (rule "
+                             "signals and AI; each client picks its AI pairs among them) and set each pair's spread "
+                             "cap, then Save changes.")
     _note()
     t = _call(api.get, "/admin/instruments")
     if not t:
         return
+    _trade_frequency(api, t)
     rows = t.get("instruments") or []
-    no_cap = [i["symbol"] for i in rows if i["max_spread_points"] is None]
-    if no_cap:
-        st.warning("No spread cap, so every order on it is blocked: " + ", ".join(no_cap), icon=":material/block:")
-    df = pd.DataFrame([{
-        "pair": i["symbol"], "watched": "yes" if i["watched"] else "-",
-        "spread cap (points)": i["max_spread_points"], "strategies": ", ".join(i["strategies"]) or "-",
-        "AI": "trades by itself in Auto" if i["ai_auto"] else "Yes/No only (untested)",
-        "clients": "offered" if i["offered"] else "-"} for i in rows])
-    st.dataframe(df.style.map(lambda v: ui.tone_css("green" if v == "offered" else "gray"), subset=["clients"]),
-                 hide_index=True)
-    left, right = st.columns(2)
-    with left, ui.card("Offered to client accounts"):
-        st.caption("Every trade on a client account, rule signal or AI idea, must be on this list; each client picks "
-                   "their AI pairs within it. Saved as a new version; client bots pick it up within a minute."
-                   + (f" Now version {t['version']}." if t.get("version") else " Nothing is offered yet."))
-        chosen = st.multiselect("Pairs", [i["symbol"] for i in rows], default=t.get("offered") or [],
-                                key="inst_offered")
-        if st.button("Save the client list", type="primary", icon=":material/save:", key="inst_save"):
-            r = _call(api.put, "/admin/instruments", {"symbols": chosen})
-            if r is not None:
-                _done("Client instruments saved." + (" " + " ".join(r.get("warnings") or []) if r.get("warnings")
-                                                     else ""))
-    with right, ui.card("Spread caps"):
-        st.caption(f"Points, per pair (risk config v{t.get('risk_version')}). A pair without a cap cannot be "
-                   "traded. Set them from what your broker quotes during the hours you trade.")
-        edits: dict[str, float | None] = {}
-        for i in rows:
-            v = st.number_input(i["symbol"], min_value=0.0, value=float(i["max_spread_points"] or 0.0), step=1.0,
-                                key=f"cap_{i['symbol']}", help="0 = no cap (orders blocked)")
-            new = v or None
-            if new != i["max_spread_points"]:
-                edits[i["symbol"]] = new
-        if st.button("Save spread caps", disabled=not edits, icon=":material/save:", key="caps_save"):
-            _save_caps(api, edits)
-    st.caption("New pairs (ETHUSD, LTCUSD, XRPUSD) ask Yes/No until an AI replay proves them; rule strategies need a "
-               "lab run first.")
+    offered_now = t.get("offered") or []
+    if not offered_now:
+        st.info("Nothing is offered to client accounts yet, so they cannot trade any pair. Tick Offer below.",
+                icon=":material/info:")
+    head = st.columns(INST_COLS)
+    for col, title in zip(head, ["pair", "strategies", "AI trades it by itself (Auto)",
+                                 "spread cap (points)", "offer to clients"], strict=True):
+        col.caption(title)
+    offered, auto, caps = [], [], {}
+    for i in rows:
+        offer, ai, cap = _instrument_row(i)
+        if offer:
+            offered.append(i["symbol"])
+        if ai:
+            auto.append(i["symbol"])
+        if cap != i["max_spread_points"]:
+            caps[i["symbol"]] = cap
+    blocked = [s for s in offered if (caps.get(s, next(i["max_spread_points"] for i in rows if i["symbol"] == s))
+                                      is None)]
+    if blocked:
+        st.warning("Offered without a spread cap, so every order on it stays blocked: " + ", ".join(blocked),
+                   icon=":material/block:")
+    auto_now = sorted(i["symbol"] for i in rows if i["ai_auto"])
+    auto_changed = sorted(auto) != auto_now
+    changed = offered != offered_now or bool(caps) or auto_changed
+    st.caption(f"Client list version {t.get('version') or '-'}, risk config v{t.get('risk_version')}. Saved changes "
+               "reach client bots within a minute. See an account's current spreads on its Live → Market watch. "
+               "The AI replay measured XAUUSD, BTCUSD, EURUSD, GBPUSD and USDJPY only; ETHUSD, LTCUSD and XRPUSD "
+               "have no replay yet.")
+    if st.button("Save changes", type="primary", icon=":material/save:", key="inst_save", disabled=not changed):
+        done = []
+        if offered != offered_now:
+            r = _call(api.put, "/admin/instruments", {"symbols": offered})
+            if r is None:
+                return
+            done.append("pairs offered to clients: " + (", ".join(offered) or "none"))
+        if caps or auto_changed:
+            version = _caps_update(api, caps, sorted(auto) if auto_changed else None)
+            if version is None:
+                return
+            done.append(" and ".join(w for w, on in (("spread caps", caps), ("AI pairs", auto_changed)) if on)
+                        + f" (risk version {version})")
+        _done("Saved " + "; ".join(done) + ".")

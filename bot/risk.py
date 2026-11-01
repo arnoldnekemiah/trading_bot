@@ -13,11 +13,9 @@ from decimal import ROUND_FLOOR, Decimal
 from enum import StrEnum
 from typing import Protocol
 
+from bot.analysis import AI_STRATEGY
 from bot.config import AdaptiveRisk, RiskConfig, WeekendGuard, parse_hhmm
 from bot.domain import Signal, SymbolSpec, Tick
-
-# One trade per symbol per UTC day (PRD guard). Shared with the backtester so both count the same thing.
-MAX_TRADES_PER_SYMBOL_PER_DAY = 1
 
 
 class Verdict(StrEnum):
@@ -58,7 +56,8 @@ class AccountState:
     peak_equity: float
     open_total: int = 0
     open_by_symbol: dict[str, int] = field(default_factory=dict)
-    trades_today: dict[str, int] = field(default_factory=dict)
+    trades_today: dict[str, int] = field(default_factory=dict)  # rule strategies' (and manual) trades per pair today
+    ai_trades_today: dict[str, int] = field(default_factory=dict)  # the AI scanner's, counted apart (FR-41)
     bot_pnl_today: float | None = None  # the bot's net result today: trades closed today + floating on its positions
     bot_drawdown: float | None = None  # money below the peak of the bot's cumulative net result (incl. floating)
     bot_day_pct: float | None = None  # bot_pnl_today in % (BotResult.day_pct)
@@ -206,8 +205,9 @@ def entry_guards(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, 
                  news: NewsCalendar | None, trades_today: int, *, strict: bool) -> str | None:
     if signal.expires_at is not None and now >= signal.expires_at:
         return "window already closed"
-    if trades_today >= MAX_TRADES_PER_SYMBOL_PER_DAY:
-        return f"already traded {signal.symbol} today"
+    cap = cfg.max_trades_per_day(signal.strategy == AI_STRATEGY)
+    if trades_today >= cap:
+        return f"already traded {signal.symbol} today" + (f" ({trades_today} of max {cap})" if cap > 1 else "")
     max_spread = cfg.symbol(signal.symbol).max_spread_points
     spr = spread_points(tick, spec)
     if max_spread is None:
@@ -262,7 +262,8 @@ def check_entry(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, s
         return RiskDecision(Verdict.BLOCK, f"open trades {state.open_total} >= max {lim.max_open_trades_total}")
     if state.open_by_symbol.get(signal.symbol, 0) >= lim.max_open_trades_per_symbol:
         return RiskDecision(Verdict.BLOCK, f"open trades on {signal.symbol} >= max {lim.max_open_trades_per_symbol}")
-    guard = entry_guards(signal, spec, tick, cfg, now, news, state.trades_today.get(signal.symbol, 0), strict=True)
+    today = state.ai_trades_today if signal.strategy == AI_STRATEGY else state.trades_today
+    guard = entry_guards(signal, spec, tick, cfg, now, news, today.get(signal.symbol, 0), strict=True)
     if guard:
         return RiskDecision(Verdict.BLOCK, guard)
     exposure = exposure_block(signal.symbol, signal.side.value, state.open_positions, cfg.max_same_currency_direction)

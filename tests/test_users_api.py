@@ -200,7 +200,12 @@ def test_the_administrator_offers_instruments_and_clients_pick_their_ai_pairs(ap
     assert out["ai_symbols"] is None and out["ai_pairs"] == ["BTCUSD", "XAUUSD"]
     out = client.patch(f"/admin/accounts/{acct}", json={"ai_symbols": ["BTCUSD"]}, headers=client.owner).json()
     assert out["ai_pairs"] == ["BTCUSD"]
-    assert client.get("/admin/instruments", headers=client.owner).json()["version"] == 1
+    table = client.get("/admin/instruments", headers=client.owner).json()
+    assert table["version"] == 1
+    # FR-41: the AI's own pairs and the trade limits come from the risk config (the dashboard's trade limits card)
+    assert {i["symbol"]: i["ai_auto"] for i in table["instruments"]}["XAUUSD"] is True
+    assert table["ai"]["max_per_scan"] == 1 and table["rule_trades_per_day"] == 1
+    assert "max_open_trades_per_symbol" in table["limits"]
 
 
 def test_account_dict_shows_the_default_risk_the_account_uses(api, risk_cfg_complete):

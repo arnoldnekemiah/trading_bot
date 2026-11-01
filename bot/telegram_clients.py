@@ -19,7 +19,7 @@ import time
 
 from loguru import logger
 
-from bot.ai_scanner import Target
+from bot.ai_scanner import Target, entries_lines
 from bot.bus import OWNER_ACCOUNT, Command, CommandType, EventType
 from bot.domain import utcnow
 from bot.instruments import ai_pairs, client_symbols
@@ -142,7 +142,8 @@ class ClientsMixin:
             pairs = ai_pairs(a.ai_symbols, offered)
             lines = [f"#{a.id} {a.label}: AI scanner {'ON' if state.get('ai_auto') else 'off'}, mode "
                      f"{str(state.get('mode', '?')).upper()}. /ai on | /ai off",
-                     f"AI pairs: {', '.join(pairs) or 'none (choose them in the dashboard Settings)'}"]
+                     f"AI pairs: {', '.join(pairs) or 'none (choose them in the dashboard Settings)'}",
+                     *entries_lines(state)]
             if scan:
                 lines.append(f"Last scan {scan['at'][11:16]} UTC:")
                 lines += [f"• {sym}: {what}" for sym, what in (scan.get("results") or {}).items()]

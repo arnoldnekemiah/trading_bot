@@ -43,7 +43,7 @@ from bot.config import (
     validate_config,
 )
 from bot.domain import AccountTradeMode, Mode, Position, Side, Signal
-from bot.engine_ai import AiMixin
+from bot.engine_ai import AiEntry, AiMixin
 from bot.engine_analysis import AnalysisMixin
 from bot.feed import SignalFeed
 from bot.indicators import atr
@@ -144,6 +144,9 @@ class Engine(AnalysisMixin, AiMixin):
         self._near_sent: set[tuple] = set()  # (day, strategy, symbol, level) already announced as "setup forming"
         self._strategy_failures: dict[tuple[str, str], int] = {}  # (strategy, symbol) -> faults in a row
         self.ai_auto = False  # AI scanner (FR-36): off at every boot, like the mode; only the owner switches it on
+        # the AI scanner's entry plans waiting for their price (FR-41), id -> plan; in memory only, so a restart
+        # (which boots in Off with the scanner off) drops them
+        self.ai_entries: dict[str, AiEntry] = {}
         # a client account's instruments (FR-39), re-read every minute: what it may trade at all (the administrator's
         # client list) and what its AI scanner may trade (the client's choice within it); None = no limit
         self.offered: set[str] | None = None
@@ -388,6 +391,7 @@ class Engine(AnalysisMixin, AiMixin):
         self.check_spreads(now)
         if not self.infra_down:  # Redis/Postgres just failed: no new entries until they answer again
             self.collect_signals(now)
+            self.check_ai_entries(now)
         self.paper.update(now)
         self.manage_positions(now)
         self.reconcile(now)
@@ -600,12 +604,13 @@ class Engine(AnalysisMixin, AiMixin):
             by_sym[p.symbol] = by_sym.get(p.symbol, 0) + 1
         start = datetime(now.year, now.month, now.day, tzinfo=UTC)
         syms = set(self.enabled_symbols()) | ({extra_symbol} if extra_symbol else set())
-        counts = self.repo.count_trades_by_symbol(start, ("live",))
-        today = {**{s: 0 for s in syms}, **counts}  # every pair traded today, enabled or not (AI-only pairs)
+        rules, ai = self.repo.count_trades_split(start, AI_STRATEGY, ("live",))
+        today = {**{s: 0 for s in syms}, **rules}  # every pair traded today, enabled or not (AI-only pairs)
         bot = self.bot_pnl(now, positions)
         return AccountState(equity=acc.equity, day_start_equity=self._day_start_equity or acc.equity,
                             peak_equity=self._peak_equity or acc.equity, open_total=len(positions),
-                            open_by_symbol=by_sym, trades_today=today, bot_pnl_today=bot.pnl_today,
+                            open_by_symbol=by_sym, trades_today=today, ai_trades_today=ai,
+                            bot_pnl_today=bot.pnl_today,
                             bot_drawdown=bot.drawdown, bot_day_pct=bot.day_pct, bot_drawdown_pct=bot.drawdown_pct,
                             open_positions=[(p.symbol, p.side.value) for p in positions])
 
@@ -819,7 +824,8 @@ class Engine(AnalysisMixin, AiMixin):
         if mode is Mode.WATCH:
             start = datetime(now.year, now.month, now.day, tzinfo=UTC)
             guard = entry_guards(signal, spec, tick, self.risk_cfg, now, self.news,
-                                 self.repo.count_trades_since(signal.symbol, start, ("paper",)), strict=False)
+                                 self.repo.count_trades_since(signal.symbol, start, ("paper",), AI_STRATEGY),
+                                 strict=False)
             if guard:
                 logger.info("signal {} {} {} {} not papered: {}", signal.id, signal.strategy, signal.symbol,
                             signal.side.value, guard)
@@ -1213,6 +1219,8 @@ class Engine(AnalysisMixin, AiMixin):
             return self.set_ai_auto(bool(a.get("enabled")), cmd.actor, cmd.source)
         if cmd.type is CommandType.AI_PAPER:
             return self.ai_paper(a)
+        if cmd.type is CommandType.AI_ENTRY:
+            return self.ai_entry(a)
         if cmd.type is CommandType.PING:
             return True, "pong"
         return False, f"unknown command {cmd.type}"
@@ -1274,6 +1282,10 @@ class Engine(AnalysisMixin, AiMixin):
                        "calendar": self.calendar_events(), "news_guard": self.risk_cfg.news.model_dump(),
                        "news_status": self.news_status(),
                        "watchlist": self._watchlist(), "ai_auto": self.ai_auto,
+                       "ai_limits": {**self.risk_cfg.ai.model_dump(),
+                                     "rule_trades_per_day": self.risk_cfg.max_trades_per_symbol_per_day,
+                                     "max_open_per_symbol": self.risk_cfg.limits.max_open_trades_per_symbol},
+                       "ai_entries": self.entries_state(),
                        "instruments": {"offered": sorted(self.offered) if self.offered is not None else None,
                                        "ai": sorted(self.ai_symbols) if self.ai_symbols is not None else None}}
         if self.client.connected and self.client.account is not None:
@@ -1298,7 +1310,8 @@ class Engine(AnalysisMixin, AiMixin):
                               "account_change": round(acc.equity - st.day_start_equity, 2),
                               "bot_drawdown": st.bot_drawdown,
                               "daily_loss_pct": round(st.daily_loss_pct, 3), "drawdown_pct": round(st.drawdown_pct, 3),
-                              "peak_equity": st.peak_equity, "trades_today": st.trades_today},
+                              "peak_equity": st.peak_equity, "trades_today": st.trades_today,
+                              "ai_trades_today": st.ai_trades_today},
                     "risk_budget": {"daily_loss_used": (round(st.daily_loss_pct / lim.max_daily_loss_pct, 3)
                                                         if lim.max_daily_loss_pct else None),
                                     "drawdown_used": (round(st.drawdown_pct / lim.max_drawdown_pct, 3)

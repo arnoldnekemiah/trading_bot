@@ -175,7 +175,9 @@ def demo_instruments(offered: list[str] | None = None) -> dict:
     offered = list(CLIENT_INSTRUMENTS) if offered is None else offered
     strategies = {s: [n for n, syms in ENABLED.items() if s in syms] for s in
                   ("XAUUSD", "BTCUSD", "EURUSD", "GBPUSD", "USDJPY", "ETHUSD", "LTCUSD", "XRPUSD")}
-    return {"version": 2, "risk_version": 10, "offered": offered,
+    risk = load_risk_config(FIXTURE_CONFIG)
+    return {"version": 2, "risk_version": 10, "offered": offered, "ai": risk.ai.model_dump(),
+            "rule_trades_per_day": risk.max_trades_per_symbol_per_day, "limits": risk.limits.model_dump(),
             "instruments": [{"symbol": s, "watched": True, "max_spread_points": CAPS.get(s),
                              "strategies": strategies[s], "ai_auto": s in ("XAUUSD", "BTCUSD", "USDJPY"),
                              "offered": s in offered} for s in strategies]}

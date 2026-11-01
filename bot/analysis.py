@@ -35,7 +35,10 @@ AI_STRATEGY = "ai_chart"
 AI_MAGIC = 260198
 AI_MIN_STOP_ATR, AI_MAX_STOP_ATR, AI_MIN_RR = 0.5, 4.0, 1.2
 AI_MAX_HOLD_MINUTES = 8 * 60  # AI trades close after 8 h, and before the daily rollover
-AI_MAX_OPEN = 2  # the AI scanner never holds more AI trades than this at once (FR-36)
+# AI entry plans (FR-41): an entry at a level (limit: a pull-back to it, stop: a break through it) the bot watches
+# for at most this long, no further than this many ATR(H1) from the price when it is made
+AI_ENTRY_MAX_HOURS = 4
+AI_ENTRY_MAX_ATR = 2.0
 
 
 def forex_open(now: datetime) -> bool:
@@ -281,3 +284,27 @@ def check_ai_trade(side: str, entry: float, sl: float, tp: float, atr_h1: float 
     if rr < AI_MIN_RR:
         return f"reward:risk is {rr:.2f}; at least {AI_MIN_RR:g} is required"
     return None
+
+
+def check_ai_entry(side: str, kind: str, price: float, current: float, sl: float, tp: float,
+                   atr_h1: float | None) -> str | None:
+    """Why an AI entry plan cannot be watched, else None: a limit is a pull-back (a buy below the price, a sell
+    above it), a stop a break (a buy above, a sell below), at most AI_ENTRY_MAX_ATR x ATR(H1) from the current price
+    `current`, and the trade at `price` passes check_ai_trade."""
+    if kind not in ("limit", "stop"):
+        return f"the entry must be market, limit or stop, not {kind!r}"
+    if side not in ("buy", "sell"):
+        return "side must be buy or sell"
+    if not (price and current):
+        return "the entry plan needs a price"
+    if not atr_h1:
+        return "no H1 ATR to judge the entry"
+    ahead = (price - current) * (1 if side == "buy" else -1)  # > 0: above the price for a buy, below for a sell
+    if kind == "limit" and ahead >= 0:
+        return f"a {side} limit must be {'below' if side == 'buy' else 'above'} the price {current:g}, not {price:g}"
+    if kind == "stop" and ahead <= 0:
+        return f"a {side} stop must be {'above' if side == 'buy' else 'below'} the price {current:g}, not {price:g}"
+    away = abs(price - current) / atr_h1
+    if away > AI_ENTRY_MAX_ATR:
+        return f"the entry is {away:.2f} x ATR(H1) from the price; at most {AI_ENTRY_MAX_ATR:g}"
+    return check_ai_trade(side, price, sl, tp, atr_h1)

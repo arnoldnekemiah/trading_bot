@@ -254,7 +254,15 @@ scripts/start.sh
   - `/news [hours]` - the economic calendar for your instruments (Kampala and UTC times, affected pairs, whether
     entries pause); a warning arrives ~30 minutes before each high-impact event on an enabled instrument;
   - `/ai on|off` - the AI scanner (demo or live account, off after every restart): hourly AI read of each open
-    market; in Auto the bot trades its idea by itself, in Approve it asks Yes/No; `/ai` shows the last scan;
+    market; in Auto the bot trades its idea by itself, in Approve it asks Yes/No; `/ai` shows the last scan, your
+    trade limits and the entry plans waiting for their price;
+  - **how often the bot trades** is yours to set on Administration → Instruments ("How often the bot trades", FR-41):
+    trades per pair per day (the rule strategies and the AI each have their own count), open trades per pair and in
+    total, AI ideas per scan, AI trades open at once, the grades and pairs ("By itself") the AI trades by itself, and
+    its scan hours. The AI may also give an **entry plan** (buy or sell when price reaches a level within 1-4 h); the
+    bot watches it every loop and trades it with the normal checks, so one AI call can trade later. Plans are dropped
+    at a restart, by `/ai off` and outside Auto. More trades also put more at risk at once: your daily loss and
+    drawdown limits are what stop a losing run;
   - after a restart (the bot always boots in Off) a **Resume** button offers your last own choice of mode (and the
     AI scanner, if it was on); it works for 12 hours, and nothing resumes without your tap;
   - the daily summary also lists strategy/pairs whose results drift from their backtest (20+ trades, last 90 days)
@@ -399,8 +407,9 @@ Done (phase B, 2026-10-30, tested on the mock adapter):
   until tested; set their spread caps there first, or every order on them is blocked.
 - **AI scanner for clients** (owner decision 2026-10-31): a client switches it for their own account with `/ai on|off`
   in their chat or the Live page's AI scanner tab (off after every restart of their bot). Your hourly scan serves
-  every account whose scanner is on (one AI read per pair for all): in Auto their strong/moderate ideas on XAUUSD,
-  BTCUSD and USDJPY trade by themselves within their own limits, other ideas ask Yes/No as a normal approval
+  every account whose scanner is on (one AI read per pair for all): in Auto their ideas on the pairs and grades you
+  let the AI trade by itself (Administration → Instruments) trade by themselves within their own limits, other
+  ideas ask Yes/No as a normal approval
   (dashboard and their Telegram) or are paper-tracked. The scan needs your Telegram service with `OPENROUTER_API_KEY`
   and, while your own bot is stopped, the central signal engine for the analysis.
 - **Executors stop themselves** within a minute when their account or user is suspended or access ended.

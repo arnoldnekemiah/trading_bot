@@ -256,7 +256,8 @@ def test_one_trade_per_scan_the_best_grade_the_rest_on_paper():
     sc, sent, _ = multi(answers, state())
     out = run(sc.scan(NOW))
     # EURUSD ranks first but is not a pair the scanner trades by itself (the replay): paper; gold is traded
-    assert out["EURUSD"] == "paper: AI ideas on EURUSD lost in the replay: paper only"
+    assert out["EURUSD"] == ("paper: the AI does not trade EURUSD by itself (Administration → Instruments): "
+                             "paper only")
     assert out["XAUUSD"].startswith("traded") and out["GBPUSD"] == "paper: lower-ranked idea this scan"
     assert _types(sent) == [(CommandType.AI_PAPER, "EURUSD"), (CommandType.AI_TRADE, "XAUUSD"),
                             (CommandType.AI_PAPER, "GBPUSD")]
@@ -291,7 +292,7 @@ def test_counter_trend_and_doubled_currency_bets_go_to_paper():
 def test_no_new_ai_trade_beyond_the_open_limit():
     ai = [{"ours": True, "symbol": s, "side": "sell", "magic": 260198} for s in ("EURUSD", "GBPUSD")]  # long USD
     sc, sent, _ = multi({"XAUUSD": {"side": "buy", "grade": "strong"}}, state(positions=ai))
-    assert run(sc.scan(NOW))["XAUUSD"] == "paper: 2 AI trades already open (max 2)"
+    assert run(sc.scan(NOW))["XAUUSD"] == "paper: 2 AI trades open or waiting (max 2)"
     assert _types(sent) == [(CommandType.AI_PAPER, "XAUUSD")]
 
 
@@ -391,3 +392,29 @@ def test_a_client_scans_only_its_own_ai_pairs():
     run(sc.scan(NOW))
     assert sc.last[2]["XAUUSD"] == "skipped: not one of this account's AI pairs"
     assert llm.calls == [] and client_sent == []  # nobody may act on gold: no AI call at all
+
+
+def test_out_of_credits_stops_the_scan_and_alerts_the_administrator_once():
+    """1 Nov 2026: OpenRouter answered 402 'requires more credits' to every call and nobody was told."""
+    from bot.ai_scanner import CREDITS_ALERT_S, NO_CREDITS, out_of_credits
+
+    class Broke:
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, messages, tools):
+            self.calls += 1
+            raise RuntimeError("anthropic/claude-sonnet-5.5: 402: {'message': 'This request requires more credits, "
+                               "or fewer max_tokens.'}")
+
+    answers = {"XAUUSD": {"side": "buy", "grade": "strong"}, "EURUSD": {"side": "buy", "grade": "strong"},
+               "GBPUSD": {"side": "buy", "grade": "strong"}}
+    sc, sent, notes = multi(answers, state())
+    sc.llm = Broke()
+    out = run(sc.scan(NOW))
+    assert sc.llm.calls == 1  # the first refusal stops every later AI call this scan
+    assert out["XAUUSD"] == f"error: {NO_CREDITS}"
+    assert out["EURUSD"] == out["GBPUSD"] == f"skipped: {NO_CREDITS}" and sent == []
+    ((text, kw),) = notes
+    assert "out of credits" in text and kw["key"] == "ai-credits" and kw["window_s"] == CREDITS_ALERT_S
+    assert out_of_credits("402: requires more credits") and not out_of_credits("timeout")

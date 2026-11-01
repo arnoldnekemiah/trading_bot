@@ -33,8 +33,9 @@ from datetime import UTC, datetime, timedelta
 
 from loguru import logger
 
+from bot.ai_scanner import entries_lines, limits_text
 from bot.analysis import chart_lines, format_analysis
-from bot.bus import HEARTBEAT_KEY, STATE_KEY, Bus, Command, CommandType
+from bot.bus import HEARTBEAT_KEY, OWNER_ACCOUNT, STATE_KEY, Bus, Command, CommandType
 from bot.telegram_clients import CLIENT_COMMANDS, ClientsMixin
 from bot.telegram_events import EventsMixin
 from bot.telegram_schedule import ScheduleMixin
@@ -310,15 +311,26 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
             else:
                 await q.edit_message_text(f"{q.message.text}\n\n{result}")
 
-    async def analyze(self, symbol: str, timeout: float = 30.0) -> dict:
-        """ANALYZE through the owner's bot, or the central signal engine while the owner's bot is stopped (both use
-        MT5; market data is the same for every account): the data, or {"error": ...}."""
+    def analysis_bus(self) -> Bus | None:
+        """The bot that reads the market for ANALYZE: the owner's, else the central signal engine, else any active
+        client account's online bot (2026-11-01: with only a client's bot on the Mac's terminal every AI scan was
+        "the bot is offline"). A read only: ANALYZE places nothing; the market is the same for every account."""
         stale = self.settings.heartbeat_stale_s
-        bus = self.bus
-        if not await asyncio.to_thread(bus.bot_online, stale):
-            bus = self.bus.central()
-            if not await asyncio.to_thread(bus.bot_online, stale):
-                return {"symbol": symbol, "error": "the bot is offline (no heartbeat)"}
+        for bus in (self.bus, self.bus.central()):
+            if bus.bot_online(stale):
+                return bus
+        for a in self.repo.accounts(status="active") if self.repo is not None else []:
+            bus = self.bus.for_account(a.id)
+            if a.id != OWNER_ACCOUNT and bus.bot_online(stale):
+                return bus
+        return None
+
+    async def analyze(self, symbol: str, timeout: float = 30.0) -> dict:
+        """ANALYZE through the bot analysis_bus picks (they all use MT5): the data, or {"error": ...}."""
+        bus = await asyncio.to_thread(self.analysis_bus)
+        if bus is None:
+            return {"symbol": symbol, "error": "no bot is online to read the market (start your bot, the signal "
+                                               "engine or a client account's bot)"}
         ack = await asyncio.to_thread(bus.send_command, Command(CommandType.ANALYZE, {"symbol": symbol},
                                                                 actor="telegram", source="telegram"), timeout)
         if ack is None:
@@ -367,7 +379,8 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
                                                source="telegram"))
         state = await asyncio.to_thread(self.bus.read_state) or {}
         lines = [f"AI scanner: {'ON' if state.get('ai_auto') else 'off'}, mode {str(state.get('mode', '?')).upper()}, "
-                 f"every {self.settings.ai_scan_minutes} min. /ai on | /ai off"]
+                 f"every {self.settings.ai_scan_minutes} min. /ai on | /ai off", limits_text(state),
+                 *entries_lines(state)]
         scan = await asyncio.to_thread(self.bus.read_ai_scan)
         if scan:
             lines.append(f"Last scan {datetime.fromisoformat(scan['at']):%H:%M} UTC:")
