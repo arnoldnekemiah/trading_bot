@@ -34,6 +34,7 @@ def test_symbol_choices_include_configured_symbols():
     choices = tables.symbol_choices(cfgs)
     assert choices[: len(SYMBOL_ORDER)] == SYMBOL_ORDER and "XAUUSD" in choices and len(set(choices)) == len(choices)
     assert tables.symbol_choices([{"data": {"symbols": ["XAGUSD"]}}])[-1] == "XAGUSD"
+    assert "BTCUSD" not in tables.symbol_choices([{"data": {"symbols": ["BTCUSD", "XAUUSD"]}}])  # FR-42
     assert symbol_color("XAUUSD") != symbol_color("EURUSD")
 
 
@@ -90,15 +91,15 @@ def test_market_watch_strategy_monitor_ai_scan_and_profile():
 
     state = demo_state()
     cards = tables.market_watch(state, CAPS, ENABLED)
-    assert [c["symbol"] for c in cards] == ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD", "BTCUSD", "ETHUSD"]  # fixed order
-    assert next(c for c in cards if c["symbol"] == "ETHUSD")["offered"] is None  # the administrator's own account
+    assert [c["symbol"] for c in cards] == ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD"]  # fixed order, no crypto
+    assert next(c for c in cards if c["symbol"] == "XAUUSD")["offered"] is None  # the administrator's own account
     gbp = next(c for c in cards if c["symbol"] == "GBPUSD")
     assert gbp["open"] and gbp["trades_today"] == 1 and gbp["cap"] == 18.0
     assert "Order blocks" in gbp["strategies"] and "Volume profile" in gbp["strategies"]
     mon = tables.strategy_monitor(state, ENABLED)
     row = mon[(mon["strategy"] == "Order blocks") & (mon["pair"] == "GBPUSD")].iloc[0]
     assert row["signal"] == "✅ signal" and row["last candle"] == "2026-10-28 15:15:00"
-    paused = mon[(mon["strategy"] == "Volume profile") & (mon["pair"] == "BTCUSD")].iloc[0]
+    paused = mon[(mon["strategy"] == "Volume profile") & (mon["pair"] == "EURUSD")].iloc[0]
     assert paused["switch"] == "paused" and paused["decision"] == "waiting for the next closed candle"
     assert tables.ai_result_tone("traded: order sent") == "green"
     assert tables.ai_result_tone("skipped: news") == "gray" and tables.ai_result_tone("not traded: x") == "red"

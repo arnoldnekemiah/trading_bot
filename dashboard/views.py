@@ -280,7 +280,7 @@ def _market_watch(api: Api, state: dict) -> None:
             left, right = st.columns([4, 1.4], vertical_alignment="center")
             left.info("No pair is offered to client accounts yet, so this account cannot trade. Choose the pairs on "
                       "Administration → Instruments.", icon=":material/info:")
-            if right.button("Choose pairs", key="mw_go_inst", icon=":material/currency_bitcoin:", width="stretch"):
+            if right.button("Choose pairs", key="mw_go_inst", icon=":material/currency_exchange:", width="stretch"):
                 go_to_instruments()
         else:
             st.info(f"No pair is offered to your account yet: {ui.ADMIN} chooses them.", icon=":material/info:")

@@ -10,6 +10,7 @@ import copy
 from pathlib import Path
 
 from bot.config import CONFIG_MODELS, RiskConfig, load_risk_config, load_strategy_config, validate_config
+from bot.instruments import NO_CRYPTO, is_crypto
 
 
 class ConfigChangeRefused(ValueError):
@@ -81,10 +82,11 @@ def load_profile(path: Path) -> dict:
 
 def apply_profile(repo, profile: dict, *, actor: str = "owner", source: str = "cli") -> dict[str, int]:
     """Every strategy gets exactly the profile's instruments and settings (a new config version each, with the
-    evidence in the comment); strategies the profile does not name are switched off (no instruments). All changes
-    are checked first, so a refused one saves nothing. Nothing here changes the mode or places orders."""
+    evidence in the comment); strategies the profile does not name are switched off (no instruments). Crypto pairs
+    in a profile are left out (never traded). All changes are checked first, so a refused one saves nothing.
+    Nothing here changes the mode or places orders."""
     wanted = profile.get("strategies") or {}
-    plan = {name: wanted.get(name) or {} for name in strategy_names()}
+    plan = {name: {s: v for s, v in (wanted.get(name) or {}).items() if not is_crypto(s)} for name in strategy_names()}
     for name, per_sym in plan.items():  # validate everything before saving anything
         _, data = repo.active_config(name)
         trial = {**data, "symbols": sorted(per_sym), "overrides": {s: nest_params(v.get("params") or {})
@@ -117,13 +119,17 @@ def set_symbols(repo, name: str, symbols: list[str], *, max_spread: dict[str, fl
 
     Returns (strategy version, risk version or None). Refuses (ConfigChangeRefused), saving nothing, when a newly
     enabled symbol has no max spread in the active risk config and none is given in `max_spread`: that value is
-    the owner's decision.
+    the owner's decision. Refuses a crypto pair that is newly asked for (never traded); one still in the active
+    version is dropped.
     """
     if name == "risk" or name not in CONFIG_MODELS:
         raise ConfigChangeRefused(f"unknown strategy {name!r}; choose from {strategy_names()}")
     _, data = repo.active_config(name)
     given = {k.upper(): v for k, v in (overrides or {}).items()}
     symbols = [s.upper() for s in symbols]
+    if asked := [s for s in symbols if is_crypto(s) and s not in set(data.get("symbols") or [])]:
+        raise ConfigChangeRefused(f"{', '.join(asked)}: {NO_CRYPTO}")
+    symbols = [s for s in symbols if not is_crypto(s)]
     new = [s for s in symbols if s not in set(data.get("symbols") or [])]
     overrides = {k: v for k, v in (data.get("overrides") or {}).items() if k in symbols}
     if from_yaml and symbols:

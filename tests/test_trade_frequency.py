@@ -47,12 +47,12 @@ def test_old_risk_configs_keep_the_rules_before_2026_11_01():
     cfg = RiskConfig.model_validate({"limits": {}})
     assert cfg.max_trades_per_symbol_per_day == 1 and cfg.ai.max_trades_per_symbol_per_day == 1
     assert cfg.ai.max_per_scan == 1 and cfg.ai.max_open == 2
-    assert cfg.ai.auto_symbols == ["BTCUSD", "USDJPY", "XAUUSD"] and cfg.ai.auto_grades == ["strong", "moderate"]
+    assert cfg.ai.auto_symbols == ["USDJPY", "XAUUSD"] and cfg.ai.auto_grades == ["strong", "moderate"]  # BTC: FR-42
     assert cfg.ai.sessions == ["London", "New York"] and (cfg.ai.crypto_start_utc, cfg.ai.crypto_end_utc) == (7, 21)
 
 
 def test_ai_limits_are_checked():
-    assert AiLimits(auto_symbols=["eth/usd", " xauusd"]).auto_symbols == ["ETHUSD", "XAUUSD"]
+    assert AiLimits(auto_symbols=["usd/jpy", " xauusd", "ETHUSD"]).auto_symbols == ["USDJPY", "XAUUSD"]
     with pytest.raises(ValidationError, match="crypto_end_utc must be after"):
         AiLimits(crypto_start_utc=10, crypto_end_utc=10)
     with pytest.raises(ValidationError):
@@ -119,11 +119,11 @@ def _lim(**kw) -> dict:
 
 
 def test_the_scanner_reads_the_administrators_limits_from_the_bots_state():
-    st = state(ai_limits=_lim(max_per_scan=3, auto_symbols=["ETHUSD"]))
-    assert limits(st).max_per_scan == 3 and limits(st).auto_symbols == ["ETHUSD"]
+    st = state(ai_limits=_lim(max_per_scan=3, auto_symbols=["GBPUSD"]))
+    assert limits(st).max_per_scan == 3 and limits(st).auto_symbols == ["GBPUSD"]
     assert limits(state(ai_limits={"max_per_scan": 0})) == AiLimits()  # unreadable: the defaults
     assert limits(None) == AiLimits()
-    assert "ETHUSD" in limits_text(st) and "3 per scan" in limits_text(st)
+    assert "GBPUSD" in limits_text(st) and "3 per scan" in limits_text(st)
 
 
 def test_more_trades_per_pair_when_the_limits_allow_them():
@@ -144,7 +144,7 @@ def test_scan_hours_are_the_administrators():
     tokyo = AiLimits(sessions=["Tokyo"], crypto_start_utc=0, crypto_end_utc=24)
     assert in_scan_hours(analysis(sessions=["Tokyo"]), NOW, tokyo)
     assert not in_scan_hours(analysis(sessions=["London"]), NOW, tokyo)
-    assert in_scan_hours(analysis(is_crypto=True, sessions=[]), NOW.replace(hour=23), tokyo)
+    assert not in_scan_hours(analysis(is_crypto=True, sessions=["Tokyo"]), NOW, tokyo)  # never crypto (FR-42)
 
 
 def _scanner(llm, st, symbols, a_for=None):

@@ -279,3 +279,22 @@ def test_scorecard_routes(stack):
     drift = client.get("/scorecards/drift", headers=h)
     assert drift.status_code == 200 and drift.json()[0]["kind"] == "paper" and drift.json()[0]["run_id"] is None
     assert client.get("/scorecards/ai").status_code == 401
+
+
+def test_crypto_is_not_an_option_in_the_config_editor_or_the_instruments(stack):
+    """FR-42: the editor never shows crypto (the fixture's quiet_range lists BTCUSD), refuses a save that names it,
+    and the administrator's instruments neither list nor offer it."""
+    client, eng, repo, bus, settings = stack
+    h = headers(client)
+    data = client.get("/configs/quiet_range", headers=h).json()["data"]
+    assert "BTCUSD" not in data["symbols"] and "BTCUSD" not in data["overrides"] and "EURUSD" in data["symbols"]
+    bad = {**data, "symbols": [*data["symbols"], "ETHUSD"]}
+    r = client.post("/configs/quiet_range", json={"data": bad}, headers=h)
+    assert r.status_code == 422 and "ETHUSD: the bot does not trade crypto" in r.text
+    assert client.post("/configs/quiet_range/validate", json={"data": bad}, headers=h).json()["ok"] is False
+    assert client.post("/configs/quiet_range", json={"data": data}, headers=h).status_code == 200
+    assert "BTCUSD" not in repo.active_config("quiet_range")[1]["symbols"]
+    inst = client.get("/admin/instruments", headers=h).json()
+    assert [i["symbol"] for i in inst["instruments"]] and not [i for i in inst["instruments"] if "BTC" in i["symbol"]]
+    r = client.put("/admin/instruments", json={"symbols": ["EURUSD", "BTCUSD"]}, headers=h)
+    assert r.status_code == 422 and "BTCUSD: the bot does not trade crypto" in r.text

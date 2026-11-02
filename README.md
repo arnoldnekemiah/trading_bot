@@ -59,8 +59,7 @@ scripts/status.sh
 
 3. **Prove the order path once** (and again after any bridge or MetaTrader5 change): the read-only order check, then
    the smoke trade that opens and closes 0.01 lots on the demo account. Run it with the bot in Off (the bot reports
-   the smoke position as "manual"), on a symbol whose market is open (forex: Sunday 22:00 to Friday 21:00 UTC;
-   crypto symbols all week):
+   the smoke position as "manual"), on a symbol whose market is open (forex: Sunday 22:00 to Friday 21:00 UTC):
 
 ```bash
 .venv/bin/python scripts/check_connection.py --attach-only --order-check EURUSD
@@ -100,10 +99,6 @@ scripts/status.sh
 .venv/bin/python scripts/enable_strategy.py volume_profile USDJPY EURUSD --from-lab --max-spread EURUSD=15
 ```
 
-```bash
-.venv/bin/python scripts/enable_strategy.py supply_demand BTCUSD --from-lab --max-spread BTCUSD=7611
-```
-
    What the 2026-10-28 five-instrument lab says (walk-forward out of sample / 12-month holdout, in R):
 
    | Pair | Strategy | Entry hours (UTC) | Out of sample | Holdout | Verdict |
@@ -115,10 +110,12 @@ scripts/status.sh
    | GBPUSD | order blocks | 12:00-17:00 | -2.3 | +3.7 | fails out of sample |
    | BTCUSD | supply and demand | 12:00-17:00 | +2.6 | -0.8 | fails the holdout |
 
-   Only gold and USD/JPY passed both tests. EURUSD, GBPUSD and BTCUSD are the best each pair had, enabled because
+   Only gold and USD/JPY passed both tests. EURUSD and GBPUSD are the best each pair had, enabled because
    you want every pair traded: expect them to be roughly break-even or negative, and judge them on the Analytics page
-   by strategy after a few weeks. No BTC engine passed both tests (volume profile: +1.9 then -17.1). With one trade
-   per pair per day and at most 4 open, expect several trades a week across the six strategy/pair combinations. To switch one off again:
+   by strategy after a few weeks. No BTC engine passed both tests (volume profile: +1.9 then -17.1), nor any on
+   ETH, LTC or XRP (`docs/research-report-crypto.md`), so the bot no longer trades crypto at all (FR-42). With one
+   trade per pair per day and at most 4 open, expect several trades a week across the five strategy/pair
+   combinations. To switch one off again:
 
 ```bash
 .venv/bin/python scripts/enable_strategy.py supply_demand --off
@@ -131,11 +128,11 @@ scripts/status.sh
 5. **Choose the mode** on the dashboard Live page (http://127.0.0.1:8501, user `owner`) or in Telegram, and
    switch the **AI scanner** on with `/ai on` if you want it (demo or live account: on a live account, which the bot
    only reaches with `ALLOW_LIVE=true`, its trades use real money; off again after every restart).
-   Every hour, 2 minutes past, it reads each open market's chart (London/New York hours; BTC 07:00-21:00 UTC) and
+   Every hour, 2 minutes past, it reads each open market's chart (London/New York hours) and
    picks its best trade (graded strong/moderate/weak, stop 0.5-4 x ATR(H1), reward:risk >= 1.2). Its discipline
    (since 28 Oct, when one scan opened three correlated trades):
    - at most one idea is acted on per scan, the best by grade, and never more than 2 AI trades open;
-   - in Auto it trades by itself only moderate/strong ideas on XAUUSD, BTCUSD and USDJPY: in the AI replay
+   - in Auto it trades by itself only moderate/strong ideas on XAUUSD and USDJPY: in the AI replay
      (`docs/ai-replay-report.md`) its rule-passing ideas won there and lost on EURUSD/GBPUSD; weak ideas ask Yes/No;
    - the idea must go with the H1 trend and not against the H4 trend, and must not double a currency bet an open
      bot trade already holds;
@@ -182,7 +179,7 @@ scripts/status.sh
 
 ```
 /trade EURUSD buy
-/trade BTCJPY sell 50000
+/trade USDJPY sell 150
 ```
 
    In Approve the request arrives with Yes/No like any signal; in Auto it is sent at once; Off and Watch refuse it.
@@ -269,7 +266,7 @@ scripts/start.sh
     with a switch-off button each; `/ai` also shows the AI scorecard (its ideas by pair and grade, live and paper);
   - `/briefing` - the morning briefing now; it also arrives daily at `BRIEFING_UTC` (06:00 UTC = 09:00 Kampala):
     sessions, today's high-impact news, each watchlist instrument's bias, nearest levels, plans and setups, with
-    the gold and BTC charts (`WATCHLIST` in `.env`; weekends: crypto only);
+    the charts of the first two watchlist pairs (`WATCHLIST` in `.env`; weekends: nothing, as no crypto is traded);
   - "Setup forming" alerts when price is within 0.3 ATR of an enabled strategy's trigger in its entry hours;
   - approvals arrive with Yes/No buttons; alerts when the bot heartbeat goes stale, and when the bot runs but MT5
     has been disconnected for 2 minutes (is the MT5 app open?).
@@ -403,8 +400,11 @@ Done (phase B, 2026-10-30, tested on the mock adapter):
 - **Instruments for clients (FR-39)**: Administration → Instruments lists every pair with its spread cap (editable,
   saved as a new risk version), strategies and AI policy, and the pairs offered to client accounts (a versioned
   list; nothing until you save one). A client account trades only offered pairs, rule signals and AI alike, and
-  picks its AI pairs among them in Settings → Trading. ETHUSD, LTCUSD and XRPUSD are watched and AI Yes/No only
-  until tested; set their spread caps there first, or every order on them is blocked.
+  picks its AI pairs among them in Settings → Trading. Set a pair's spread cap there first, or every order on it
+  is blocked.
+- **No crypto (FR-42)**: the bot does not trade BTCUSD, ETHUSD, LTCUSD, XRPUSD or any other crypto pair, on any
+  account. They are left out of every pair list (even when `WATCHLIST` or an older strategy version names them) and
+  every order path refuses them. A crypto trade still open closes at its SL, TP or time exit.
 - **AI scanner for clients** (owner decision 2026-10-31): a client switches it for their own account with `/ai on|off`
   in their chat or the Live page's AI scanner tab (off after every restart of their bot). Your hourly scan serves
   every account whose scanner is on (one AI read per pair for all): in Auto their ideas on the pairs and grades you

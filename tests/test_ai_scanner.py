@@ -86,13 +86,13 @@ def test_next_scan_runs_just_after_the_candle_closes():
     assert next_scan(datetime(2026, 10, 28, 10, 5, tzinfo=UTC), 30) == datetime(2026, 10, 28, 10, 32, tzinfo=UTC)
 
 
-def test_scan_hours_london_new_york_and_crypto_daytime():
+def test_scan_hours_london_new_york_and_never_crypto():
     assert in_scan_hours(analysis(), NOW)
     assert not in_scan_hours(analysis(sessions=["Tokyo"]), NOW)
     assert not in_scan_hours(analysis(market_open=False), NOW)
     saturday = datetime(2026, 10, 31, 12, 0, tzinfo=UTC)
-    assert in_scan_hours(analysis(is_crypto=True, sessions=[]), saturday)
-    assert not in_scan_hours(analysis(is_crypto=True, sessions=[]), saturday.replace(hour=22))
+    assert not in_scan_hours(analysis(is_crypto=True, sessions=[]), saturday)  # FR-42: crypto is not traded
+    assert not in_scan_hours(analysis(is_crypto=True, sessions=["London"]), NOW)
 
 
 @pytest.mark.parametrize(("st", "why"), [

@@ -22,7 +22,7 @@ from api.routes.accounts import account_dict, check_ai_symbols, check_risk
 from bot.bus import OWNER_ACCOUNT, CommandType
 from bot.config import RiskConfig, load_risk_config
 from bot.domain import utcnow
-from bot.instruments import CLIENT_INSTRUMENTS, client_symbols, normalise
+from bot.instruments import CLIENT_INSTRUMENTS, NO_CRYPTO, client_symbols, is_crypto, normalise
 from bot.strategy_admin import strategy_names
 
 router = APIRouter(prefix="/admin")
@@ -271,8 +271,9 @@ def update_account(account_id: int, body: AccountAdminIn, request: Request,
 
 
 def _instrument_table(request: Request) -> dict:
-    """Every pair the bot knows (watchlist + strategy configs), with its spread cap, strategies, whether the AI trades
-    it by itself in Auto and whether client accounts may trade it; plus the risk config's trade-frequency limits."""
+    """Every pair the bot knows (watchlist + strategy configs; never crypto), with its spread cap, strategies,
+    whether the AI trades it by itself in Auto and whether client accounts may trade it; plus the risk config's
+    trade-frequency limits."""
     r, settings = repo(request), request.app.state.settings
     active = r.active_config("risk")
     risk = RiskConfig.model_validate(active[1]) if active else load_risk_config(settings.config_dir)
@@ -304,6 +305,8 @@ def put_instruments(body: InstrumentsIn, request: Request, p: Principal = Depend
     account must be on it."""
     table = _instrument_table(request)
     known = {i["symbol"]: i for i in table["instruments"]}
+    if crypto := [str(s).upper() for s in body.symbols if is_crypto(s)]:
+        raise HTTPException(422, f"{', '.join(crypto)}: {NO_CRYPTO}")
     symbols = normalise(body.symbols)
     unknown = [s for s in symbols if s not in known]
     if unknown:

@@ -134,6 +134,17 @@ def test_inputs_are_validated_not_trusted(world):
     assert cmd.type is CommandType.MANUAL_TRADE and cmd.args["symbol"] == "XAUUSD"
 
 
+def test_crypto_is_refused_by_name_or_nickname(world):
+    """FR-42: "buy bitcoin" or "analyse ETH" never reaches the bot: the tool tells the model crypto is not traded."""
+    a = world["make"](call("request_trade", symbol="bitcoin", side="buy"), say("The bot does not trade crypto."))
+    assert run(a.reply(7, "buy bitcoin", "telegram:me")).pending is None
+    assert "BTCUSD: the bot does not trade crypto" in a.llm.seen[1][-1]["content"]
+    a.llm.replies += [call("analyze_market", symbol="ETH"), say("No.")]
+    run(a.reply(7, "analyse eth", "telegram:me"))
+    assert "ETHUSD: the bot does not trade crypto" in a.llm.seen[-1][-1]["content"] and not world["sent"]
+    assert "does not trade crypto" in a.system_prompt()
+
+
 def test_one_action_per_message(world):
     two = {"role": "assistant", "content": "", "tool_calls": [
         call("set_mode", mode="watch")["tool_calls"][0] | {"id": "a"},
@@ -187,11 +198,11 @@ def test_evidence_reports_saved_tests_or_their_absence(world):
     assert none["saved_tests"] == [] and "no test on record" in none["verdict"]
     # enabled with --from-lab: the lab's verdict travels in the config version's comment
     data = repo.active_config("supply_demand")[1]
-    repo.save_config("supply_demand", {**data, "symbols": ["BTCUSD"]}, "owner",
-                     comment="symbols set to ['BTCUSD'] (cli); BTCUSD: lab walk-forward 43 trades +2.57R (PF 1.087), "
-                             "holdout 29 trades -0.81R -> FAILED the holdout")
-    btc = run(a.tool_get_strategy_evidence("supply_demand", "BTCUSD"))
-    assert btc["enabled_now"] and btc["verdict"].endswith("FAILED the holdout")
+    repo.save_config("supply_demand", {**data, "symbols": ["EURUSD"]}, "owner",
+                     comment="symbols set to ['EURUSD'] (cli); EURUSD: lab walk-forward 81 trades -10.75R (PF 0.801), "
+                             "holdout 17 trades -11.46R -> FAILED the holdout")
+    eur = run(a.tool_get_strategy_evidence("supply_demand", "EURUSD"))
+    assert eur["enabled_now"] and eur["verdict"].endswith("FAILED the holdout")
 
 
 def test_no_tools_for_risk_limits_or_credentials():
@@ -359,18 +370,18 @@ def test_get_calendar_reads_the_bot_state(world):
 
 
 def test_the_prompt_names_the_ai_scanners_pairs_not_only_the_strategies(world):
-    """1 Nov 2026: asked which crypto pairs are enabled, the assistant said only BTCUSD (the rule strategies), though
-    the AI scanner reads ETHUSD, LTCUSD and XRPUSD too."""
+    """1 Nov 2026: asked which pairs are enabled, the assistant named only the rule strategies' pairs, though the AI
+    scanner reads every watchlist pair (no crypto since FR-42)."""
     prompt = world["make"]().system_prompt()
-    assert "every watchlist pair (XAUUSD, BTCUSD, EURUSD, GBPUSD, USDJPY, ETHUSD, LTCUSD, XRPUSD)" in prompt
-    assert "only on BTCUSD, USDJPY, XAUUSD" in prompt and "name both the rule strategies' pairs" in prompt
+    assert "every watchlist pair (XAUUSD, EURUSD, GBPUSD, USDJPY)" in prompt
+    assert "only on USDJPY, XAUUSD" in prompt and "name both the rule strategies' pairs" in prompt
 
 
 def test_the_prompt_follows_the_administrators_ai_limits(world):
     """FR-41: the pairs and grades the AI trades by itself are the administrator's, as the bot publishes them."""
     bus = world["bus"]
-    bus.write_state({**bus.read_state(), "ai_limits": {"auto_symbols": ["ETHUSD", "XAUUSD"],
+    bus.write_state({**bus.read_state(), "ai_limits": {"auto_symbols": ["GBPUSD", "XAUUSD"],
                                                        "auto_grades": ["strong", "moderate", "weak"]}})
     prompt = world["make"]().system_prompt()
-    assert "trades its strong and moderate and weak ideas by itself only on ETHUSD, XAUUSD" in prompt
+    assert "trades its strong and moderate and weak ideas by itself only on GBPUSD, XAUUSD" in prompt
     assert "entry plan" in prompt and '"ai_entries"' in prompt

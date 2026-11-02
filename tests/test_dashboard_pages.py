@@ -89,10 +89,10 @@ def test_accounts_are_changed_in_a_manage_dialog():
     assert ("/admin/accounts/3", {"allow_live": True}) in api.posted
     assert "manage_account" not in at.session_state  # saved: the dialog closed
     at.button(key="amanage_2").click().run()
-    at.multiselect(key="apairs_2").set_value(["ETHUSD"])
+    at.multiselect(key="apairs_2").set_value(["USDJPY"])
     at.checkbox(key="aevery_2").uncheck().run()
     at.button(key="apsave_2").click().run()
-    assert ("/admin/accounts/2", {"ai_symbols": ["ETHUSD"]}) in api.posted
+    assert ("/admin/accounts/2", {"ai_symbols": ["USDJPY"]}) in api.posted
 
 
 def test_clients_get_their_own_ai_scanner_but_not_the_owner_controls():
@@ -265,16 +265,17 @@ def test_instruments_page_offers_pairs_and_sets_caps_in_one_save():
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     assert at.button(key="inst_save").disabled  # nothing changed yet
-    assert at.checkbox(key="offer_BTCUSD").value and not at.checkbox(key="offer_LTCUSD").value
-    at.checkbox(key="offer_LTCUSD").check().run()
-    assert any("LTCUSD" in w.value and "blocked" in w.value for w in at.warning)  # offered without a cap
-    at.number_input(key="cap_LTCUSD").set_value(250.0).run()
-    assert not any("LTCUSD" in w.value for w in at.warning)
+    assert at.checkbox(key="offer_EURUSD").value and not at.checkbox(key="offer_XAGUSD").value
+    assert not [c for c in at.checkbox if "BTC" in str(c.key)]  # FR-42: crypto is not listed
+    at.checkbox(key="offer_XAGUSD").check().run()
+    assert any("XAGUSD" in w.value and "blocked" in w.value for w in at.warning)  # offered without a cap
+    at.number_input(key="cap_XAGUSD").set_value(250.0).run()
+    assert not any("XAGUSD" in w.value for w in at.warning)
     at.button(key="inst_save").click().run()
     api = at.session_state["api"]
-    assert ("/admin/instruments", {"symbols": ["XAUUSD", "BTCUSD", "ETHUSD", "LTCUSD"]}) in api.posted
+    assert ("/admin/instruments", {"symbols": ["XAUUSD", "EURUSD", "USDJPY", "XAGUSD"]}) in api.posted
     saved = [b for p, b in api.posted if p == "/configs/risk"]
-    assert saved and saved[0]["data"]["symbols"]["LTCUSD"]["max_spread_points"] == 250.0
+    assert saved and saved[0]["data"]["symbols"]["XAGUSD"]["max_spread_points"] == 250.0
 
 
 def test_market_watch_points_the_administrator_to_instruments_when_nothing_is_offered():
@@ -320,10 +321,10 @@ def test_client_settings_choose_ai_pairs_within_the_offered_list():
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     assert [t.label for t in at.tabs][:4] == ["Trading", "MT5 account", "Telegram", "Security"]
-    assert at.multiselect(key="cpairs_2").options == ["XAUUSD", "BTCUSD", "ETHUSD"]
-    at.multiselect(key="cpairs_2").set_value(["ETHUSD"]).run()
+    assert at.multiselect(key="cpairs_2").options == ["XAUUSD", "EURUSD", "USDJPY"]
+    at.multiselect(key="cpairs_2").set_value(["USDJPY"]).run()
     at.button(key="cpsave_2").click().run()
-    assert ("/accounts/2", {"ai_symbols": ["ETHUSD"]}) in at.session_state["api"].posted
+    assert ("/accounts/2", {"ai_symbols": ["USDJPY"]}) in at.session_state["api"].posted
 
 
 def test_strategies_page_is_the_administrators_own_bot():
@@ -382,17 +383,18 @@ def test_instruments_page_sets_how_often_the_bot_trades():
     data = saved["data"]
     assert data["ai"]["max_trades_per_symbol_per_day"] == 3 and data["ai"]["auto_grades"][-1] == "weak"
     assert data["limits"]["max_open_trades_per_symbol"] == 2 and data["max_trades_per_symbol_per_day"] == 1
-    assert data["ai"]["auto_symbols"] == ["BTCUSD", "USDJPY", "XAUUSD"]  # kept
+    assert data["ai"]["auto_symbols"] == ["USDJPY", "XAUUSD"]  # kept
+    assert "tf_c_from" not in [n.key for n in at.number_input]  # FR-42: no crypto scan hours
     assert "trade limits" in saved["comment"]
 
 
 def test_instruments_page_picks_the_pairs_the_ai_trades_by_itself():
     at = AppTest.from_function(_instruments_page, default_timeout=30)
     at.run()
-    assert at.checkbox(key="aiauto_XAUUSD").value and not at.checkbox(key="aiauto_ETHUSD").value
-    at.checkbox(key="aiauto_ETHUSD").check().run()
+    assert at.checkbox(key="aiauto_XAUUSD").value and not at.checkbox(key="aiauto_EURUSD").value
+    at.checkbox(key="aiauto_EURUSD").check().run()
     assert not at.button(key="inst_save").disabled
     at.button(key="inst_save").click().run()
     (saved,) = [b for p, b in at.session_state["api"].posted if p == "/configs/risk"]
-    assert saved["data"]["ai"]["auto_symbols"] == ["BTCUSD", "ETHUSD", "USDJPY", "XAUUSD"]
-    assert "AI trades by itself: BTCUSD, ETHUSD, USDJPY, XAUUSD" in saved["comment"]
+    assert saved["data"]["ai"]["auto_symbols"] == ["EURUSD", "USDJPY", "XAUUSD"]
+    assert "AI trades by itself: EURUSD, USDJPY, XAUUSD" in saved["comment"]

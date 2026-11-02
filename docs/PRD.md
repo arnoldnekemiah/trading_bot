@@ -313,9 +313,9 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   `docs/ai-replay-report.md`. (c) Currency exposure cap `max_same_currency_direction` in the risk config (owner's
   value, null = off): no new entry while that many open bot trades hold the same currency in the same direction.
 - FR-39 Instruments for clients (owner decisions 2026-10-31). More crypto: ETHUSD, LTCUSD and XRPUSD join the watchlist
-  (crypto trades every day; the forex weekend rule skips it). Untested, they are AI Yes/No only: not in
-  `AUTO_SYMBOLS`, no rule strategy until an AI replay or a lab run proves them; every order on a pair still needs
-  its spread cap. The administrator keeps one versioned list of the pairs client accounts may trade
+  (crypto trades every day; the forex weekend rule skips it; superseded by FR-42: no crypto is traded). Untested,
+  they are AI Yes/No only: not in `AUTO_SYMBOLS`, no rule strategy until an AI replay or a lab run proves them;
+  every order on a pair still needs its spread cap. The administrator keeps one versioned list of the pairs client accounts may trade
   (`client_instruments`, Administration → Instruments, `GET/PUT /admin/instruments`; nothing is offered until it is
   saved). Every trade on a client account, a published rule signal, an AI idea or a Yes on an approval, must be on
   it; the client picks their AI pairs within it (`accounts.ai_symbols`, null = every offered pair; Settings →
@@ -338,8 +338,8 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   AI trade never uses up a strategy's turn on the pair; open trades per pair and in total (the existing limits);
   the AI's ideas acted on per scan (`ai.max_per_scan`), AI trades open or waiting at once (`ai.max_open`), the pairs
   (`ai.auto_symbols`, a "By itself" tick per pair) and grades (`ai.auto_grades`) it trades by itself in Auto, and its
-  scan hours (`ai.sessions`, `ai.crypto_start_utc`-`ai.crypto_end_utc`). Shared with the backtester. Each bot
-  publishes them in its state (`ai_limits`); the scanner reads them per account. The scanner looks at a pair with a
+  scan hours (`ai.sessions`; `ai.crypto_start_utc`-`ai.crypto_end_utc`, unused since FR-42). Shared with the
+  backtester. Each bot publishes them in its state (`ai_limits`); the scanner reads them per account. The scanner looks at a pair with a
   bot position open as long as the per-pair open limit allows another; the currency exposure guard of the scanner
   counts only other pairs. (b) Entry plans: the AI's idea may be an entry at a level instead of at the market
   (`entry` limit = a pull-back, stop = a break; `entry_price` at most 2 x ATR(H1) away; `valid_hours` 1-4). The bot
@@ -351,6 +351,15 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   idea would ask (Approve, a grade not traded by itself) or be paper-tracked, the plan becomes a paper plan (a paper
   trade when its price comes). `/ai`, the Live page and the assistant show the limits and the waiting plans; the AI
   replay simulates plans on M1 bars.
+- FR-42 No crypto trading (owner decision 2026-11-01, after the ETHUSD/LTCUSD/XRPUSD lab found nothing that holds
+  up, `docs/research-report-crypto.md`). Crypto pairs (`bot/instruments.py` `is_crypto`: BTC, ETH, LTC, XRP, ...)
+  are not an option anywhere: left out of the watchlist (also when `WATCHLIST` lists them), of every strategy's
+  pairs and their overrides at load, of the client instruments, the AI
+  pairs and `ai.auto_symbols`, of the config editor (a save naming one is refused, 422), `set_symbols`, profiles,
+  the assistant's instruments and the dashboard's pair lists. Every order path refuses one on every account
+  (published signals, approvals, AI ideas, entry plans and paper ideas, confirmed setups, `/trade`, and
+  `Engine.execute` last). Spread caps already saved for them stay in the risk config (the owner's values); the
+  backtester and the lab still run on crypto data.
 
 ## Non-functional requirements
 

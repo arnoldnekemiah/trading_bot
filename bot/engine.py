@@ -47,7 +47,7 @@ from bot.engine_ai import AiEntry, AiMixin
 from bot.engine_analysis import AnalysisMixin
 from bot.feed import SignalFeed
 from bot.indicators import atr
-from bot.instruments import ai_pairs, client_symbols
+from bot.instruments import NO_CRYPTO, ai_pairs, client_symbols, is_crypto, without_crypto
 from bot.market import CandleTracker, closed_bars
 from bot.modes import ModeController
 from bot.mt5_client import MT5Client
@@ -168,7 +168,9 @@ class Engine(AnalysisMixin, AiMixin):
         self.risk_cfg = self._account_risk(validate_config("risk", risk))  # type: ignore[arg-type]
         for name in self.strategies:
             _, data = self.repo.seed_config(name, load_strategy_config(name, self.settings.config_dir).model_dump())
-            self.strat_cfgs[name] = validate_config(name, data)  # type: ignore[assignment]
+            if crypto := [s for s in data.get("symbols") or [] if is_crypto(s)]:
+                logger.info("{}: {} left out: {}", name, ", ".join(crypto), NO_CRYPTO)
+            self.strat_cfgs[name] = validate_config(name, without_crypto(data))  # type: ignore[assignment]
         self.reconciler.magics = {c.magic for c in self.strat_cfgs.values()} | {MANUAL_MAGIC, AI_MAGIC}
         self.reconciler.risk_version = self.risk_cfg.version
         self.apply_client_limits()
@@ -456,7 +458,10 @@ class Engine(AnalysisMixin, AiMixin):
         self._settings_key = key
 
     def not_offered(self, symbol: str, ai: bool = False) -> str | None:
-        """Why this account may not trade `symbol` (a client account outside its instruments), else None."""
+        """Why this account may not trade `symbol` (crypto on any account; a client account outside its
+        instruments), else None."""
+        if is_crypto(symbol):
+            return f"{symbol}: {NO_CRYPTO}"
         if self.offered is not None and symbol not in self.offered:
             return f"{symbol} is not offered to this account (the administrator's client instruments)"
         if ai and self.ai_symbols is not None and symbol not in self.ai_symbols:
@@ -884,6 +889,8 @@ class Engine(AnalysisMixin, AiMixin):
         if not self.modes.places_orders:
             return False, f"mode is {self.modes.mode.value}: switch to Approve (asks Yes/No) or Auto first"
         symbol = symbol.upper()
+        if is_crypto(symbol):
+            return False, f"{symbol}: {NO_CRYPTO}"
         try:
             sig = self.manual_signal(symbol, Side(side.lower()), stop_points, actor)
         except (ValueError, KeyError, AdapterError) as e:
@@ -913,6 +920,8 @@ class Engine(AnalysisMixin, AiMixin):
         Auto both send it after the full risk check and sizing; Off and Watch never place orders."""
         if not self.modes.places_orders:
             return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
+        if is_crypto(signal.symbol):
+            return False, f"{signal.symbol}: {NO_CRYPTO}"
         now = self.now()
         spec, tick = self.client.spec(signal.symbol), self.client.tick(signal.symbol)
         self.repo.add_signal(signal, self.modes.mode.value, "new")
@@ -944,6 +953,9 @@ class Engine(AnalysisMixin, AiMixin):
     def execute(self, signal: Signal, volume: float, magic: int, actor: str) -> bool:
         if not self.modes.places_orders:
             self.repo.set_signal_status(signal.id, "blocked", f"mode is {self.modes.mode.value}")
+            return False
+        if is_crypto(signal.symbol):  # the last stop before MT5, whatever a config or command asked
+            self.repo.set_signal_status(signal.id, "blocked", NO_CRYPTO)
             return False
         out = self.orders.open(signal, volume, magic)
         if out.unknown:  # the bridge failed during order_send: the reconciler adopts the position if it exists

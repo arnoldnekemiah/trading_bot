@@ -1114,3 +1114,34 @@ def test_small_account_trades_minimum_lots_with_the_owners_settings(env):
     assert trade.volume == env.client.spec("EURUSD").volume_min
     # only the new position's spread counts: the old 118 USD loss is before the new start
     assert env.engine.account_state(env.clock.now()).bot_drawdown < 1
+
+
+def test_the_bot_never_trades_crypto(env):
+    """FR-42 (owner, 2026-11-01): crypto is refused on every order path, even when a config or command asks."""
+    from bot.instruments import NO_CRYPTO
+
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="auto"))
+    eng = env.engine
+    assert eng.not_offered("BTCUSD") == f"BTCUSD: {NO_CRYPTO}" and eng.not_offered("EURUSD") is None
+    assert eng.manual_trade("BTCUSD", "buy", None, "owner") == (False, f"BTCUSD: {NO_CRYPTO}")
+    t = env.client.tick("BTCUSD")
+    sig = Signal("quiet_range", "BTCUSD", Side.BUY, t.ask, round(t.ask - 500, 2), round(t.ask + 500, 2), "test",
+                 t.time, t.time + timedelta(minutes=30), 1)
+    assert eng.take_signal(sig, "owner") == (False, f"BTCUSD: {NO_CRYPTO}")
+    env.repo.add_signal(sig, "auto", "new")
+    assert eng.execute(sig, 0.01, 1, "owner") is False  # the last stop before MT5
+    row = env.repo.get_signal(sig.id)
+    assert (row.status, row.status_reason) == ("blocked", NO_CRYPTO)
+    assert not env.broker.positions()
+
+
+def test_crypto_pairs_of_a_strategy_config_are_left_out_at_load(env):
+    """The fixture's quiet_range lists BTCUSD (with overrides): the bot neither checks nor quotes it."""
+    cfg = env.engine.strat_cfgs["quiet_range"]
+    assert "BTCUSD" not in cfg.symbols and "EURUSD" in cfg.symbols and "BTCUSD" not in cfg.overrides
+    assert "BTCUSD" not in env.engine.enabled_symbols()
+    env.complete_risk()
+    env.tick()
+    state = env.bus.read_state()
+    assert "BTCUSD" not in state["quotes"] and "BTCUSD" not in state["watchlist"]

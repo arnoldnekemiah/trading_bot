@@ -153,7 +153,7 @@ def briefing_text(state: dict | None, analyses: list[dict], now: datetime, tz: s
                 f"{datetime.fromisoformat(x['close_utc']).astimezone(local):%H:%M}" for x in session_times(now)]
         lines.append(f"Sessions ({place}): " + ", ".join(sess))
     else:
-        lines.append("Forex is closed for the weekend: only crypto trades.")
+        lines.append("Forex is closed for the weekend: no trades until it reopens (the bot does not trade crypto).")
     syms = sorted(set(st.get("enabled_symbols") or []) | set(st.get("watchlist") or []))
     end = (now.astimezone(local) + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     today = [e for e in st.get("calendar") or [] if e.get("impact") == "high"

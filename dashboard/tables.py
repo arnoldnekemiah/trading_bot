@@ -6,6 +6,7 @@ import json
 
 import pandas as pd
 
+from bot.instruments import is_crypto
 from dashboard import fmt
 from dashboard.charts import SYMBOL_ORDER
 
@@ -66,12 +67,13 @@ def status_counts(rows: list[dict]) -> dict[str, int]:
 
 
 def symbol_choices(configs: list[dict]) -> list[str]:
-    """The fixed symbol order plus every symbol some strategy config lists (e.g. XAUUSD), each once."""
+    """The fixed symbol order plus every symbol some strategy config lists (e.g. XAUUSD), each once; never crypto
+    (the bot does not trade it)."""
     extra = set()
     for cfg in configs:
         for s in ((cfg or {}).get("data") or {}).get("symbols") or []:
             extra.add(str(s))
-    return [*SYMBOL_ORDER, *sorted(extra - set(SYMBOL_ORDER))]
+    return [s for s in [*SYMBOL_ORDER, *sorted(extra - set(SYMBOL_ORDER))] if not is_crypto(s)]
 
 
 # --------------------------------------------------------------------------- Neketrader pages (display frames)

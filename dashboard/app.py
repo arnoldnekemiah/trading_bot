@@ -101,7 +101,7 @@ has_account = bool(me.get("accounts"))
 
 if role == "admin":
     live_page = st.Page(views.live, title="Live", icon=":material/monitoring:")
-    instruments_page = st.Page(admin_views.instruments, title="Instruments", icon=":material/currency_bitcoin:")
+    instruments_page = st.Page(admin_views.instruments, title="Instruments", icon=":material/currency_exchange:")
     nav = st.navigation({
         "": [st.Page(admin_views.overview, title="Overview", icon=":material/dashboard:", default=True)],
         "Trading": [live_page,

@@ -33,6 +33,7 @@ from bot.domain import (
     TerminalInfo,
     Tick,
 )
+from bot.instruments import CRYPTO_CODES
 
 HELPER_PATH = Path(__file__).with_name("_mt5_helper.py")
 
@@ -46,7 +47,6 @@ CONST_NAMES = [
     "COPY_TICKS_ALL",
 ]
 
-CRYPTO_CODES = {"BTC", "ETH", "LTC", "XRP", "BCH", "SOL", "ADA", "DOGE", "DOT", "BNB"}
 
 # RES_E_INTERNAL_FAIL*: the IPC session to the terminal is dead, and it is dead for every client of the bridge.
 IPC_ERRORS = frozenset(range(-10005, -9999))

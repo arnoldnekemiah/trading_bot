@@ -407,7 +407,7 @@ def _client_account(world, offered, ai=None):
 
 def test_a_client_account_trades_only_the_offered_instruments(world):
     execs, repo, a2 = world["execs"], world["repo"], world["a2"]
-    ex = _client_account(world, ["BTCUSD"])  # EURUSD not offered to clients
+    ex = _client_account(world, ["GBPUSD"])  # EURUSD not offered to clients
     world["central"].handle_command(cmd("set_mode", mode="watch"))
     assert ex.handle_command(cmd("set_mode", mode="auto")).ok
     assert execs[1].handle_command(cmd("set_mode", mode="auto")).ok
@@ -415,14 +415,14 @@ def test_a_client_account_trades_only_the_offered_instruments(world):
     world["step"](0)
     assert repo.for_account(a2).signals() == [] and world["brokers"][a2].sent == []
     assert len(world["brokers"][1].sent) == 1  # the administrator's own account is not limited
-    assert ex.publish_state(force=True) is None and ex.bus.read_state()["instruments"]["offered"] == ["BTCUSD"]
+    assert ex.publish_state(force=True) is None and ex.bus.read_state()["instruments"]["offered"] == ["GBPUSD"]
 
 
 def test_client_settings_reach_a_running_executor_within_a_minute(world):
     from bot.instruments import CLIENT_INSTRUMENTS
 
     repo, a2 = world["repo"], world["a2"]
-    ex = _client_account(world, ["BTCUSD", "EURUSD"], ai=["BTCUSD"])
+    ex = _client_account(world, ["GBPUSD", "EURUSD"], ai=["GBPUSD"])
     assert ex.not_offered("EURUSD") is None and "not one of this account's AI pairs" in ex.not_offered("EURUSD", True)
     ex.t.access = -1e9
     ex.check_access()  # the first re-read only records the settings
@@ -432,7 +432,7 @@ def test_client_settings_reach_a_running_executor_within_a_minute(world):
     ex.check_access()
     assert ex.offered == {"EURUSD"} and ex.ai_symbols == {"EURUSD"}
     assert ex.risk_cfg.limits.risk_per_trade_pct == 0.25  # a new risk % without a restart
-    assert "not offered" in ex.not_offered("BTCUSD")
+    assert "not offered" in ex.not_offered("GBPUSD")
 
 
 def test_ai_ideas_and_approvals_outside_the_clients_pairs_are_refused(world):
@@ -474,11 +474,11 @@ def test_a_signal_on_a_pair_this_broker_lacks_fails_alone(world):
     ex, a2 = world["execs"][world["a2"]], world["a2"]
     assert ex.handle_command(cmd("set_mode", mode="auto")).ok
     good = make_signal(ex.client)
-    bad = Signal("quiet_range", "ETHUSD", Side.BUY, 3700.0, 3690.0, 3720.0, "test", good.bar_time,
+    bad = Signal("quiet_range", "XAUUSD", Side.BUY, 2650.0, 2640.0, 2670.0, "test", good.bar_time,
                  good.expires_at, 1, timeframe="M5", created_at=good.created_at)  # not on the mock broker
     ex._handle_one(bad)
     assert ex.modes.mode is Mode.AUTO
-    (row,) = [s for s in world["repo"].for_account(a2).signals() if s.symbol == "ETHUSD"]
+    (row,) = [s for s in world["repo"].for_account(a2).signals() if s.symbol == "XAUUSD"]
     assert row.status == "failed" and "not available on this account" in row.status_reason
     ex._handle_one(good)
     assert len(world["brokers"][a2].sent) == 1 and ex.modes.mode is Mode.AUTO

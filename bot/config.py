@@ -13,6 +13,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from bot.instruments import normalise
+
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 _OPTIONAL_ENV = ("mt5_path", "mt5_login", "mt5_password", "mt5_server", "mt5_server_utc_offset_hours", "owner_password",
@@ -76,8 +78,9 @@ class Settings(BaseSettings):
     heartbeat_interval_s: float = 5.0
     heartbeat_stale_s: float = 20.0
     display_tz: str = "Africa/Kampala"
-    # instruments the bot analyses and briefs on (favourites first), whether or not a strategy trades them
-    watchlist: str = "XAUUSD,BTCUSD,EURUSD,GBPUSD,USDJPY,ETHUSD,LTCUSD,XRPUSD"
+    # instruments the bot analyses and briefs on (favourites first), whether or not a strategy trades them;
+    # crypto pairs listed here are left out (the bot does not trade crypto, bot.instruments)
+    watchlist: str = "XAUUSD,EURUSD,GBPUSD,USDJPY"
     briefing_utc: str = "06:00"  # Telegram morning briefing (09:00 Kampala); empty = no briefing
     ai_scan_minutes: int = 60  # AI scanner (FR-36, /ai on): minutes between scans of the watchlist
     # dead-man's switch: the bot GETs this URL every minute while its loop, Redis and Postgres are healthy, so an
@@ -86,7 +89,7 @@ class Settings(BaseSettings):
 
     @property
     def watchlist_symbols(self) -> list[str]:
-        return [s.strip().upper() for s in self.watchlist.split(",") if s.strip()]
+        return normalise(self.watchlist.split(","))
 
     @field_validator(*_OPTIONAL_ENV, mode="before")
     @classmethod
@@ -161,20 +164,21 @@ class AiLimits(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # pairs the scanner trades by itself in Auto; its ideas on other pairs are paper-tracked (Approve: Yes/No)
-    auto_symbols: list[str] = ["BTCUSD", "USDJPY", "XAUUSD"]
+    auto_symbols: list[str] = ["USDJPY", "XAUUSD"]
     # grades it trades by itself in Auto; the others ask Yes/No (entry plans: paper)
     auto_grades: list[Literal["strong", "moderate", "weak"]] = ["strong", "moderate"]
     max_per_scan: int = Field(1, ge=1, le=10)  # ideas acted on (traded, planned or asked) per scan, per account
     max_open: int = Field(2, ge=1, le=20)  # AI trades open at once; a waiting entry plan holds one too
     max_trades_per_symbol_per_day: int = Field(1, ge=1, le=20)  # the AI's own count, apart from the strategies'
     sessions: list[Literal["Sydney", "Tokyo", "London", "New York"]] = ["London", "New York"]  # forex/gold scans
-    crypto_start_utc: int = Field(7, ge=0, le=23)  # crypto scans from this hour (UTC) ...
-    crypto_end_utc: int = Field(21, ge=1, le=24)  # ... to this one (21 = until 21:00)
+    # crypto scan hours: unused since the bot stopped trading crypto (2026-11-01); kept so older versions load
+    crypto_start_utc: int = Field(7, ge=0, le=23)
+    crypto_end_utc: int = Field(21, ge=1, le=24)
 
     @field_validator("auto_symbols")
     @classmethod
     def _upper(cls, v: list[str]) -> list[str]:
-        return sorted({s.upper().replace("/", "").strip() for s in v if s.strip()})
+        return sorted(normalise(v))  # crypto left out: never traded
 
     @model_validator(mode="after")
     def _hours(self) -> AiLimits:

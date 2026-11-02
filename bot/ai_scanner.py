@@ -24,11 +24,10 @@ first, then at most ai.max_per_scan are acted on per account, the best by grade 
 - Off, Watch or scanner off: nothing.
 
 An instrument is skipped before any AI call (no credits used) when the market is closed or outside the scan hours
-(ai.sessions; crypto: ai.crypto_start_utc-ai.crypto_end_utc), the pair holds as many bot positions as the risk
-limits allow per pair, an AI entry plan waits on it, the AI already traded it ai.max_trades_per_symbol_per_day times
-today, every open-trade slot is used, a high-impact event on its currencies is less than NEWS_BUFFER_MIN away (or
-just happened), the spread is above its cap, an idea on it is still waiting for Yes/No, or a tested strategy signals
-on it now (the rules take that trade).
+(ai.sessions), the pair holds as many bot positions as the risk limits allow per pair, an AI entry plan waits on
+it, the AI already traded it ai.max_trades_per_symbol_per_day times today, every open-trade slot is used, a
+high-impact event on its currencies is less than NEWS_BUFFER_MIN away (or just happened), the spread is above its
+cap, an idea on it is still waiting for Yes/No, or a tested strategy signals on it now (the rules take that trade).
 """
 
 from __future__ import annotations
@@ -101,13 +100,13 @@ def in_scan_hours(a: dict, now: datetime, lim: AiLimits | None = None) -> bool:
     lim = lim or AiLimits()
     if not a.get("market_open"):
         return False
-    if a.get("is_crypto"):
-        return lim.crypto_start_utc <= now.hour < lim.crypto_end_utc
+    if a.get("is_crypto"):  # never scanned: the bot does not trade crypto (bot.instruments)
+        return False
     return any(s in lim.sessions for s in a.get("sessions") or [])
 
 
 def scan_hours_text(lim: AiLimits) -> str:
-    return f"{', '.join(lim.sessions) or 'no session'}; crypto {lim.crypto_start_utc:02d}-{lim.crypto_end_utc:02d} UTC"
+    return ', '.join(lim.sessions) or 'no session'
 
 
 def limits_text(state: dict | None) -> str:

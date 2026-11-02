@@ -378,6 +378,25 @@ def test_apply_profile_sets_every_strategy_and_switches_the_rest_off():
     assert row.details["profile"] == "active"
 
 
+def test_strategies_never_get_a_crypto_pair():
+    """FR-42: a crypto pair newly asked for is refused (nothing saved), one still in the active version is dropped,
+    and a profile's crypto pairs are skipped (no spread cap needed for them)."""
+    from bot.strategy_admin import ConfigChangeRefused, apply_profile, set_symbols
+
+    repo = _profile_repo()
+    old = repo.active_config("order_block")[1]
+    repo.save_config("order_block", {**old, "symbols": ["BTCUSD"], "overrides": {}}, "owner")  # from before FR-42
+    with pytest.raises(ConfigChangeRefused, match="ETHUSD: the bot does not trade crypto"):
+        set_symbols(repo, "order_block", ["BTCUSD", "ETHUSD"])
+    assert repo.active_config("order_block")[1]["symbols"] == ["BTCUSD"]
+    set_symbols(repo, "order_block", ["BTCUSD", "XAUUSD"])
+    assert repo.active_config("order_block")[1]["symbols"] == ["XAUUSD"]
+    crypto = {"name": "x", "strategies": {"order_block": {**PROFILE["strategies"]["order_block"],
+                                                          "BTCUSD": {"params": {}, "evidence": "BTC"}}}}
+    apply_profile(repo, crypto)
+    assert repo.active_config("order_block")[1]["symbols"] == ["XAUUSD"]
+
+
 def test_apply_profile_refuses_without_a_spread_cap_and_saves_nothing():
     from bot.strategy_admin import ConfigChangeRefused, apply_profile
 

@@ -185,21 +185,23 @@ def test_the_administrator_offers_instruments_and_clients_pick_their_ai_pairs(ap
     acct = connect(client, h)["id"]
     me = client.get("/me", headers=h).json()
     assert me["client_instruments"] == [] and me["mfa"] is True
-    assert client.put("/admin/instruments", json={"symbols": ["BTCUSD"]}, headers=h).status_code == 403
-    assert client.put("/admin/instruments", json={"symbols": ["DOGEUSD"]}, headers=client.owner).status_code == 422
-    out = client.put("/admin/instruments", json={"symbols": ["btcusd", "XAUUSD"]}, headers=client.owner).json()
-    assert out["offered"] == ["BTCUSD", "XAUUSD"] and isinstance(out["warnings"], list)
+    assert client.put("/admin/instruments", json={"symbols": ["GBPUSD"]}, headers=h).status_code == 403
+    assert client.put("/admin/instruments", json={"symbols": ["XAGUSD"]}, headers=client.owner).status_code == 422
+    r = client.put("/admin/instruments", json={"symbols": ["DOGEUSD"]}, headers=client.owner)  # FR-42
+    assert r.status_code == 422 and "does not trade crypto" in r.text
+    out = client.put("/admin/instruments", json={"symbols": ["gbpusd", "XAUUSD"]}, headers=client.owner).json()
+    assert out["offered"] == ["GBPUSD", "XAUUSD"] and isinstance(out["warnings"], list)
     assert {i["symbol"]: i["offered"] for i in out["instruments"]}["EURUSD"] is False
-    assert repo.audit_log(action="instruments_saved")[0].details["symbols"] == ["BTCUSD", "XAUUSD"]
-    assert client.get("/me", headers=h).json()["client_instruments"] == ["BTCUSD", "XAUUSD"]
+    assert repo.audit_log(action="instruments_saved")[0].details["symbols"] == ["GBPUSD", "XAUUSD"]
+    assert client.get("/me", headers=h).json()["client_instruments"] == ["GBPUSD", "XAUUSD"]
     r = client.patch(f"/accounts/{acct}", json={"ai_symbols": ["EURUSD"]}, headers=h)
     assert r.status_code == 422 and "not offered" in r.text
     out = client.patch(f"/accounts/{acct}", json={"ai_symbols": ["xauusd"]}, headers=h).json()
-    assert out["ai_symbols"] == ["XAUUSD"] and out["ai_pairs"] == ["XAUUSD"] and out["offered"] == ["BTCUSD", "XAUUSD"]
+    assert out["ai_symbols"] == ["XAUUSD"] and out["ai_pairs"] == ["XAUUSD"] and out["offered"] == ["GBPUSD", "XAUUSD"]
     out = client.patch(f"/accounts/{acct}", json={"ai_symbols": None}, headers=h).json()
-    assert out["ai_symbols"] is None and out["ai_pairs"] == ["BTCUSD", "XAUUSD"]
-    out = client.patch(f"/admin/accounts/{acct}", json={"ai_symbols": ["BTCUSD"]}, headers=client.owner).json()
-    assert out["ai_pairs"] == ["BTCUSD"]
+    assert out["ai_symbols"] is None and out["ai_pairs"] == ["GBPUSD", "XAUUSD"]
+    out = client.patch(f"/admin/accounts/{acct}", json={"ai_symbols": ["GBPUSD"]}, headers=client.owner).json()
+    assert out["ai_pairs"] == ["GBPUSD"]
     table = client.get("/admin/instruments", headers=client.owner).json()
     assert table["version"] == 1
     # FR-41: the AI's own pairs and the trade limits come from the risk config (the dashboard's trade limits card)

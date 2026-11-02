@@ -32,6 +32,7 @@ from loguru import logger
 from bot.ai_scanner import limits
 from bot.analysis import AI_MAX_HOLD_MINUTES, chart_lines, check_ai_trade
 from bot.bus import Bus, Command, CommandType
+from bot.instruments import NO_CRYPTO, is_crypto, normalise
 from bot.news import format_calendar
 from bot.strategy_admin import ConfigChangeRefused, set_symbols, strategy_names
 
@@ -40,7 +41,7 @@ APP_TITLE = "Neketrader trading bot"
 MAX_STEPS = 6  # model turns per message (tool calls in between)
 CONFIRM_TTL_S = 300  # a proposed action expires after 5 minutes
 ANALYSIS_TTL_S = 600  # an AI trade idea must rest on an analysis from the last 10 minutes
-DEFAULT_SYMBOLS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "BTCUSD", "ETHUSD", "LTCUSD", "XRPUSD")
+DEFAULT_SYMBOLS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY")  # never crypto (bot.instruments)
 MODES = ("off", "watch", "approve", "auto")
 STRATEGY_INFO = {
     "session_breakout": "Asian-range breakout at the London open (15-minute chart)",
@@ -105,8 +106,7 @@ def _fn(name: str, description: str, properties: dict | None = None, required: l
         "type": "object", "properties": properties or {}, "required": required or []}}}
 
 
-SYMBOL = {"type": "string", "description": "instrument, e.g. XAUUSD (gold), EURUSD, GBPUSD, USDJPY, BTCUSD, "
-                                         "ETHUSD, LTCUSD, XRPUSD"}
+SYMBOL = {"type": "string", "description": "instrument, e.g. XAUUSD (gold), EURUSD, GBPUSD, USDJPY (no crypto)"}
 STRATEGY = {"type": "string", "enum": list(STRATEGY_INFO)}
 
 READ_TOOLS = [
@@ -328,9 +328,10 @@ The AI scanner (/ai on, demo or live account) does this by itself every hour for
 whether or not a rule strategy trades it: in Auto it trades its {grades} ideas by itself only on {auto} (the \
 administrator's choice) and tracks the others as paper trades; in Approve it asks Yes/No. Its idea may be an entry \
 plan at a level instead of at the market: the bot watches it for up to a few hours and trades when price gets there. \
-So a pair with no rule strategy (e.g. ETHUSD) is still traded through the AI: when asked which pairs are enabled, \
-name both the rule strategies' pairs and the AI scanner's. get_status shows whether it is on ("ai_auto"), its limits \
-("ai_limits") and the entry plans waiting ("ai_entries").
+So a pair with no rule strategy is still traded through the AI: when asked which pairs are enabled, name both \
+the rule strategies' pairs and the AI scanner's. get_status shows whether the scanner is on ("ai_auto"), its \
+limits ("ai_limits") and the entry plans waiting ("ai_entries"). The bot does not trade crypto (Bitcoin, Ethereum, \
+Litecoin, XRP, ...) on any account: say so when asked about one, and offer no analysis or idea on it.
 6. News: use get_calendar for "news", "calendar", "what's on today".
 7. Reply briefly in plain text for Telegram: no Markdown, no tables. Give times in UTC and Kampala."""
 
@@ -340,11 +341,11 @@ name both the rule strategies' pairs and the AI scanner's. get_status shows whet
         out = set(DEFAULT_SYMBOLS)
         risk = self.repo.active_config("risk")
         if risk:
-            out |= {s.upper() for s in (risk[1].get("symbols") or {})}
+            out |= set(normalise(risk[1].get("symbols") or {}))
         for name in strategy_names():
             row = self.repo.active_config(name)
             if row:
-                out |= {s.upper() for s in row[1].get("symbols") or []}
+                out |= set(normalise(row[1].get("symbols")))
         return out
 
     def _symbol(self, value) -> str:
@@ -352,6 +353,8 @@ name both the rule strategies' pairs and the AI scanner's. get_status shows whet
         aliases = {"GOLD": "XAUUSD", "BITCOIN": "BTCUSD", "BTC": "BTCUSD", "ETHEREUM": "ETHUSD", "ETH": "ETHUSD",
                    "LITECOIN": "LTCUSD", "LTC": "LTCUSD", "RIPPLE": "XRPUSD", "XRP": "XRPUSD"}
         sym = aliases.get(sym, sym)
+        if is_crypto(sym):
+            raise ToolInputError(f"{sym}: {NO_CRYPTO}")
         if sym not in self._symbols():
             raise ToolInputError(f"unknown instrument {value!r}; known: {sorted(self._symbols())}")
         return sym

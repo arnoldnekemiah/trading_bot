@@ -17,7 +17,7 @@ service, its handlers and main().
   is up but MT5 has been disconnected for minutes (the MT5 app was closed);
 - economic calendar (FR-34): /news, a warning before each high-impact event on an enabled instrument;
 - morning briefing (FR-35) at BRIEFING_UTC: sessions, today's news, each watched instrument's bias, levels and
-  setups (weekends: markets that are open, i.e. crypto), with the charts of the two favourites;
+  setups (weekends: open markets only, so none: the bot does not trade crypto), with the charts of the two favourites;
 - AI scanner (FR-36, /ai on|off, demo or live account): every AI_SCAN_MINUTES the AI reads each open market's
   chart; in Auto the bot trades its idea by itself, in Approve the idea comes with Yes/No (bot/ai_scanner.py). The
   same scan serves client accounts whose holders switched it on (bot/telegram_clients.py).

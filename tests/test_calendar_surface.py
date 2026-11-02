@@ -33,7 +33,7 @@ def test_engine_publishes_the_calendar_even_with_the_guard_off(settings, broker,
     now = datetime.now(UTC)
     cal = StaticCalendar([NewsEvent(now + timedelta(hours=2), "USD", "high", "NFP"),
                           NewsEvent(now + timedelta(hours=3), "AUD", "high", "RBA"),
-                          NewsEvent(now + timedelta(hours=4), "BTC", "medium", "ETF flows")])
+                          NewsEvent(now + timedelta(hours=4), "EUR", "medium", "ECB speech")])
     repo = Repo("sqlite://")
     repo.create_all()
     bus = Bus(fakeredis.FakeRedis(decode_responses=True))
@@ -47,8 +47,8 @@ def test_engine_publishes_the_calendar_even_with_the_guard_off(settings, broker,
     assert eng.news is None  # the guard is off ...
     eng.publish_state(force=True)
     state = bus.read_state()
-    assert [e["title"] for e in state["calendar"]] == ["NFP", "ETF flows"]  # ... the calendar is still shown
-    assert state["news_guard"]["enabled"] is False and state["watchlist"] == ["XAUUSD", "BTCUSD"]
+    assert [e["title"] for e in state["calendar"]] == ["NFP", "ECB speech"]  # ... the calendar is still shown
+    assert state["news_guard"]["enabled"] is False and state["watchlist"] == ["XAUUSD"]  # BTCUSD left out (FR-42)
     assert "EURUSD" in state["enabled_symbols"]
 
 

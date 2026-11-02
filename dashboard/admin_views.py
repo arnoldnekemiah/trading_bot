@@ -236,7 +236,7 @@ def _manage(api, a: dict, ceiling: float | None, offered: list[str]) -> None:
             if not offered:
                 st.caption("Nothing is offered to client accounts yet, so this account cannot trade.")
                 if st.button("Choose the pairs on Instruments", key=f"ago_inst_{aid}",
-                             icon=":material/currency_bitcoin:"):
+                             icon=":material/currency_exchange:"):
                     go_to_instruments()
                 return
             every = st.checkbox("Every pair offered to clients", value=a.get("ai_symbols") is None,
@@ -463,21 +463,18 @@ def _trade_frequency(api, t: dict) -> None:
                              hi=10)
         ai_open = _int_field(c[2], "AI: trades open or waiting at once", ai.get("max_open"),
                              "A waiting entry plan holds one too", "tf_ai_open")
-        c = st.columns([2, 2, 1, 1])
+        c = st.columns(2)
         grades = c[0].multiselect("AI: grades it trades by itself", GRADES, default=ai.get("auto_grades") or [],
                                   key="tf_grades", help="Other grades ask Yes/No (entry plans: paper)")
-        sessions = c[1].multiselect("AI: scan sessions (forex, gold)", SESSIONS, default=ai.get("sessions") or [],
+        sessions = c[1].multiselect("AI: scan sessions", SESSIONS, default=ai.get("sessions") or [],
                                     key="tf_sessions", help="More sessions: more trades, and more AI calls")
-        start = c[2].number_input("Crypto from (UTC h)", 0, 23, int(ai.get("crypto_start_utc", 7)), key="tf_c_from")
-        end = c[3].number_input("to (UTC h)", 1, 24, int(ai.get("crypto_end_utc", 21)), key="tf_c_to")
         if st.button("Save trade limits", key="tf_save", icon=":material/save:"):
             limits = dict(lim)
             for k, v in (("max_open_trades_per_symbol", per_pair), ("max_open_trades_total", total)):
                 if lim.get(k) is not None or v != 1:  # an unset limit stays unset unless changed
                     limits[k] = v
             new_ai = {**ai, "max_trades_per_symbol_per_day": ai_day, "max_per_scan": ai_scan, "max_open": ai_open,
-                      "auto_grades": grades, "sessions": sessions, "crypto_start_utc": int(start),
-                      "crypto_end_utc": int(end)}
+                      "auto_grades": grades, "sessions": sessions}
             _save_risk(api, {"max_trades_per_symbol_per_day": rules_day, "limits": limits, "ai": new_ai},
                        "trade limits from Administration → Instruments", "Trade limits saved.")
 
@@ -521,8 +518,7 @@ def instruments() -> None:
     changed = offered != offered_now or bool(caps) or auto_changed
     st.caption(f"Client list version {t.get('version') or '-'}, risk config v{t.get('risk_version')}. Saved changes "
                "reach client bots within a minute. See an account's current spreads on its Live → Market watch. "
-               "The AI replay measured XAUUSD, BTCUSD, EURUSD, GBPUSD and USDJPY only; ETHUSD, LTCUSD and XRPUSD "
-               "have no replay yet.")
+               "Crypto is not listed: the bot does not trade it.")
     if st.button("Save changes", type="primary", icon=":material/save:", key="inst_save", disabled=not changed):
         done = []
         if offered != offered_now:

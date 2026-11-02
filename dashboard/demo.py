@@ -14,10 +14,10 @@ from typing import Any
 from bot.config import load_risk_config, load_strategy_config, validate_config
 
 FIXED_NOW = datetime(2026, 10, 28, 13, 5, tzinfo=UTC)
-ENABLED = {"order_block": ["BTCUSD", "EURUSD", "GBPUSD", "XAUUSD"],
-           "session_breakout": ["EURUSD", "USDJPY", "XAUUSD"], "supply_demand": ["BTCUSD", "XAUUSD"],
-           "volume_profile": ["BTCUSD", "GBPUSD", "XAUUSD"], "quiet_range": []}
-CAPS = {"XAUUSD": 300.0, "BTCUSD": 7611.0, "EURUSD": 15.0, "GBPUSD": 18.0, "USDJPY": 17.0}
+ENABLED = {"order_block": ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD"],
+           "session_breakout": ["EURUSD", "USDJPY", "XAUUSD"], "supply_demand": ["USDJPY", "XAUUSD"],
+           "volume_profile": ["EURUSD", "GBPUSD", "XAUUSD"], "quiet_range": []}
+CAPS = {"XAUUSD": 300.0, "EURUSD": 15.0, "GBPUSD": 18.0, "USDJPY": 17.0}
 
 
 def _iso(dt: datetime) -> str:
@@ -57,8 +57,8 @@ def demo_trades(now: datetime = FIXED_NOW) -> list[dict]:
                d.replace(hour=10, minute=40), 4054.4, "tp", 92.80, 2.0),
         _trade(2, "EURUSD", "order_block", "sell", d.replace(hour=9, minute=30), 1.11402, 1.11478, 1.11174,
                d.replace(hour=11, minute=5), 1.11478, "sl", -38.10, -1.0),
-        _trade(3, "BTCUSD", "ai_chart", "buy", d.replace(hour=14, minute=2), 80410.0, 79850.0, 81250.0,
-               d.replace(hour=19, minute=44), 80980.0, "time", 50.90, 1.02),
+        _trade(3, "XAUUSD", "ai_chart", "buy", d.replace(hour=14, minute=2), 4040.0, 4028.8, 4057.0,
+               d.replace(hour=19, minute=44), 4051.4, "time", 50.90, 1.02),
         _trade(4, "USDJPY", "session_breakout", "sell", now.replace(hour=8, minute=0), 157.92, 158.11, 157.54,
                now.replace(hour=9, minute=10), 157.54, "tp", 76.40, 2.0),
         _trade(5, "GBPUSD", "order_block", "buy", now.replace(hour=12, minute=15), 1.32871, 1.32790, 1.32993),
@@ -82,7 +82,7 @@ def demo_state(now: datetime = FIXED_NOW, ai_auto: bool = True) -> dict:
                                     "today", "signal": False},
         "session_breakout:USDJPY": {"candle_utc": "2026-10-28 08:00", "reason": "breakout below the Asian low",
                                     "signal": True},
-        "supply_demand:BTCUSD": {"candle_utc": "2026-10-28 12:45", "reason": "no fresh supply/demand touched",
+        "supply_demand:USDJPY": {"candle_utc": "2026-10-28 12:45", "reason": "no fresh supply/demand touched",
                                  "signal": False},
         "volume_profile:GBPUSD": {"candle_utc": "2026-10-28 12:45", "reason": "VAL broken: waiting for the pullback "
                                   "and a new low", "signal": False},
@@ -93,22 +93,20 @@ def demo_state(now: datetime = FIXED_NOW, ai_auto: bool = True) -> dict:
                     "equity": 10_441.20, "margin_free": 10_110.0, "trade_mode": "demo", "leverage": 200},
         "today": {"day_start_equity": 10_361.26, "pnl": 79.94, "pnl_pct": 0.77, "account_change": 79.94,
                   "bot_drawdown": 0.0, "daily_loss_pct": 0.0, "drawdown_pct": 0.0,
-                  "trades_today": {"USDJPY": 1, "GBPUSD": 1, "XAUUSD": 0, "EURUSD": 0, "BTCUSD": 0}},
+                  "trades_today": {"USDJPY": 1, "GBPUSD": 1, "XAUUSD": 0, "EURUSD": 0}},
         "risk_budget": {"daily_loss_used": 0.12, "drawdown_used": 0.04, "open_trades": 1, "max_open_trades": 4},
         "positions": [{"ticket": 9005, "symbol": "GBPUSD", "side": "buy", "volume": 0.05, "price_open": 1.32871,
                        "price_current": 1.32905, "sl": 1.32790, "tp": 1.32993, "profit": 3.54, "ours": True,
                        "time": _iso(now.replace(hour=12, minute=15)), "magic": 260105}],
         "quotes": {"XAUUSD": {"bid": 4046.807, "ask": 4047.047, "spread_pts": 240.0},
-                   "BTCUSD": {"bid": 81282.95, "ask": 81289.35, "spread_pts": 640.0},
                    "EURUSD": {"bid": 1.11296, "ask": 1.11304, "spread_pts": 8.0},
                    "GBPUSD": {"bid": 1.32903, "ask": 1.32917, "spread_pts": 14.0},
-                   "USDJPY": {"bid": 157.877, "ask": 157.896, "spread_pts": 19.0},
-                   "ETHUSD": {"bid": 3712.41, "ask": 3713.65, "spread_pts": 124.0}},
+                   "USDJPY": {"bid": 157.877, "ask": 157.896, "spread_pts": 19.0}},
         "decisions": decisions, "enabled_symbols": sorted({s for v in ENABLED.values() for s in v}),
-        "watchlist": ["XAUUSD", "BTCUSD", "EURUSD", "GBPUSD", "USDJPY", "ETHUSD", "LTCUSD", "XRPUSD"],
+        "watchlist": ["XAUUSD", "EURUSD", "GBPUSD", "USDJPY"],
         "instruments": {"offered": None, "ai": None}, "calendar": cal,
         "news_guard": {"enabled": True, "feed": True, "minutes_before": 30, "minutes_after": 30, "impact": ["high"]},
-        "switches": {"quiet_range": False, "volume_profile:BTCUSD": False}, "risk_missing": [],
+        "switches": {"quiet_range": False, "volume_profile:EURUSD": False}, "risk_missing": [],
         "server_time": _iso(now), "broker_offset_s": 0, "connection_grace_s": 60, "connection_lost_for_s": None,
         "configs": {"order_block": 9, "session_breakout": 4, "supply_demand": 5, "volume_profile": 3, "risk": 10},
         "pending_approvals": 1,
@@ -123,7 +121,7 @@ def demo_stats() -> dict:
             "gross_loss": -38.1, "profit_factor": 5.78, "expectancy": 45.5, "avg_win": 73.37, "avg_loss": -38.1,
             "avg_r": 1.0, "max_drawdown_pct": 0.37, "units": "money", "commission": 0.0, "swap": 0.0,
             "avg_spread_points": 12.0, "avg_slippage_points": 2.0,
-            "by_symbol": {"XAUUSD": g(1, 1, 92.8, 2.0), "EURUSD": g(1, 0, -38.1, -1.0), "BTCUSD": g(1, 1, 50.9, 1.02),
+            "by_symbol": {"XAUUSD": g(2, 2, 143.7, 1.51), "EURUSD": g(1, 0, -38.1, -1.0),
                           "USDJPY": g(1, 1, 76.4, 2.0)},
             "by_session": {"London": g(3, 2, 131.1, 1.0), "New York": g(1, 1, 50.9, 1.02)},
             "by_weekday": {"Tue": g(3, 2, 105.6, 0.67), "Wed": g(1, 1, 76.4, 2.0)},
@@ -160,7 +158,7 @@ def demo_accounts(now: datetime = FIXED_NOW) -> list[dict]:
          "mt5_server": "Exness-MT5Real8", "status": "active", "risk_pct": 0.5, "password_on_file": True,
          "online": True, "mode": "approve", "equity": 5_120.40, "trade_mode": "real", "allow_live": True,
          "ai_auto": True, "pnl_today": -12.30, "pnl_pct": -0.24, "open_trades": 0, "pending_approvals": 1,
-         "ai_symbols": ["BTCUSD", "ETHUSD"], "offered": offered, "ai_pairs": ["BTCUSD", "ETHUSD"]},
+         "ai_symbols": ["USDJPY", "XAUUSD"], "offered": offered, "ai_pairs": ["XAUUSD", "USDJPY"]},
         {**base, "id": 3, "label": "Bob demo", "user_id": 2, "user_email": "bob@example.com", "mt5_login": 81239999,
          "mt5_server": "Exness-MT5Trial9", "status": "pending", "risk_pct": None, "password_on_file": True,
          "online": False, "heartbeat_age_s": None, "mode": "off", "equity": None, "ai_auto": False,
@@ -168,18 +166,18 @@ def demo_accounts(now: datetime = FIXED_NOW) -> list[dict]:
          "offered": offered, "ai_pairs": offered}]
 
 
-CLIENT_INSTRUMENTS = ("XAUUSD", "BTCUSD", "ETHUSD")  # offered to clients in the demo
+CLIENT_INSTRUMENTS = ("XAUUSD", "EURUSD", "USDJPY")  # offered to clients in the demo
 
 
 def demo_instruments(offered: list[str] | None = None) -> dict:
     offered = list(CLIENT_INSTRUMENTS) if offered is None else offered
     strategies = {s: [n for n, syms in ENABLED.items() if s in syms] for s in
-                  ("XAUUSD", "BTCUSD", "EURUSD", "GBPUSD", "USDJPY", "ETHUSD", "LTCUSD", "XRPUSD")}
+                  ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "XAGUSD")}  # silver: watched, no cap yet
     risk = load_risk_config(FIXTURE_CONFIG)
     return {"version": 2, "risk_version": 10, "offered": offered, "ai": risk.ai.model_dump(),
             "rule_trades_per_day": risk.max_trades_per_symbol_per_day, "limits": risk.limits.model_dump(),
             "instruments": [{"symbol": s, "watched": True, "max_spread_points": CAPS.get(s),
-                             "strategies": strategies[s], "ai_auto": s in ("XAUUSD", "BTCUSD", "USDJPY"),
+                             "strategies": strategies[s], "ai_auto": s in ("XAUUSD", "USDJPY"),
                              "offered": s in offered} for s in strategies]}
 
 
@@ -245,16 +243,15 @@ class DemoApi:
         if path == "/status":
             state = {} if self.empty else demo_state(now)
             if state and self.role == "client":  # Ann's executor: limited to the client instruments
-                state["instruments"] = {"offered": list(CLIENT_INSTRUMENTS), "ai": ["BTCUSD", "ETHUSD"]}
+                state["instruments"] = {"offered": list(CLIENT_INSTRUMENTS), "ai": ["XAUUSD", "USDJPY"]}
                 for q in state["quotes"].values():
                     q["max_spread"] = 300.0
             return {"online": not self.empty, "heartbeat_age_s": None if self.empty else 1.4, "heartbeat": None,
                     "state": state, "mode": "off" if self.empty else "auto",
                     "ai_scan": None if self.empty else {
                         "at": _iso(now.replace(minute=2)),
-                        "results": {"XAUUSD": "no trade: price mid-range, no level within reach",
-                                    "BTCUSD": "traded: order sent (ticket 9006)",
-                                    "EURUSD": "skipped: news: USD Federal Funds Rate at 18:00 UTC",
+                        "results": {"XAUUSD": "traded: order sent (ticket 9006)",
+                                    "EURUSD": "no trade: price mid-range, no level within reach",
                                     "GBPUSD": "skipped: a bot position is open on it",
                                     "USDJPY": "skipped: already traded today (one trade per instrument per day)"}}}
         if path == "/approvals":
@@ -306,7 +303,7 @@ class DemoApi:
                 return []
             st = ["filled", "blocked", "paper", "pending", "expired", "rejected", "failed", "approved"]
             return [{"id": f"s{i}", "created_at": _iso(now - timedelta(minutes=37 * i)), "strategy": "order_block",
-                     "symbol": ["XAUUSD", "EURUSD", "GBPUSD", "BTCUSD"][i % 4], "side": "buy" if i % 2 else "sell",
+                     "symbol": ["XAUUSD", "EURUSD", "GBPUSD", "USDJPY"][i % 4], "side": "buy" if i % 2 else "sell",
                      "entry": 1.1 + i / 1000, "sl": 1.09, "tp": 1.12, "mode": "auto", "status": s,
                      "status_reason": {"blocked": "spread 350 pts > max 300", "failed": "retcode 10018 market closed"}
                      .get(s, "ok"), "decided_by": "bot"} for i, s in enumerate(st * 2)]
