@@ -9,7 +9,10 @@ import fakeredis
 import numpy as np
 import pandas as pd
 import pytest
+from loguru import logger
 
+from bot.adapters.base import BAR_COLUMNS
+from bot.adapters.mt5_api import empty_frame
 from bot.analysis import AI_MAGIC, AI_STRATEGY
 from bot.bus import Bus
 from bot.config import Management, StrategyConfig
@@ -140,6 +143,33 @@ def test_paper_trades_use_the_same_break_even(client):
     assert tracker.update(T0 + timedelta(minutes=10)) == 1
     (t,) = repo.trades(kind="paper")
     assert t.close_reason == "be" and t.r_multiple == pytest.approx(0.0)
+
+
+def test_paper_trade_without_a_new_m1_bar_closes_on_the_tick_without_an_error(client):
+    """MT5 has no closed M1 bar since the last check: the adapter's empty frame is filtered by time without
+    raising, and the live tick still closes the trade at its target."""
+    class NoBarsClient(FakeClient):
+        def bars_range(self, symbol, tf, start, end):
+            return empty_frame(BAR_COLUMNS)
+
+        def tick(self, symbol):
+            return Tick(symbol, T0 + timedelta(minutes=5), 1.1051, 1.1051)
+
+    repo = Repo("sqlite://")
+    repo.create_all()
+    tracker = PaperTracker(NoBarsClient(client.spec("EURUSD"), None), repo,
+                           Bus(fakeredis.FakeRedis(decode_responses=True)))
+    sig = Signal("order_block", "EURUSD", Side.BUY, 1.1000, 1.0990, 1.1050, "t", T0, T0 + timedelta(hours=2), 1)
+    tracker.open(sig, Tick("EURUSD", T0, 1.1000, 1.1000), 0.0)
+    errors: list[str] = []
+    sink = logger.add(lambda m: errors.append(str(m)), level="ERROR", format="{message}")
+    try:
+        assert tracker.update(T0 + timedelta(minutes=5)) == 1
+    finally:
+        logger.remove(sink)
+    assert errors == []
+    (t,) = repo.trades(kind="paper")
+    assert t.close_reason == "tp" and t.r_multiple == pytest.approx(5.0)
 
 
 # --------------------------------------------------------------------------- bigger-trend filter

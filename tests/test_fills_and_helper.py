@@ -1,14 +1,16 @@
 import json
 import types
 from collections import namedtuple
+from datetime import UTC, datetime
 
 import numpy as np
+import pandas as pd
 import pytest
 from loguru import logger
 
 from bot import retcodes as rc
 from bot.adapters import _mt5_helper as helper
-from bot.adapters.base import AdapterError
+from bot.adapters.base import BAR_COLUMNS, AdapterError
 from bot.domain import OrderAction, OrderRequest, Side
 from bot.fills import r_multiple, resolve_bar_exit, resolve_tick_exit
 
@@ -332,6 +334,19 @@ def test_adapter_counts_helper_fallbacks():
     a = _adapter(b)
     a.connect()
     assert a.order_check(_req()).retcode == 0 and a.fallbacks == 1
+
+
+def test_no_bars_or_ticks_still_come_with_a_utc_time_index():
+    """No new M1 bar yet: an empty frame that can still be filtered by time (the paper tracker raised on it)."""
+    b = _FakeBackend(111, responses={"copy_rates_range": [{"result": None}], "copy_rates_from_pos": [{"result": None}],
+                                     "copy_ticks_range": [{"result": {"rows": [], "__records__": []}}]})
+    a = _adapter(b)
+    a.connect()
+    t = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
+    for df in (a.bars_range("EURUSDm", "M1", t, t), a.bars("EURUSDm", "M15", 0, 10), a.ticks_range("EURUSDm", t, t)):
+        assert df.empty and isinstance(df.index, pd.DatetimeIndex) and str(df.index.tz) == "UTC"
+        assert df[df.index > pd.Timestamp(t)].empty
+    assert list(a.bars_range("EURUSDm", "M1", t, t).columns) == BAR_COLUMNS
 
 
 def test_native_backend_close_calls_shutdown(monkeypatch):

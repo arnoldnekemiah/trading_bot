@@ -108,9 +108,15 @@ class RpycBackend:
             self._conn.close()
 
 
+def empty_frame(columns: list[str] | None = None) -> pd.DataFrame:
+    """No rows, but the same UTC `time` index as a filled frame, so callers can still compare or slice it by time
+    (a plain empty frame raised in the paper tracker when no new M1 bar had closed yet)."""
+    return pd.DataFrame(columns=columns, index=pd.DatetimeIndex([], tz="UTC", name="time"))
+
+
 def records_frame(data: Any, offset_s: int, time_col: str = "time", unit: str = "s") -> pd.DataFrame:
     if not data or not data.get("rows"):
-        return pd.DataFrame()
+        return empty_frame()
     df = pd.DataFrame(data["rows"], columns=data["__records__"])
     scale = 1 if unit == "s" else 1000
     df.index = pd.to_datetime(df[time_col] - offset_s * scale, unit=unit, utc=True)
@@ -300,18 +306,18 @@ class MT5ApiAdapter:
     def bars(self, name: str, timeframe: str, start_pos: int, count: int) -> pd.DataFrame:
         data = self._call("copy_rates_from_pos", name, self._tf(timeframe), start_pos, count)
         df = records_frame(data, self.offset_s)
-        return df[BAR_COLUMNS] if len(df) else pd.DataFrame(columns=BAR_COLUMNS)
+        return df[BAR_COLUMNS] if len(df) else empty_frame(BAR_COLUMNS)
 
     def bars_range(self, name: str, timeframe: str, start: datetime, end: datetime) -> pd.DataFrame:
         data = self._call("copy_rates_range", name, self._tf(timeframe), self._server_ts(start), self._server_ts(end))
         df = records_frame(data, self.offset_s)
-        return df[BAR_COLUMNS] if len(df) else pd.DataFrame(columns=BAR_COLUMNS)
+        return df[BAR_COLUMNS] if len(df) else empty_frame(BAR_COLUMNS)
 
     def ticks_range(self, name: str, start: datetime, end: datetime) -> pd.DataFrame:
         data = self._call("copy_ticks_range", name, self._server_ts(start), self._server_ts(end),
                           self.c["COPY_TICKS_ALL"])
         df = records_frame(data, self.offset_s, time_col="time_msc", unit="ms")
-        return df[["bid", "ask"]] if len(df) else pd.DataFrame(columns=["bid", "ask"])
+        return df[["bid", "ask"]] if len(df) else empty_frame(["bid", "ask"])
 
     def positions(self) -> list[Position]:
         out = []
