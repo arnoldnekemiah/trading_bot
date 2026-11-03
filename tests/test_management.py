@@ -30,6 +30,8 @@ from tests.test_analysis import _ai_levels
 from tests.test_engine import cmd
 from tests.test_strategy import cfg
 
+pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
+
 env = test_engine.env
 
 T0 = datetime(2026, 10, 14, 10, 0, tzinfo=UTC)

@@ -22,7 +22,8 @@ from bot.feed import signal_payload
 from bot.reporting.charts import chart_from_bars
 
 NO_ORDERS = (CommandType.CLOSE_ALL, CommandType.APPROVE, CommandType.REJECT, CommandType.MANUAL_TRADE,
-             CommandType.EXECUTE_SETUP, CommandType.AI_TRADE, CommandType.AI_AUTO, CommandType.AI_PAPER)
+             CommandType.EXECUTE_SETUP, CommandType.AI_TRADE, CommandType.AI_AUTO, CommandType.AI_PAPER,
+             CommandType.AI_ENTRY)
 
 
 class SignalEngine(Engine):

@@ -24,6 +24,8 @@ from bot.domain import Mode
 from db.repo import Repo
 from tests.conftest import FIXTURE_CONFIG
 
+pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
+
 
 def call(name: str, **args) -> dict:
     return {"role": "assistant", "content": "", "tool_calls": [

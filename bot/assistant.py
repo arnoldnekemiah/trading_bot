@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo
 from loguru import logger
 
 from bot.ai_scanner import limits
-from bot.analysis import AI_MAX_HOLD_MINUTES, chart_lines, check_ai_trade
+from bot.analysis import AI_MAX_HOLD_MINUTES, AI_RETIRED, ai_trading, chart_lines, check_ai_trade
 from bot.bus import Bus, Command, CommandType
 from bot.instruments import NO_CRYPTO, is_crypto, normalise
 from bot.news import format_calendar
@@ -172,6 +172,12 @@ ACTION_TOOLS = [
 ]
 TOOLS = READ_TOOLS + ACTION_TOOLS
 ACTION_NAMES = {t["function"]["name"] for t in ACTION_TOOLS}
+AI_TRADE_TOOLS = {"propose_ai_trade"}  # retired with AI trading (FR-44)
+
+
+def tools() -> list[dict]:
+    """The tools offered to the model: no AI trade idea while AI trading is retired (FR-44)."""
+    return TOOLS if ai_trading() else [t for t in TOOLS if t["function"]["name"] not in AI_TRADE_TOOLS]
 
 
 @dataclass
@@ -225,7 +231,7 @@ class Assistant:
         photos: list[tuple[str, bytes]] = []
         for _ in range(MAX_STEPS):
             try:
-                msg, _model = await self.llm.complete(messages, TOOLS)
+                msg, _model = await self.llm.complete(messages, tools())
             except LLMError as e:
                 logger.error("assistant: no model answered: {}", e)
                 return AssistantReply("The AI service did not answer (see the logs). Commands still work: /help",
@@ -293,6 +299,7 @@ class Assistant:
         except Exception:
             lim = limits(None)
         auto, grades = ", ".join(lim.auto_symbols) or "no pair", " and ".join(lim.auto_grades)
+        ai_text = self.ai_text(watch, auto, grades)
         return f"""You are the assistant in the owner's Telegram chat for an automated trading bot on an Exness \
 MetaTrader 5 account (demo unless the account says otherwise). Now: {now:%a %d %b %Y %H:%M} UTC \
 ({local:%H:%M} {local.tzname()}, Kampala).
@@ -320,22 +327,31 @@ passed testing there.
 5. Analysis: for "analyse X", "what do you see", "any trade?" call analyze_market and read the chart image with \
 the numbers. Summarise trend per timeframe, the nearest levels, sessions, news ahead, and each strategy's verdict. \
 If a rule-based setup triggers now, offer take_setup (say whether that strategy is enabled and tested on the pair). \
-Otherwise, when the owner asks for a trade ("any trade?", "trade gold"), give your best idea with propose_ai_trade: \
-say it is an UNTESTED AI idea, give the reason (trend, level, trigger), a stop beyond the level that proves it wrong \
-and a target at the next level, and grade it strong, moderate or weak. On a demo account the owner wants trades: a \
-mixed or quiet chart is not a reason to hold back; pick the better side and grade it weak. Decline only when the \
-market is closed, the spread is above its cap, or high-impact news for the instrument is less than 60 minutes away. \
-Never promise an outcome.
-The AI scanner (/ai on, demo or live account) does this by itself every hour for every watchlist pair ({watch}), \
-whether or not a rule strategy trades it: in Auto it trades its {grades} ideas by itself only on {auto} (the \
-administrator's choice) and tracks the others as paper trades; in Approve it asks Yes/No. Its idea may be an entry \
-plan at a level instead of at the market: the bot watches it for up to a few hours and trades when price gets there. \
-So a pair with no rule strategy is still traded through the AI: when asked which pairs are enabled, name both \
-the rule strategies' pairs and the AI scanner's. get_status shows whether the scanner is on ("ai_auto"), its \
-limits ("ai_limits") and the entry plans waiting ("ai_entries"). The bot does not trade crypto (Bitcoin, Ethereum, \
+{ai_text} The bot does not trade crypto (Bitcoin, Ethereum, \
 Litecoin, XRP, ...) on any account: say so when asked about one, and offer no analysis or idea on it.
 6. News: use get_calendar for "news", "calendar", "what's on today".
 7. Reply briefly in plain text for Telegram: no Markdown, no tables. Give times in UTC and Kampala."""
+
+    def ai_text(self, watch: str, auto: str, grades: str) -> str:
+        """The AI-trading part of the prompt (FR-36, FR-41), or what to say now that it is retired (FR-44)."""
+        if not ai_trading():
+            return ("AI trading is retired (owner decision 2026-11-03): the bot trades its rule strategies only. "
+                    "Never propose a trade idea of your own; when asked for a trade, read the chart and offer "
+                    "take_setup only if a rule-based setup triggers now, otherwise say which strategies watch the "
+                    "pair and why none trades yet. There is no AI scanner any more: /ai answers that it is retired.")
+        return f"""Otherwise, when the owner asks for a trade ("any trade?", "trade gold"), give your best idea with \
+propose_ai_trade: say it is an UNTESTED AI idea, give the reason (trend, level, trigger), a stop beyond the level \
+that proves it wrong and a target at the next level, and grade it strong, moderate or weak. On a demo account the \
+owner wants trades: a mixed or quiet chart is not a reason to hold back; pick the better side and grade it weak. \
+Decline only when the market is closed, the spread is above its cap, or high-impact news for the instrument is \
+less than 60 minutes away. Never promise an outcome.
+The AI scanner (/ai on, demo or live account) does this by itself every hour for every watchlist pair ({watch}), \
+whether or not a rule strategy trades it: in Auto it trades its {grades} ideas by itself only on {auto} (the \
+administrator's choice) and tracks the others as paper trades; in Approve it asks Yes/No. Its idea may be an entry \
+plan at a level instead of at the market: the bot watches it for up to a few hours and trades when price gets \
+there. So a pair with no rule strategy is still traded through the AI: when asked which pairs are enabled, name \
+both the rule strategies' pairs and the AI scanner's. get_status shows whether the scanner is on ("ai_auto"), its \
+limits ("ai_limits") and the entry plans waiting ("ai_entries")."""
 
     # read tools ----------------------------------------------------------------------
 
@@ -551,6 +567,8 @@ Litecoin, XRP, ...) on any account: say so when asked about one, and offer no an
                        f"(the rules' entry, stop and target; sized by the risk settings)"
                        + ("" if enabled else f". NOTE: {name} is not enabled on {sym}: not chosen by testing there"))
         elif tool == "propose_ai_trade":
+            if not ai_trading():
+                raise ToolInputError(AI_RETIRED)
             clean, summary = self._ai_trade(args)
         else:
             raise ToolInputError(f"unknown action {tool}")

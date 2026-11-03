@@ -20,6 +20,7 @@ import time
 from loguru import logger
 
 from bot.ai_scanner import Target, entries_lines
+from bot.analysis import AI_RETIRED, ai_trading
 from bot.bus import OWNER_ACCOUNT, Command, CommandType, EventType
 from bot.domain import utcnow
 from bot.instruments import ai_pairs, client_symbols
@@ -28,9 +29,7 @@ from bot.telegram_text import EVENT_CONSUMER, MODE_COMMANDS, event_stale, format
 CLIENT_COMMANDS = ["start", "help", "status", "off", "watch", "approve", "auto", "closeall", "ai"]
 CLIENT_HELP = ("/status - your accounts: mode, equity, positions\n"
                "/off /watch /approve /auto - switch your account's mode\n"
-               "/ai on|off - the AI scanner: every hour the AI reads each open market; in Auto it trades its best "
-               "idea itself, in Approve it asks Yes/No here. Off after every bot restart. /ai alone shows the last "
-               "scan\n"
+               "/ai - AI trading is retired: the bot trades its rule strategies only\n"
                "/closeall - close your account's bot positions (Off stays your choice)\n"
                "/help - this list\n"
                "Trade ideas in Approve come here with Yes/No buttons.")
@@ -168,6 +167,8 @@ class ClientsMixin:
             return await asyncio.to_thread(self.client_status, accounts), None
         if word == "ai":
             arg = parts[1].lower() if len(parts) > 1 else ""
+            if not ai_trading() and arg != "off":  # FR-44: /ai off still switches off a scanner left on
+                return f"{AI_RETIRED}.", None
             if arg not in ("on", "off"):
                 return await asyncio.to_thread(self.client_ai_status, accounts), None
             if arg == "on" and getattr(self, "scanner", None) is None:
@@ -185,6 +186,8 @@ class ClientsMixin:
         kind, _, rest = data.partition(":")
         first, _, second = rest.partition(":")
         mine = {a.id for a in await asyncio.to_thread(self.client_accounts, user)}
+        if kind == "cm" and first == "ai_on" and not ai_trading():
+            return f"{AI_RETIRED}."
         if kind == "cm" and second.isdigit() and int(second) in mine and (first in MODE_COMMANDS or first in AI_WORDS
                                                                           or first == "closeall"):
             return await self.client_command(user, int(second), first)

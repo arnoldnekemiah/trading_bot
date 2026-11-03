@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 
 from loguru import logger
 
-from bot.analysis import forex_open
+from bot.analysis import ai_trading, forex_open
 from bot.news import pre_news_warnings
 from bot.telegram_text import briefing_text, chunks, format_daily_summary
 
@@ -88,8 +88,12 @@ class ScheduleMixin:
 
     async def ai_scan_once(self, at: datetime) -> bool:
         """One scan when any account's scanner is working (the owner's or a client's); each such account's results
-        go to its own bus (its dashboard and /ai). True when it scanned."""
+        go to its own bus (its dashboard and /ai). True when it scanned. Never while AI trading is retired (FR-44):
+        no AI call, no credits."""
         from bot.ai_scanner import scanning
+
+        if not ai_trading():
+            return False
 
         targets = await self.scanner.targets()
         working = [t for t in targets if scanning(t.state)]

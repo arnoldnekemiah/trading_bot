@@ -11,6 +11,7 @@ from datetime import UTC, date, datetime, time
 import pandas as pd
 import streamlit as st
 
+from bot.analysis import ai_trading
 from dashboard import fmt, tables, ui
 from dashboard.views import MODE_LABEL, _api, _call, go_to_instruments
 
@@ -195,8 +196,9 @@ def _manage(api, a: dict, ceiling: float | None, offered: list[str]) -> None:
                        f"equity {fmt.money(a.get('equity'), a.get('currency') or '')} · password "
                        f"{'on file' if a.get('password_on_file') else 'not stored'}"))
         client = a.get("user_id") is not None
-        tabs = st.tabs(["Status & risk", "Live trading", "AI pairs"] if client else ["Status & risk"],
-                       key=f"mtabs_{aid}")
+        names = ["Status & risk", "Live trading", *(["AI pairs"] if ai_trading() else [])] if client else \
+            ["Status & risk"]
+        tabs = st.tabs(names, key=f"mtabs_{aid}")
         with tabs[0]:
             c = st.columns(2)
             with c[0]:
@@ -232,6 +234,8 @@ def _manage(api, a: dict, ceiling: float | None, offered: list[str]) -> None:
             return
         with tabs[1]:
             _live_switch(api, a)
+        if len(tabs) < 3:  # AI trading retired (FR-44): no AI pairs to choose
+            return
         with tabs[2]:
             if not offered:
                 st.caption("Nothing is offered to client accounts yet, so this account cannot trade.")
@@ -330,7 +334,7 @@ def overview() -> None:
             if a.get("trade_mode"):
                 items.append(("LIVE" if live else "demo", "orange" if live else "blue",
                               ":material/warning:" if live else ":material/science:"))
-            if a.get("ai_auto"):
+            if a.get("ai_auto") and ai_trading():
                 items.append(("AI on", "violet", ":material/psychology:"))
             if a["status"] != "active":
                 items.append((a["status"], ACCOUNT_TONE.get(a["status"], "gray")))
@@ -338,9 +342,10 @@ def overview() -> None:
             pnl, pct = a.get("pnl_today"), a.get("pnl_pct")
             st.markdown(f"**{fmt.money(a.get('equity'), a.get('currency') or '')}** equity · today "
                         f"{ui.signed(pnl)}" + (f" ({pct:+.2f}%)" if pct is not None else ""))
-            st.caption(f"{a.get('open_trades') or 0} open trade(s) · {a.get('pending_approvals') or 0} waiting · "
-                       f"AI pairs: " + ("all" if a.get("user_id") is None else ", ".join(a.get("ai_pairs") or [])
-                                        or "none"))
+            ai_pairs = (" · AI pairs: " + ("all" if a.get("user_id") is None else ", ".join(a.get("ai_pairs") or [])
+                                           or "none")) if ai_trading() else ""
+            st.caption(f"{a.get('open_trades') or 0} open trade(s) · {a.get('pending_approvals') or 0} waiting"
+                       + ai_pairs)
             if st.button("View", key=f"ov_{a['id']}", icon=":material/open_in_new:"):
                 _go_to(None if a["id"] == 1 else a["id"])
 
@@ -416,15 +421,17 @@ def _instrument_row(i: dict) -> tuple[bool, bool, float | None]:
         with c[0]:
             st.markdown(f"**{sym}**")
             st.html(_muted("watched" if i["watched"] else "not on the watchlist"))
-        c[1].markdown(", ".join(tables.strategy_label(n) for n in i["strategies"]) or ":gray[no strategy (AI only)]")
-        ai = c[2].checkbox("By itself", value=bool(i["ai_auto"]), key=f"aiauto_{sym}",
-                           help="In Auto with the AI scanner on, the AI trades this pair by itself; otherwise its "
-                                "ideas here are paper trades (Approve: Yes/No)")
+        c[1].markdown(", ".join(tables.strategy_label(n) for n in i["strategies"]) or ":gray[no strategy]")
+        ai = bool(i["ai_auto"])
+        if ai_trading():  # retired (FR-44): the AI trades no pair, so nothing to tick
+            ai = c[2].checkbox("By itself", value=ai, key=f"aiauto_{sym}",
+                               help="In Auto with the AI scanner on, the AI trades this pair by itself; otherwise "
+                                    "its ideas here are paper trades (Approve: Yes/No)")
         cap = c[3].number_input(f"{sym} spread cap", min_value=0.0, value=float(i["max_spread_points"] or 0.0),
                                 step=1.0, key=f"cap_{sym}", label_visibility="collapsed",
                                 help="Points; 0 = no cap, and then every order on this pair is blocked")
         offer = c[4].checkbox("Offer", value=bool(i["offered"]), key=f"offer_{sym}",
-                              help="Client accounts may trade this pair (rule signals and AI)")
+                              help="Client accounts may trade this pair (the rule strategies' signals)")
     return offer, ai, (cap or None)
 
 
@@ -455,28 +462,31 @@ def _trade_frequency(api, t: dict) -> None:
                               "Above 1, the AI and the strategies can hold several trades on one pair", "tf_per_pair")
         total = _int_field(c[2], "Open trades in total", lim.get("max_open_trades_total"),
                            "Across every pair, rules and AI", "tf_total", hi=50)
-        c = st.columns(3)
-        ai_day = _int_field(c[0], "AI: trades per pair per day", ai.get("max_trades_per_symbol_per_day"),
-                            "The AI scanner's own count", "tf_ai_day")
-        ai_scan = _int_field(c[1], "AI: ideas acted on per scan", ai.get("max_per_scan"),
-                             "The best ideas of each hourly scan, by grade; the rest are paper trades", "tf_ai_scan",
-                             hi=10)
-        ai_open = _int_field(c[2], "AI: trades open or waiting at once", ai.get("max_open"),
-                             "A waiting entry plan holds one too", "tf_ai_open")
+        new_ai = dict(ai)  # AI trading retired (FR-44): its limits stay as they are, without fields
+        if ai_trading():
+            c = st.columns(3)
+            ai_day = _int_field(c[0], "AI: trades per pair per day", ai.get("max_trades_per_symbol_per_day"),
+                                "The AI scanner's own count", "tf_ai_day")
+            ai_scan = _int_field(c[1], "AI: ideas acted on per scan", ai.get("max_per_scan"),
+                                 "The best ideas of each hourly scan, by grade; the rest are paper trades",
+                                 "tf_ai_scan", hi=10)
+            ai_open = _int_field(c[2], "AI: trades open or waiting at once", ai.get("max_open"),
+                                 "A waiting entry plan holds one too", "tf_ai_open")
         c = st.columns(3)
         scalp_day = _int_field(c[2], "Scalping: trades per pair per day", t.get("scalp_trades_per_day"),
                                "Scalping on Gold's own count (Strategies → Scalping on Gold)", "tf_scalp_day", hi=50)
-        grades = c[0].multiselect("AI: grades it trades by itself", GRADES, default=ai.get("auto_grades") or [],
-                                  key="tf_grades", help="Other grades ask Yes/No (entry plans: paper)")
-        sessions = c[1].multiselect("AI: scan sessions", SESSIONS, default=ai.get("sessions") or [],
-                                    key="tf_sessions", help="More sessions: more trades, and more AI calls")
+        if ai_trading():
+            grades = c[0].multiselect("AI: grades it trades by itself", GRADES, default=ai.get("auto_grades") or [],
+                                      key="tf_grades", help="Other grades ask Yes/No (entry plans: paper)")
+            sessions = c[1].multiselect("AI: scan sessions", SESSIONS, default=ai.get("sessions") or [],
+                                        key="tf_sessions", help="More sessions: more trades, and more AI calls")
+            new_ai = {**ai, "max_trades_per_symbol_per_day": ai_day, "max_per_scan": ai_scan, "max_open": ai_open,
+                      "auto_grades": grades, "sessions": sessions}
         if st.button("Save trade limits", key="tf_save", icon=":material/save:"):
             limits = dict(lim)
             for k, v in (("max_open_trades_per_symbol", per_pair), ("max_open_trades_total", total)):
                 if lim.get(k) is not None or v != 1:  # an unset limit stays unset unless changed
                     limits[k] = v
-            new_ai = {**ai, "max_trades_per_symbol_per_day": ai_day, "max_per_scan": ai_scan, "max_open": ai_open,
-                      "auto_grades": grades, "sessions": sessions}
             _save_risk(api, {"max_trades_per_symbol_per_day": rules_day, "scalp_trades_per_symbol_per_day": scalp_day,
                              "limits": limits, "ai": new_ai},
                        "trade limits from Administration → Instruments", "Trade limits saved.")
@@ -484,10 +494,13 @@ def _trade_frequency(api, t: dict) -> None:
 
 def instruments() -> None:
     api = _api()
-    ui.header("Instruments", "Every pair the bot knows and how often the bot trades. Tick By itself for the pairs "
-                             "the AI trades by itself in Auto, Offer for the pairs client accounts may trade (rule "
-                             "signals and AI; each client picks its AI pairs among them) and set each pair's spread "
-                             "cap, then Save changes.")
+    ui.header("Instruments", ("Every pair the bot knows and how often the bot trades. Tick By itself for the pairs "
+                              "the AI trades by itself in Auto, Offer for the pairs client accounts may trade (rule "
+                              "signals and AI; each client picks its AI pairs among them) and set each pair's spread "
+                              "cap, then Save changes.") if ai_trading() else
+              ("Every pair the bot knows and how often the bot trades. Tick Offer for the pairs client accounts may "
+               "trade and set each pair's spread cap, then Save changes. AI trading is retired: the bot trades its "
+               "rule strategies only."))
     _note()
     t = _call(api.get, "/admin/instruments")
     if not t:
@@ -499,7 +512,7 @@ def instruments() -> None:
         st.info("Nothing is offered to client accounts yet, so they cannot trade any pair. Tick Offer below.",
                 icon=":material/info:")
     head = st.columns(INST_COLS)
-    for col, title in zip(head, ["pair", "strategies", "AI trades it by itself (Auto)",
+    for col, title in zip(head, ["pair", "strategies", "AI trades it by itself (Auto)" if ai_trading() else "",
                                  "spread cap (points)", "offer to clients"], strict=True):
         col.caption(title)
     offered, auto, caps = [], [], {}

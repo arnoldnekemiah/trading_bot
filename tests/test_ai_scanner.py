@@ -19,6 +19,8 @@ from bot.ai_scanner import (
 )
 from bot.bus import Ack, CommandType
 
+pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
+
 NOW = datetime(2026, 10, 28, 10, 2, tzinfo=UTC)  # Wednesday, London open
 GOOD = {"trade": True, "side": "buy", "stop_loss": 2645.0, "take_profit": 2660.0, "grade": "moderate",
         "reasoning": "H1 uptrend, bounce off the Asian high"}

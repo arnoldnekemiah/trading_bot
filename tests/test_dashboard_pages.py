@@ -59,6 +59,7 @@ def test_client_gets_a_telegram_link_code():
     assert at.get("image") and any("Scan it with your phone" in c.value for c in at.caption)  # the QR code
 
 
+@pytest.mark.usefixtures("ai_trading")  # the dormant AI controls (retired, FR-44)
 def test_accounts_are_changed_in_a_manage_dialog():
     """Each account row has Edit: a pop-up with status, risk, live trading and AI pairs (2026-11-01)."""
     def page() -> None:
@@ -95,6 +96,7 @@ def test_accounts_are_changed_in_a_manage_dialog():
     assert ("/admin/accounts/2", {"ai_symbols": ["USDJPY"]}) in api.posted
 
 
+@pytest.mark.usefixtures("ai_trading")  # the dormant AI controls (retired, FR-44)
 def test_clients_get_their_own_ai_scanner_but_not_the_owner_controls():
     """Owner decision 2026-10-31: clients switch the AI scanner for their own account; strategies stay the owner's."""
     at = _run("live", role="client")
@@ -149,6 +151,7 @@ def test_enrolment_shows_the_recovery_codes_once_then_logs_in():
     assert at.session_state["token"] == "demo" and "recovery_codes" not in at.session_state
 
 
+@pytest.mark.usefixtures("ai_trading")  # the dormant AI controls (retired, FR-44)
 def test_live_shows_kpis_tabs_and_the_ai_switch():
     at = _run("live")
     labels = [m.label for m in at.metric]
@@ -158,6 +161,7 @@ def test_live_shows_kpis_tabs_and_the_ai_switch():
     assert at.button(key="ai_switch").label == "Turn off"  # the scanner is on in the demo state
 
 
+@pytest.mark.usefixtures("ai_trading")  # the dormant AI controls (retired, FR-44)
 def test_ai_switch_sends_one_command_only_when_clicked():
     """The Live panel refreshes every 2 s: the AI scanner must never be switched by a rerun, only by a click."""
 
@@ -203,6 +207,7 @@ def test_login_page_and_the_shell():
     assert at.text_input[0].label == "Email or username" and at.button  # the login form (form submit button)
 
 
+@pytest.mark.usefixtures("ai_trading")  # the dormant AI controls (retired, FR-44)
 def test_live_ai_tab_shows_the_ai_scorecard():
     at = _run("live")
     frames = [d.value for d in at.dataframe]
@@ -304,6 +309,7 @@ def test_market_watch_points_the_administrator_to_instruments_when_nothing_is_of
     assert at.session_state["goto"] == {"page": "instruments"}
 
 
+@pytest.mark.usefixtures("ai_trading")  # the dormant AI controls (retired, FR-44)
 def test_client_settings_choose_ai_pairs_within_the_offered_list():
     def page() -> None:
         import streamlit as st
@@ -368,6 +374,7 @@ def _instruments_page() -> None:
     admin_views.instruments()
 
 
+@pytest.mark.usefixtures("ai_trading")  # the dormant AI controls (retired, FR-44)
 def test_instruments_page_sets_how_often_the_bot_trades():
     """FR-41: the trade limits card shows today's values and saves them as one risk config version."""
     at = AppTest.from_function(_instruments_page, default_timeout=30)
@@ -388,6 +395,7 @@ def test_instruments_page_sets_how_often_the_bot_trades():
     assert "trade limits" in saved["comment"]
 
 
+@pytest.mark.usefixtures("ai_trading")  # the dormant AI controls (retired, FR-44)
 def test_instruments_page_picks_the_pairs_the_ai_trades_by_itself():
     at = AppTest.from_function(_instruments_page, default_timeout=30)
     at.run()
@@ -431,3 +439,48 @@ def test_scalping_button_asks_to_confirm_and_posts_once():
     at.run()
     assert len([p for p, _ in api.posted if p == "/scalping"]) == 1
     assert "views.strategies" not in str(CLIENT_PAGES)
+
+
+# --------------------------------------------------------------------------- AI trading retired (FR-44)
+
+
+def test_with_ai_trading_retired_the_pages_have_no_ai_controls():
+    """Owner decision 2026-11-03: the Live page says AI trading is retired and has no AI switch or tab; the client's
+    Settings have no AI scanner or AI pairs; Instruments has no By-itself ticks or AI limits, and saving the trade
+    limits keeps the (unused) AI block as it was."""
+    at = _run("live")
+    assert [t.label for t in at.tabs][:3] == ["Positions", "Market watch", "Calendar"]
+    assert "AI scanner" not in [t.label for t in at.tabs]
+    assert not [b for b in at.button if b.key == "ai_switch"]
+    assert any("AI trading retired" in m.value for m in at.markdown)
+
+    def client_page() -> None:
+        import streamlit as st
+
+        from dashboard import client, client_views
+        from dashboard.demo import DemoApi
+
+        if "api" not in st.session_state:
+            st.session_state["api"] = DemoApi(role="client")
+        client.Api.from_session = classmethod(lambda cls: st.session_state["api"])
+        st.session_state["token"], st.session_state["role"] = "demo", "client"
+        client_views.my_account()
+
+    at = AppTest.from_function(client_page, default_timeout=30)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert not [b for b in at.button if b.key.startswith("cai_")]
+    assert not [m for m in at.multiselect if m.key.startswith("cpairs_")]
+    assert any("AI trading is retired" in c.value for c in at.caption)
+
+    at = AppTest.from_function(_instruments_page, default_timeout=30)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert not [c for c in at.checkbox if c.key.startswith("aiauto_")]
+    assert not [n for n in at.number_input if n.key.startswith("tf_ai_")]
+    assert not [m for m in at.multiselect if m.key in ("tf_grades", "tf_sessions")]
+    at.number_input(key="tf_rules_day").set_value(2).run()
+    at.button(key="tf_save").click().run()
+    (saved,) = [b for p, b in at.session_state["api"].posted if p == "/configs/risk"]
+    assert saved["data"]["max_trades_per_symbol_per_day"] == 2
+    assert saved["data"]["ai"]["auto_symbols"] == ["USDJPY", "XAUUSD"]  # kept as it was

@@ -22,7 +22,16 @@ from datetime import UTC, datetime, timedelta
 from loguru import logger
 
 from bot.adapters.base import AdapterError
-from bot.analysis import AI_ENTRY_MAX_HOURS, AI_MAGIC, AI_MAX_HOLD_MINUTES, AI_STRATEGY, check_ai_entry, check_ai_trade
+from bot.analysis import (
+    AI_ENTRY_MAX_HOURS,
+    AI_MAGIC,
+    AI_MAX_HOLD_MINUTES,
+    AI_RETIRED,
+    AI_STRATEGY,
+    ai_trading,
+    check_ai_entry,
+    check_ai_trade,
+)
 from bot.bus import EventType
 from bot.domain import AccountTradeMode, Mode, Side, Signal, Tick
 from bot.indicators import atr
@@ -70,6 +79,8 @@ class AiMixin:
         """AI_AUTO: the owner switches the AI scanner on or off (FR-36). In Auto its ideas trade by themselves, on a
         demo or a live account; in Approve they come as Yes/No. Off drops its waiting entry plans."""
         kind = self._account_kind()
+        if enabled and not ai_trading():  # FR-44: switching it off stays possible (it drops waiting plans)
+            return False, AI_RETIRED
         if enabled and kind is None:
             return False, "the AI scanner needs the MT5 account: MT5 is not connected"
         was, self.ai_auto = self.ai_auto, enabled
@@ -132,6 +143,8 @@ class AiMixin:
         client account: in the dashboard and the client's Telegram), which needs the scanner on. Checked again here
         (sides, 0.5-4 ATR stop, RR), then the normal risk check and sizing."""
         symbol = str(a.get("symbol", "")).upper().replace("/", "").strip()
+        if not ai_trading():  # FR-44: no AI trade, by itself, after a Yes or after a Confirm
+            return False, AI_RETIRED
         if not self.client.connected:
             return False, "MT5 not connected"
         if not self.modes.places_orders:
@@ -200,6 +213,8 @@ class AiMixin:
         if not self.client.connected:
             return False, "MT5 not connected"
         paper = bool(a.get("paper"))
+        if not paper and not ai_trading():  # FR-44
+            return False, AI_RETIRED
         if why := self.not_offered(symbol, ai=True):
             return False, f"AI entry plan refused: {why}"
         if not paper and not (self.ai_auto and self.modes.mode is Mode.AUTO):
@@ -248,6 +263,8 @@ class AiMixin:
         scanner off), and act on the plans whose price is reached."""
         if not self.ai_entries:
             return
+        if not ai_trading():
+            self._drop_entries(AI_RETIRED, paper=False)
         if not (self.ai_auto and self.modes.mode is Mode.AUTO):
             self._drop_entries(f"mode {self.modes.mode.value}, AI scanner {'on' if self.ai_auto else 'off'}",
                                paper=False)

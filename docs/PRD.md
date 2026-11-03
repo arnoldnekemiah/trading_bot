@@ -255,7 +255,7 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   with the chart; a triggering rule setup gets a Take-it button. `EXECUTE_SETUP {symbol, strategy}` re-checks the
   strategy and trades only if it still signals: the owner's tap is the approval, so Approve and Auto send it after
   the full risk check; Off and Watch refuse.
-- FR-33 AI chart reading: the assistant sees the chart image with the numbers and may propose an UNTESTED trade idea
+- FR-33 (trading retired by FR-44) AI chart reading: the assistant sees the chart image with the numbers and may propose an UNTESTED trade idea
   (market entry, its own SL/TP). Checked in the assistant and again in the bot: SL/TP on the correct sides, stop
   0.5-4 x ATR(H1), reward:risk >= 1.2, a fresh analysis (10 min). Confirm sends `AI_TRADE`: strategy `ai_chart`,
   magic 260198, risk-sized, time exit after 8 h and before the rollover, Approve/Auto only. AI ideas trade by
@@ -271,7 +271,7 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 
 **More trades on the demo (owner decision 2026-10-28: "the perfect trade may never come")**
 
-- FR-36 AI scanner: the owner switches it on with Telegram `/ai on` (`AI_AUTO`; off at every boot, audited; a demo
+- FR-36 (retired by FR-44) AI scanner: the owner switches it on with Telegram `/ai on` (`AI_AUTO`; off at every boot, audited; a demo
   or a live account since 2026-10-31, owner decision: the bot reaches a live account only with `ALLOW_LIVE=true`).
   Since 2026-10-31 (owner decision) client accounts have it too: the client switches it for their own account
   (`/ai on|off` in their chat, the dashboard's AI scanner tab; `POST /ai-scanner?account=n`), off at every start of
@@ -330,7 +330,7 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   Client: Live (approvals first, Positions, Market watch from their bot's own state, their AI scanner, Calendar),
   Signals, Journal, Analytics, and Settings (Trading: risk %, AI scanner and AI pairs; MT5 account; Telegram with
   QR; Security). The administrator's login shows as "Administrator" in chats and lists.
-- FR-41 Trade frequency and AI entry plans (owner decisions 2026-11-01: "the bot should trade more often, several
+- FR-41 Trade frequency and AI entry plans (the AI parts retired by FR-44) (owner decisions 2026-11-01: "the bot should trade more often, several
   trades on one pair or on different pairs, with less AI usage"). (a) The fixed limits become the administrator's
   settings in the risk config, edited on Administration → Instruments ("How often the bot trades"; one risk config
   version per save; defaults = the rules before that day): trades per pair per day of the rule strategies and manual
@@ -375,6 +375,21 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   (`research/run_research.py --symbols XAUUSD --strategies scalp_reversion --tag scalp --trades-per-day 6`). That run
   writes `docs/research-report-scalp.md` and `config/lab/scalp.json`, which the card shows. The Live page shows a
   read-only "Scalping ON" badge and the pair's scalp count; Analytics groups results by strategy.
+- FR-44 AI trading retired (owner decision 2026-11-03, after the first demo trading day lost $39, $23 of it on two AI
+  gold trades: "retire ai option for trading, so that we have the bot trading with the strategies available"). No AI
+  idea trades on any account, by itself, after a Yes or after a Confirm, and the hourly AI scanner does not run (no AI
+  credits). The trading parts of FR-33, FR-36 and FR-41 are retired; the rule strategies trade as before.
+  - One switch in the code: `bot/analysis.py` `AI_TRADING = False`, read through `ai_trading()`. Switching it back on
+    is a code change, never a setting; the code and its tests stay dormant.
+  - The engine refuses `AI_AUTO` on, every `AI_TRADE` (Confirm, the scanner by itself, Yes/No) and a trading
+    `AI_ENTRY`. It drops waiting trading plans, rejects a pending AI approval and refuses `ai_chart` in `execute` (the
+    last stop). A restart no longer offers "AI scanner on". `/ai off` still works.
+  - An AI trade still open keeps its SL, TP and time exit (the reconciler knows `AI_MAGIC`).
+  - `/ai` (owner and clients) says it is retired. The assistant has no `propose_ai_trade` and says the bot trades its
+    rule strategies only. `POST /ai-scanner` with enabled=true answers 410.
+  - The dashboard hides the AI switch, tab, badges, By-itself ticks, AI limits and AI pairs, and shows "AI trading
+    retired". Past AI trades stay in the Journal and Analytics.
+  - /analyze, chart reading and rule setups (FR-32) stay.
 
 ## Non-functional requirements
 

@@ -33,6 +33,17 @@ ASIAN_END_UTC = 7  # the Asian range: 00:00-07:00 UTC (the breakout engine's def
 
 AI_STRATEGY = "ai_chart"
 AI_MAGIC = 260198
+# AI trading is retired (owner decision 2026-11-03, FR-44): no AI idea trades on any account, by itself or after a
+# Confirm, and the hourly AI scanner does not run. The bot trades its rule strategies only. The code stays dormant:
+# switching it back on is a code change here, never a setting. AI analysis that does not trade (/analyze, the chat
+# assistant, the briefing) stays.
+AI_TRADING = False
+AI_RETIRED = "AI trading is retired (owner decision 2026-11-03): the bot trades its rule strategies only"
+
+
+def ai_trading() -> bool:
+    """Whether AI ideas may trade (FR-44: no). Read at call time, so the dormant code's tests can switch it on."""
+    return AI_TRADING
 AI_MIN_STOP_ATR, AI_MAX_STOP_ATR, AI_MIN_RR = 0.5, 4.0, 1.2
 AI_MAX_HOLD_MINUTES = 8 * 60  # AI trades close after 8 h, and before the daily rollover
 # AI entry plans (FR-41): an entry at a level (limit: a pull-back to it, stop: a break through it) the bot watches

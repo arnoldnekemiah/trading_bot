@@ -18,6 +18,8 @@ from db.repo import Repo
 from tests.api_helpers import login
 from tests.test_engine import OneShot
 
+pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
+
 
 @pytest.fixture
 def stack(settings, broker, tmp_path):

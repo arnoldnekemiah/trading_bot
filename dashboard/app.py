@@ -17,6 +17,7 @@ from pathlib import Path
 
 import streamlit as st
 
+from bot.analysis import ai_trading
 from dashboard import admin_views, client_views, login, ui, views
 from dashboard.client import Api, ApiError
 
@@ -147,7 +148,7 @@ with st.sidebar:
         items = [(f"{views.MODE_LABEL.get(s['mode'], s['mode']).upper()}", ui.mode_tone(s["mode"]),
                   ui.MODE_ICON.get(s["mode"])),
                  ("online" if s["online"] else "OFFLINE", "green" if s["online"] else "red")]
-        if s["ai"]:
+        if s["ai"] and ai_trading():
             items.append(("AI scanner", "violet", ":material/psychology:"))
         if s["waiting"]:
             items.append((f"{s['waiting']} waiting for Yes/No", "orange", ":material/pending_actions:"))

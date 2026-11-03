@@ -16,6 +16,8 @@ from bot.mt5_client import MT5Client
 from bot.signal_engine import SignalEngine
 from db.repo import Repo
 
+pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
+
 
 def cmd(type_, **args):
     return Command(CommandType(type_), args, actor="owner", source="test")

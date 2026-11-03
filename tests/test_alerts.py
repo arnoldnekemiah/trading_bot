@@ -1,5 +1,9 @@
+import pytest
+
 from bot.alerts import format_daily_summary, format_event, format_status, parse_command
 from bot.bus import CommandType
+
+pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
 
 
 def test_parse_mode_commands():

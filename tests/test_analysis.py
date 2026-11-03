@@ -25,6 +25,8 @@ from bot.strategies.base import Decision
 from tests import test_engine
 from tests.test_engine import OneShot, cmd
 
+pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
+
 env = test_engine.env  # the engine test environment (fixture)
 
 

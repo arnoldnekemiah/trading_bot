@@ -41,9 +41,9 @@ MT5 for Mac (Wine) ── Windows Python 3.11 + MetaTrader5 ── rpyc 127.0.0.
 On its own the bot trades only signals from an engine that is enabled for a symbol, inside that engine's session,
 and only in Approve or Auto: you choose the mode, the engines choose the trades, and every order carries SL and TP
 at the broker. On demand it analyses any instrument (`/analyze XAUUSD`, or "analyse gold" in the chat) and lets you
-take a rule setup that triggers now, or an AI chart idea (labelled untested), with one Confirm tap; those also need
-Approve or Auto and pass the same risk checks. AI ideas trade by themselves only when you switch the AI scanner on
-(`/ai on`, Auto, demo or live account; step 5).
+take a rule setup that triggers now with one Confirm tap; it also needs Approve or Auto and passes the same risk
+checks. **AI trading is retired** (FR-44, 2026-11-03): no AI idea trades on any account and the hourly AI scanner
+does not run; the bot trades its rule strategies only. /analyze and the chat still read the charts.
 
 1. **Start everything** (Docker services, MT5, bridge, bot) and check it:
 
@@ -125,8 +125,9 @@ scripts/status.sh
    `config/strategies/<engine>.yaml` instead. A newly enabled pair needs a max spread (points) in the risk config or
    the bot refuses Approve/Auto. The dashboard **Settings** page shows the active config versions.
 
-5. **Choose the mode** on the dashboard Live page (http://127.0.0.1:8501, user `owner`) or in Telegram, and
-   switch the **AI scanner** on with `/ai on` if you want it (demo or live account: on a live account, which the bot
+5. **Choose the mode** on the dashboard Live page (http://127.0.0.1:8501, user `owner`) or in Telegram. (The **AI
+   scanner** below is retired since 2026-11-03, FR-44: `/ai on` answers that, and nothing of it trades.) Before that
+   you could switch the AI scanner on with `/ai on` (demo or live account: on a live account, which the bot
    only reaches with `ALLOW_LIVE=true`, its trades use real money; off again after every restart).
    Every hour, 2 minutes past, it reads each open market's chart (London/New York hours) and
    picks its best trade (graded strong/moderate/weak, stop 0.5-4 x ATR(H1), reward:risk >= 1.2). Its discipline
@@ -250,9 +251,8 @@ scripts/start.sh
     comes with a **Take** button: the bot re-checks it and sends it (Approve or Auto; your tap is the approval);
   - `/news [hours]` - the economic calendar for your instruments (Kampala and UTC times, affected pairs, whether
     entries pause); a warning arrives ~30 minutes before each high-impact event on an enabled instrument;
-  - `/ai on|off` - the AI scanner (demo or live account, off after every restart): hourly AI read of each open
-    market; in Auto the bot trades its idea by itself, in Approve it asks Yes/No; `/ai` shows the last scan, your
-    trade limits and the entry plans waiting for their price;
+  - `/ai` - says AI trading is retired (FR-44); `/ai off` still switches off a scanner left on by a bot that has not
+    restarted since;
   - **how often the bot trades** is yours to set on Administration → Instruments ("How often the bot trades", FR-41):
     trades per pair per day (the rule strategies and the AI each have their own count), open trades per pair and in
     total, AI ideas per scan, AI trades open at once, the grades and pairs ("By itself") the AI trades by itself, and
@@ -417,7 +417,7 @@ Done (phase B, 2026-10-30, tested on the mock adapter):
   .venv/bin/python -u -m research.run_research --symbols XAUUSD --strategies scalp_reversion --tag scalp \
       --trades-per-day 6 --data-end 2026-10-16T20:58:00+00:00 --results-out research/reports/lab_results_scalp.parquet
   ```
-- **AI scanner for clients** (owner decision 2026-10-31): a client switches it for their own account with `/ai on|off`
+- **AI scanner for clients** (owner decision 2026-10-31; retired with all AI trading on 2026-11-03, FR-44): a client switches it for their own account with `/ai on|off`
   in their chat or the Live page's AI scanner tab (off after every restart of their bot). Your hourly scan serves
   every account whose scanner is on (one AI read per pair for all): in Auto their ideas on the pairs and grades you
   let the AI trade by itself (Administration → Instruments) trade by themselves within their own limits, other

@@ -14,6 +14,7 @@ import pandas as pd
 import streamlit as st
 import yaml
 
+from bot.analysis import ai_trading
 from bot.news import IMPACT_ICON, affected_symbols, feed_text, guard_text
 from dashboard import charts, fmt, tables, ui
 from dashboard.client import Api, ApiError
@@ -22,8 +23,8 @@ MODES = ["off", "watch", "approve", "auto"]
 MODE_LABEL = {"off": "Off", "watch": "Watch", "approve": "Approve", "auto": "Auto"}
 MODE_HELP = {"off": "Nothing trades. Analysis and the calendar still work.",
              "watch": "Every closed candle is checked and paper-traded; no orders are sent.",
-             "approve": "Every signal and AI idea asks you Yes/No here and in Telegram before an order is sent.",
-             "auto": "Signals are sent within the risk limits. With the AI scanner on, its ideas trade too."}
+             "approve": "Every signal asks you Yes/No here and in Telegram before an order is sent.",
+             "auto": "Signals are sent within the risk limits."}
 
 
 def _api() -> Api:
@@ -134,8 +135,11 @@ def _status_badges(s: dict, state: dict) -> list[tuple]:
         demo = acc.get("trade_mode") == "demo"
         items.append((f"{str(acc.get('trade_mode', '?')).title()} #{acc.get('login', '?')}",
                       "blue" if demo else "orange", ":material/account_balance:"))
-    on = bool(state.get("ai_auto"))
-    items.append((f"AI scanner {'ON' if on else 'off'}", "violet" if on else "gray", ":material/psychology:"))
+    if ai_trading():
+        on = bool(state.get("ai_auto"))
+        items.append((f"AI scanner {'ON' if on else 'off'}", "violet" if on else "gray", ":material/psychology:"))
+    else:  # FR-44: the bot trades its rule strategies only
+        items.append(("AI trading retired", "gray", ":material/psychology:"))
     if state.get("scalping"):  # read-only here: switched on the Strategies page (FR-43)
         items.append((f"Scalping ON · {', '.join(state['scalping'])}", "green", ":material/bolt:"))
     if age is not None:
@@ -215,11 +219,12 @@ def live() -> None:
         per_sym, ai_sym = today.get("trades_today") or {}, today.get("ai_trades_today") or {}
         scalp_sym = today.get("scalp_trades_today") or {}
         lim = state.get("ai_limits") or {}
+        ai_part = (f"the AI scanner: up to {lim.get('max_trades_per_symbol_per_day') or 1}, " if ai_trading()
+                   else "")
         ui.kpi(c[4], "Trades today", sum(per_sym.values()) + sum(ai_sym.values()) + sum(scalp_sym.values()),
-               help=f"Rule setups and test trades: up to {lim.get('rule_trades_per_day') or 1} per pair a day; the "
-                    f"AI scanner: up to {lim.get('max_trades_per_symbol_per_day') or 1} and scalping: up to "
-                    f"{lim.get('scalp_trades_per_day') or 1} per pair a day, each counted apart "
-                    "(Administration → Instruments).")
+               help=f"Rule setups and test trades: up to {lim.get('rule_trades_per_day') or 1} per pair a day; "
+                    f"{ai_part}scalping: up to {lim.get('scalp_trades_per_day') or 1} per pair a day, each counted "
+                    "apart (Administration → Instruments).")
 
         if state.get("risk_missing"):
             st.warning("Risk limits are not set, so Approve and Auto stay disabled. " +
@@ -238,14 +243,16 @@ def live() -> None:
             st.markdown(_next_event(state))
             _last_result()
 
-        tabs = st.tabs(["Positions", "Market watch", "AI scanner", "Calendar"], key="live_tabs")
-        with tabs[0]:
+        names = ["Positions", "Market watch", *(["AI scanner"] if ai_trading() else []), "Calendar"]
+        tabs = dict(zip(names, st.tabs(names, key="live_tabs"), strict=True))
+        with tabs["Positions"]:
             _positions(state)
-        with tabs[1]:
+        with tabs["Market watch"]:
             _market_watch(api, state)
-        with tabs[2]:
-            _ai_panel(api, state, s.get("ai_scan"))
-        with tabs[3]:
+        if "AI scanner" in tabs:  # retired (FR-44): no AI tab
+            with tabs["AI scanner"]:
+                _ai_panel(api, state, s.get("ai_scan"))
+        with tabs["Calendar"]:
             _events_panel(state)
 
     status_panel()
@@ -311,7 +318,7 @@ def _market_watch(api: Api, state: dict) -> None:
                 items.append(("position open", "blue", ":material/work:"))
             if r["offered"] is False:
                 items.append(("not offered", "gray", ":material/block:"))
-            elif r["ai"]:
+            elif r["ai"] and ai_trading():
                 items.append(("AI pair", "violet", ":material/psychology:"))
             ui.badges(items)
             if admin:
@@ -334,8 +341,7 @@ def _strategy_monitor(api: Api, state: dict) -> None:
                                 "last candle": st.column_config.TextColumn(help="Kampala time of the last closed "
                                                                                  "candle the strategy checked")})
     st.caption("Each strategy checks its rules on every closed candle inside its entry hours; the decision says why "
-               "it did or did not trade. Trades per pair per day: the administrator's limit, counted apart from the "
-               "AI scanner's.")
+               "it did or did not trade. Trades per pair per day: the administrator's limit.")
 
 
 def _ai_panel(api: Api, state: dict, scan: dict | None) -> None:

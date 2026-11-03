@@ -29,7 +29,9 @@ from bot import retcodes as rc
 from bot.adapters.base import AdapterError, SymbolUnavailable
 from bot.analysis import (
     AI_MAGIC,
+    AI_RETIRED,
     AI_STRATEGY,
+    ai_trading,
     forex_open,
 )
 from bot.bus import Ack, Bus, Command, CommandType, EventType
@@ -252,7 +254,7 @@ class Engine(AnalysisMixin, AiMixin):
     def _offer_resume(self, choice: dict) -> None:
         """After a restart: offer the owner's last choice back (Telegram buttons). Nothing resumes by itself."""
         mode = choice.get("mode") if choice.get("mode") in ("watch", "approve", "auto") else None
-        ai = bool(choice.get("ai_auto")) and mode in ("approve", "auto")
+        ai = bool(choice.get("ai_auto")) and mode in ("approve", "auto") and ai_trading()  # FR-44
         if mode is None:
             return
         self.bus.publish_event(EventType.ALERT, {
@@ -961,6 +963,9 @@ class Engine(AnalysisMixin, AiMixin):
         if is_crypto(signal.symbol):  # the last stop before MT5, whatever a config or command asked
             self.repo.set_signal_status(signal.id, "blocked", NO_CRYPTO)
             return False
+        if signal.strategy == AI_STRATEGY and not ai_trading():  # FR-44: the last stop for an AI idea
+            self.repo.set_signal_status(signal.id, "blocked", AI_RETIRED)
+            return False
         out = self.orders.open(signal, volume, magic)
         if out.unknown:  # the bridge failed during order_send: the reconciler adopts the position if it exists
             self.repo.set_signal_status(signal.id, "unknown", out.message)
@@ -1092,7 +1097,8 @@ class Engine(AnalysisMixin, AiMixin):
         row = self.repo.get_signal(signal_id)
         if row is None:
             return False, "unknown signal"
-        why = self.not_offered(row.symbol, ai=row.strategy == AI_STRATEGY)
+        why = AI_RETIRED if row.strategy == AI_STRATEGY and not ai_trading() else \
+            self.not_offered(row.symbol, ai=row.strategy == AI_STRATEGY)
         if why:
             self.repo.set_signal_status(signal_id, "rejected", why)
             return False, why + "; not sent"

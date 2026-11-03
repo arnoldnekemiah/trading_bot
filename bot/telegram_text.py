@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from bot.analysis import forex_open, session_times
+from bot.analysis import AI_RETIRED, ai_trading, forex_open, session_times
 from bot.bus import Command, CommandType, EventType
 from bot.news import IMPACT_ICON, affected_symbols, format_calendar
 
@@ -28,8 +28,8 @@ HELP = ("/status - mode, equity, positions\n"
         "comes with a Take-it button (Approve/Auto only)\n"
         "/news [hours] - economic calendar for your instruments (default 48 h)\n"
         "/briefing - the morning briefing now (sessions, news, each instrument's bias, levels and setups)\n"
-        "/ai on|off - AI scanner (demo or live account): every hour it reads each open market; in Auto it trades its "
-        "best idea itself, in Approve it asks Yes/No. Off after every restart. /ai alone shows the last scan\n"
+        "/ai - AI trading is retired: the bot trades its rule strategies only (/analyze and the chat still read the "
+        "charts)\n"
         "/trade SYMBOL buy|sell [stop points] - one test trade through the bot's own pipeline (Approve: Yes/No "
         "first; Auto: sent at once; Off/Watch: refused); 1R target, closes after 30 min\n"
         "/stop - stop trading now (mode Off; open trades keep their SL/TP)\n"
@@ -311,7 +311,8 @@ def format_status(state: dict | None, heartbeat_age: float | None) -> str:
         lines.append(f"Pending approvals: {state['pending_approvals']}")
     if state.get("risk_missing"):
         lines.append("Risk settings not set: Approve/Auto disabled")
-    lines.append(f"AI scanner: {'ON' if state.get('ai_auto') else 'off'} (/ai on|off)")
+    lines.append(f"AI scanner: {'ON' if state.get('ai_auto') else 'off'} (/ai on|off)" if ai_trading() else
+                 "AI trading: retired (rule strategies only)")
     return "\n".join(lines)
 
 
@@ -332,7 +333,7 @@ def resume_buttons(resume: dict | None) -> list[tuple[str, str]] | None:
         return None
     at = int(float(resume.get("at") or 0))
     out = [(f"▶️ Resume {resume['mode'].upper()}", f"rs:{resume['mode']}:{at}")]
-    if resume.get("ai_auto"):
+    if resume.get("ai_auto") and ai_trading():
         out.append(("🤖 AI scanner on", f"rs:ai:{at}"))
     return out
 
@@ -347,6 +348,8 @@ def resume_command(data: str, actor: str, now: float) -> tuple[Command | None, s
     if age > RESUME_VALID_S:
         return None, "This resume button has expired: use /status, then /watch, /approve or /auto."
     if what == "ai":
+        if not ai_trading():
+            return None, f"{AI_RETIRED}."
         return Command(CommandType.AI_AUTO, {"enabled": True}, actor=actor, source="telegram"), ""
     if what in ("watch", "approve", "auto"):
         return Command(CommandType.SET_MODE, {"mode": what, "reason": "resumed after a restart"}, actor=actor,

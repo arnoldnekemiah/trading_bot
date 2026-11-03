@@ -21,6 +21,8 @@ from tests.api_helpers import login
 from tests.conftest import NODE_PRIVATE_KEY
 from tests.test_engine import OneShot
 
+pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
+
 PW = "client-password-1"
 
 

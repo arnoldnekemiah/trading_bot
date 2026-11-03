@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from api.access import Scope, scoped
 from api.auth import Principal, require_admin
 from api.deps import send_command
+from bot.analysis import AI_RETIRED, ai_trading
 from bot.bus import CommandType
 
 router = APIRouter()
@@ -73,5 +74,8 @@ def set_switch(body: SwitchIn, request: Request, user: Principal = Depends(requi
 @router.post("/ai-scanner")
 def set_ai_scanner(body: AiScannerIn, request: Request, sc: Scope = Depends(scoped)) -> dict:
     """AI scanner on/off (FR-36) for one account, demo or live (clients too since 2026-10-31): its bot audits every
-    change and switches it off again at every start."""
+    change and switches it off again at every start. Retired (FR-44): switching it on answers 410 and sends nothing;
+    off still reaches a bot that had it on."""
+    if body.enabled and not ai_trading():
+        raise HTTPException(410, AI_RETIRED)
     return send_command(request, sc.principal.name, CommandType.AI_AUTO, body.model_dump(), scope=sc)

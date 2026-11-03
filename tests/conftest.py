@@ -19,6 +19,15 @@ NODE_PUBLIC_KEY, NODE_PRIVATE_KEY = new_keypair()  # the test "trading node": un
 
 
 @pytest.fixture
+def ai_trading(monkeypatch) -> None:
+    """The dormant AI trading code switched back on for its own tests: the owner retired AI trading on 2026-11-03
+    (FR-44, bot.analysis.AI_TRADING = False), and tests/test_ai_retired.py checks that default."""
+    import bot.analysis
+
+    monkeypatch.setattr(bot.analysis, "AI_TRADING", True)
+
+
+@pytest.fixture
 def settings(tmp_path) -> Settings:
     return Settings(_env_file=None, mt5_bridge="mock", database_url="sqlite://", redis_url="redis://fake",
                     log_dir=tmp_path / "logs", config_dir=FIXTURE_CONFIG,

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import streamlit as st
 
+from bot.analysis import ai_trading
 from dashboard import fmt, ui
 from dashboard.admin_views import ACCOUNT_TONE
 from dashboard.views import MODE_LABEL, _api, _call
@@ -55,6 +56,12 @@ def _trading_card(api, a: dict, ceiling: float | None, offered: list[str]) -> No
                                        f"more than {ui.ADMIN}'s setting.")
             if st.button("Save risk", key=f"csave_{aid}", icon=":material/save:"):
                 _act(api.patch, f"/accounts/{aid}", {"risk_pct": None if use_default else pct}, "Risk saved.")
+        if not ai_trading():  # retired (FR-44): rule-strategy signals only
+            with c[1]:
+                st.markdown("**Pairs**")
+                st.caption("Offered to your account: " + (", ".join(offered) or "none yet") + ". The bot trades its "
+                           "rule strategies' signals on these pairs. AI trading is retired.")
+            return
         with c[1]:
             on = bool(a.get("ai_auto"))
             st.markdown("**AI scanner**")

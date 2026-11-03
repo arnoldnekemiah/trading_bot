@@ -16,6 +16,8 @@ from bot.mt5_client import ConnectionState, MT5Client
 from bot.strategies.base import Decision
 from db.repo import Repo
 
+pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
+
 
 class OneShot:
     """Emits one EURUSD signal on the first closed candle it sees."""

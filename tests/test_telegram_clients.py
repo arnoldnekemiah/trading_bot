@@ -12,6 +12,8 @@ from bot.bus import Bus, EventType
 from bot.telegram_clients import CLIENT_HELP, NOT_LINKED, client_buttons
 from db.repo import Repo
 
+pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
+
 OWNER_CHAT, ANN_CHAT, BOB_CHAT = 999, 101, 202
 
 

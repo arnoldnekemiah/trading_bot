@@ -34,7 +34,7 @@ from datetime import UTC, datetime, timedelta
 from loguru import logger
 
 from bot.ai_scanner import entries_lines, limits_text
-from bot.analysis import chart_lines, format_analysis
+from bot.analysis import AI_RETIRED, ai_trading, chart_lines, format_analysis
 from bot.bus import HEARTBEAT_KEY, OWNER_ACCOUNT, STATE_KEY, Bus, Command, CommandType
 from bot.telegram_clients import CLIENT_COMMANDS, ClientsMixin
 from bot.telegram_events import EventsMixin
@@ -371,6 +371,8 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
     async def ai_command(self, text: str, user) -> str:
         """/ai on|off: switch the AI scanner in the bot (demo or live account); /ai: status."""
         arg = (text.strip().split()[1:] or [""])[0].lower()
+        if not ai_trading() and arg != "off":  # FR-44: /ai off still switches a scanner left on before off
+            return f"{AI_RETIRED}. /analyze and the chat still read the charts."
         if arg in ("on", "off"):
             if arg == "on" and self.scanner is None:
                 return "The AI scanner needs OPENROUTER_API_KEY in .env (conversation mode)."
@@ -429,7 +431,8 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
                     chart=self.analysis_png, notify=notify,
                     command=lambda cmd: asyncio.to_thread(self.bus.send_command, cmd, 30.0),
                     late_ack=lambda cid: asyncio.to_thread(self.bus.late_ack, cid), clients=self.ai_targets)
-                self._tasks.append(asyncio.create_task(self.ai_scan(app)))
+                if ai_trading():  # retired (FR-44): no hourly scan
+                    self._tasks.append(asyncio.create_task(self.ai_scan(app)))
             await self.send(app, "Telegram alerts online. /help for commands."
                             + (" Conversation mode on: just write." if self.assistant else ""))
 
