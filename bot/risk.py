@@ -17,6 +17,26 @@ from bot.analysis import AI_STRATEGY
 from bot.config import AdaptiveRisk, RiskConfig, WeekendGuard, parse_hhmm
 from bot.domain import Signal, SymbolSpec, Tick
 
+SCALP_STRATEGIES = frozenset({"scalp_reversion"})  # their trades have their own daily count (FR-43)
+
+
+def trade_group(strategy: str) -> str:
+    """The daily-count group of a strategy's trades: "ai" (the AI scanner, FR-41), "scalp" (the scalping strategy,
+    FR-43) or "rule" (every other rule strategy and manual test trades). Each group has its own trades per pair per
+    day, so one never uses up another's turn."""
+    if strategy == AI_STRATEGY:
+        return "ai"
+    return "scalp" if strategy in SCALP_STRATEGIES else "rule"
+
+
+def split_trade_counts(counts: dict[tuple[str, str], int]) -> dict[str, dict[str, int]]:
+    """{(symbol, strategy): n} -> {group: {symbol: n}} for the groups of trade_group."""
+    out: dict[str, dict[str, int]] = {"rule": {}, "ai": {}, "scalp": {}}
+    for (sym, strategy), n in counts.items():
+        g = out[trade_group(strategy)]
+        g[sym] = g.get(sym, 0) + n
+    return out
+
 
 class Verdict(StrEnum):
     ALLOW = "allow"
@@ -58,11 +78,16 @@ class AccountState:
     open_by_symbol: dict[str, int] = field(default_factory=dict)
     trades_today: dict[str, int] = field(default_factory=dict)  # rule strategies' (and manual) trades per pair today
     ai_trades_today: dict[str, int] = field(default_factory=dict)  # the AI scanner's, counted apart (FR-41)
+    scalp_trades_today: dict[str, int] = field(default_factory=dict)  # the scalping strategy's, apart too (FR-43)
     bot_pnl_today: float | None = None  # the bot's net result today: trades closed today + floating on its positions
     bot_drawdown: float | None = None  # money below the peak of the bot's cumulative net result (incl. floating)
     bot_day_pct: float | None = None  # bot_pnl_today in % (BotResult.day_pct)
     bot_drawdown_pct: float | None = None  # the bot's drawdown in % (BotResult.drawdown_pct)
     open_positions: list[tuple[str, str]] = field(default_factory=list)  # (symbol, side) of the bot's open trades
+
+    def today_for(self, group: str) -> dict[str, int]:
+        """Trades per pair today of a trade group (trade_group): each group has its own daily count."""
+        return {"ai": self.ai_trades_today, "scalp": self.scalp_trades_today}.get(group, self.trades_today)
 
     @property
     def daily_loss_pct(self) -> float:
@@ -205,7 +230,7 @@ def entry_guards(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, 
                  news: NewsCalendar | None, trades_today: int, *, strict: bool) -> str | None:
     if signal.expires_at is not None and now >= signal.expires_at:
         return "window already closed"
-    cap = cfg.max_trades_per_day(signal.strategy == AI_STRATEGY)
+    cap = cfg.max_trades_per_day(trade_group(signal.strategy))
     if trades_today >= cap:
         return f"already traded {signal.symbol} today" + (f" ({trades_today} of max {cap})" if cap > 1 else "")
     max_spread = cfg.symbol(signal.symbol).max_spread_points
@@ -262,7 +287,7 @@ def check_entry(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, s
         return RiskDecision(Verdict.BLOCK, f"open trades {state.open_total} >= max {lim.max_open_trades_total}")
     if state.open_by_symbol.get(signal.symbol, 0) >= lim.max_open_trades_per_symbol:
         return RiskDecision(Verdict.BLOCK, f"open trades on {signal.symbol} >= max {lim.max_open_trades_per_symbol}")
-    today = state.ai_trades_today if signal.strategy == AI_STRATEGY else state.trades_today
+    today = state.today_for(trade_group(signal.strategy))
     guard = entry_guards(signal, spec, tick, cfg, now, news, today.get(signal.symbol, 0), strict=True)
     if guard:
         return RiskDecision(Verdict.BLOCK, guard)

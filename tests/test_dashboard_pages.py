@@ -398,3 +398,36 @@ def test_instruments_page_picks_the_pairs_the_ai_trades_by_itself():
     (saved,) = [b for p, b in at.session_state["api"].posted if p == "/configs/risk"]
     assert saved["data"]["ai"]["auto_symbols"] == ["EURUSD", "USDJPY", "XAUUSD"]
     assert "AI trades by itself: EURUSD, USDJPY, XAUUSD" in saved["comment"]
+
+
+
+def test_scalping_button_asks_to_confirm_and_posts_once():
+    """FR-43: the administrator's On/Off button posts only after Confirm, and a rerun never sends it again; the card
+    shows the lab's result. Client accounts have no Strategies page."""
+
+    def page() -> None:
+        import streamlit as st
+
+        from dashboard import client, views
+        from dashboard.demo import DemoApi
+
+        if "api" not in st.session_state:
+            st.session_state["api"] = DemoApi()
+        client.Api.from_session = classmethod(lambda cls: st.session_state["api"])
+        st.session_state["token"] = "demo"
+        st.session_state["role"] = "admin"
+        views.strategies()
+
+    at = AppTest.from_function(page, default_timeout=30)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    api = at.session_state["api"]
+    assert at.button(key="scalp_switch").label == "Turn scalping off"  # on in the demo
+    assert any("lab: FAILED the holdout" in m.value for m in at.markdown)
+    at.button(key="scalp_switch").click().run()
+    assert not [p for p, _ in api.posted if p == "/scalping"]  # Confirm first
+    at.button(key="scalp_confirm_yes").click().run()
+    assert [j for p, j in api.posted if p == "/scalping"] == [{"enabled": False}]
+    at.run()
+    assert len([p for p, _ in api.posted if p == "/scalping"]) == 1
+    assert "views.strategies" not in str(CLIENT_PAGES)

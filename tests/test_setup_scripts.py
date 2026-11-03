@@ -490,3 +490,26 @@ def test_the_installed_dashboard_package_carries_its_images(tmp_path):
     names = set(zipfile.ZipFile(wheel).namelist())
     for f in (ROOT / "dashboard" / "static").iterdir():
         assert f"dashboard/static/{f.name}" in names
+
+
+def test_strategy_admin_seeds_a_strategy_added_after_the_bot_last_started():
+    """A new strategy (scalping, FR-43) has no DB row until the bot starts: enabling it or applying a profile seeds it
+    from its repo YAML instead of crashing; a profile that does not name it switches it off."""
+    from bot.config import load_risk_config
+    from bot.strategy_admin import apply_profile, set_symbols
+    from tests.conftest import FIXTURE_CONFIG
+
+    repo = Repo("sqlite://")
+    repo.create_all()
+    risk = load_risk_config(FIXTURE_CONFIG).model_dump()
+    risk["symbols"] = {"XAUUSD": {"max_spread_points": 300}, "GBPUSD": {"max_spread_points": 18}}
+    repo.seed_config("risk", risk)
+    assert repo.active_config("scalp_reversion") is None
+    version, _ = set_symbols(repo, "scalp_reversion", ["XAUUSD"], config_dir=FIXTURE_CONFIG, source="test")
+    assert repo.active_config("scalp_reversion") == (version, repo.active_config("scalp_reversion")[1])
+    assert repo.active_config("scalp_reversion")[1]["symbols"] == ["XAUUSD"] and version == 2  # 1 = the seed
+    fresh = Repo("sqlite://")
+    fresh.create_all()
+    fresh.seed_config("risk", risk)
+    apply_profile(fresh, PROFILE, config_dir=FIXTURE_CONFIG)
+    assert fresh.active_config("scalp_reversion")[1]["symbols"] == []

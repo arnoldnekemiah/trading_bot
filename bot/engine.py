@@ -57,6 +57,7 @@ from bot.paper import PaperTracker
 from bot.reconciler import Reconciler
 from bot.reporting.charts import chart_from_bars
 from bot.risk import (
+    SCALP_STRATEGIES,
     AccountState,
     BotResult,
     NewsCalendar,
@@ -65,7 +66,9 @@ from bot.risk import (
     bot_result,
     check_entry,
     entry_guards,
+    split_trade_counts,
     spread_points,
+    trade_group,
     weekend_blocked,
 )
 from bot.strategies import STRATEGIES, MarketData, Strategy
@@ -609,12 +612,13 @@ class Engine(AnalysisMixin, AiMixin):
             by_sym[p.symbol] = by_sym.get(p.symbol, 0) + 1
         start = datetime(now.year, now.month, now.day, tzinfo=UTC)
         syms = set(self.enabled_symbols()) | ({extra_symbol} if extra_symbol else set())
-        rules, ai = self.repo.count_trades_split(start, AI_STRATEGY, ("live",))
-        today = {**{s: 0 for s in syms}, **rules}  # every pair traded today, enabled or not (AI-only pairs)
+        counts = split_trade_counts(self.repo.count_trades_by_strategy(start, ("live",)))
+        today = {**{s: 0 for s in syms}, **counts["rule"]}  # every pair traded today, enabled or not (AI-only pairs)
         bot = self.bot_pnl(now, positions)
         return AccountState(equity=acc.equity, day_start_equity=self._day_start_equity or acc.equity,
                             peak_equity=self._peak_equity or acc.equity, open_total=len(positions),
-                            open_by_symbol=by_sym, trades_today=today, ai_trades_today=ai,
+                            open_by_symbol=by_sym, trades_today=today, ai_trades_today=counts["ai"],
+                            scalp_trades_today=counts["scalp"],
                             bot_pnl_today=bot.pnl_today,
                             bot_drawdown=bot.drawdown, bot_day_pct=bot.day_pct, bot_drawdown_pct=bot.drawdown_pct,
                             open_positions=[(p.symbol, p.side.value) for p in positions])
@@ -828,9 +832,9 @@ class Engine(AnalysisMixin, AiMixin):
 
         if mode is Mode.WATCH:
             start = datetime(now.year, now.month, now.day, tzinfo=UTC)
+            papered = split_trade_counts(self.repo.count_trades_by_strategy(start, ("paper",)))
             guard = entry_guards(signal, spec, tick, self.risk_cfg, now, self.news,
-                                 self.repo.count_trades_since(signal.symbol, start, ("paper",), AI_STRATEGY),
-                                 strict=False)
+                                 papered[trade_group(signal.strategy)].get(signal.symbol, 0), strict=False)
             if guard:
                 logger.info("signal {} {} {} {} not papered: {}", signal.id, signal.strategy, signal.symbol,
                             signal.side.value, guard)
@@ -1296,8 +1300,11 @@ class Engine(AnalysisMixin, AiMixin):
                        "watchlist": self._watchlist(), "ai_auto": self.ai_auto,
                        "ai_limits": {**self.risk_cfg.ai.model_dump(),
                                      "rule_trades_per_day": self.risk_cfg.max_trades_per_symbol_per_day,
+                                     "scalp_trades_per_day": self.risk_cfg.scalp_trades_per_symbol_per_day,
                                      "max_open_per_symbol": self.risk_cfg.limits.max_open_trades_per_symbol},
                        "ai_entries": self.entries_state(),
+                       "scalping": [s for name, c in self.strat_cfgs.items() if name in SCALP_STRATEGIES
+                                    for s in c.symbols if self.bus.is_enabled(name, s)],
                        "instruments": {"offered": sorted(self.offered) if self.offered is not None else None,
                                        "ai": sorted(self.ai_symbols) if self.ai_symbols is not None else None}}
         if self.client.connected and self.client.account is not None:
@@ -1323,7 +1330,7 @@ class Engine(AnalysisMixin, AiMixin):
                               "bot_drawdown": st.bot_drawdown,
                               "daily_loss_pct": round(st.daily_loss_pct, 3), "drawdown_pct": round(st.drawdown_pct, 3),
                               "peak_equity": st.peak_equity, "trades_today": st.trades_today,
-                              "ai_trades_today": st.ai_trades_today},
+                              "ai_trades_today": st.ai_trades_today, "scalp_trades_today": st.scalp_trades_today},
                     "risk_budget": {"daily_loss_used": (round(st.daily_loss_pct / lim.max_daily_loss_pct, 3)
                                                         if lim.max_daily_loss_pct else None),
                                     "drawdown_used": (round(st.drawdown_pct / lim.max_drawdown_pct, 3)

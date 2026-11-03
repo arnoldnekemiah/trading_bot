@@ -27,8 +27,10 @@ from research.run_research import (
     sl,
     spread_cap,
     spread_note,
+    tag_name,
     trading_window,
     write_configs,
+    write_lab_result,
 )
 from tests.conftest import FIXTURE_CONFIG
 
@@ -237,7 +239,7 @@ def test_empty_portfolio_pieces_handle_no_trades():
 
 
 @pytest.mark.parametrize("name", ["order_block", "supply_demand", "session_breakout", "quiet_range",
-                                  "volume_profile"])
+                                  "volume_profile", "scalp_reversion"])
 def test_timeframes_match_the_shipped_configs(name):
     assert load_strategy_config(name, FIXTURE_CONFIG).timeframe == TIMEFRAMES[name]
 
@@ -248,6 +250,7 @@ def test_grid_sizes():
     assert len(combos("volume_profile")) == 192
     assert {tuple(p["setups"]) for p in combos("volume_profile")} >= {("va_reversal",), ("breakout",)}
     assert len(combos("quiet_range", [[{"window_start_utc": "22:00"}, {"window_start_utc": "03:00"}]])) == 32
+    assert len(combos("scalp_reversion")) == 64
     assert any(p.get("tz") == "Europe/London" for p in combos("session_breakout"))
     assert any("exit.min_stop_atr" not in p for p in combos("order_block"))  # today's behaviour stays in the grid
 
@@ -270,3 +273,40 @@ def test_lab_data_cut_keeps_bars_up_to_the_end_time():
     df = pd.DataFrame({"close": range(6)}, index=idx)
     assert cut(df, None) is df
     assert list(cut(df, "2026-10-15T22:00:00+00:00")["close"]) == [0, 1, 2]
+
+
+# --------------------------------------------------------------------------- tagged runs (scalping, FR-43)
+
+
+def test_a_tagged_run_counts_its_own_holdout_looks(tmp_path):
+    path = tmp_path / "holdout_looks.json"
+    bump_holdout_looks(path, DH, fresh=True)
+    assert bump_holdout_looks(path, DH, fresh=True, tag="scalp") == (1, {"2025-10-19": 1})
+    assert json.loads(path.read_text()) == {"2025-10-19": 1, "2025-10-19:scalp": 1}
+    assert tag_name("scalp") == "scalp"
+    with pytest.raises(Exception, match="lower-case"):
+        tag_name("../Scalp")
+
+
+def test_trades_per_day_is_a_research_assumption(risk_cfg_complete):
+    same = research_risk_config(risk_cfg_complete, 0.5, ["XAUUSD"])
+    assert (same.max_trades_per_symbol_per_day, same.scalp_trades_per_symbol_per_day) == (1, 1)
+    six = research_risk_config(risk_cfg_complete, 0.5, ["XAUUSD"], 6)
+    assert (six.max_trades_per_day("rule"), six.max_trades_per_day("scalp"), six.max_trades_per_day("ai")) == (6, 6, 1)
+
+
+def test_the_tagged_lab_result_feeds_the_dashboard(tmp_path):
+    from api.routes.configs import scalp_lab
+
+    rows = [{"strategy": "scalp_reversion", "symbol": "XAUUSD", "params": '{"bb_std": 2.5, "exit.rr": 0.8}',
+             "wf_oos": {"trades": 900, "win_rate": 0.52, "pf_r": 1.08, "avg_r": 0.03, "sum_r": 27.0},
+             "holdout": {"trades": 312, "win_rate": 0.47, "pf_r": 0.9, "avg_r": -0.04, "sum_r": -12.5}}]
+    path = write_lab_result(tmp_path / "lab" / "scalp.json", rows, {"pf >= 1.3": False}, False,
+                            DH + timedelta(days=364), DH, "docs/research-report-scalp.md")
+    data = json.loads(path.read_text())
+    (r,) = data["results"]
+    assert r["verdict"] == "FAILED the holdout" and r["params"] == {"bb_std": 2.5, "exit.rr": 0.8}
+    assert r["trades_per_week"] == 6.0 and data["meets_criteria"] is False and data["criteria"] == {"pf >= 1.3": False}
+    shown = scalp_lab(tmp_path)
+    assert shown["verdict"] == "FAILED the holdout" and shown["report"] == "docs/research-report-scalp.md"
+    assert scalp_lab(tmp_path / "nowhere") is None

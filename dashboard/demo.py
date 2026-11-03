@@ -16,7 +16,7 @@ from bot.config import load_risk_config, load_strategy_config, validate_config
 FIXED_NOW = datetime(2026, 10, 28, 13, 5, tzinfo=UTC)
 ENABLED = {"order_block": ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD"],
            "session_breakout": ["EURUSD", "USDJPY", "XAUUSD"], "supply_demand": ["USDJPY", "XAUUSD"],
-           "volume_profile": ["EURUSD", "GBPUSD", "XAUUSD"], "quiet_range": []}
+           "volume_profile": ["EURUSD", "GBPUSD", "XAUUSD"], "quiet_range": [], "scalp_reversion": ["XAUUSD"]}
 CAPS = {"XAUUSD": 300.0, "EURUSD": 15.0, "GBPUSD": 18.0, "USDJPY": 17.0}
 
 
@@ -86,6 +86,7 @@ def demo_state(now: datetime = FIXED_NOW, ai_auto: bool = True) -> dict:
                                  "signal": False},
         "volume_profile:GBPUSD": {"candle_utc": "2026-10-28 12:45", "reason": "VAL broken: waiting for the pullback "
                                   "and a new low", "signal": False},
+        "scalp_reversion:XAUUSD": {"candle_utc": "2026-10-28 12:55", "reason": "no band extreme", "signal": False},
     }
     return {
         "ts": time.time(), "mode": "auto", "connected": True, "bridge": "mt5linux", "ai_auto": ai_auto,
@@ -93,7 +94,8 @@ def demo_state(now: datetime = FIXED_NOW, ai_auto: bool = True) -> dict:
                     "equity": 10_441.20, "margin_free": 10_110.0, "trade_mode": "demo", "leverage": 200},
         "today": {"day_start_equity": 10_361.26, "pnl": 79.94, "pnl_pct": 0.77, "account_change": 79.94,
                   "bot_drawdown": 0.0, "daily_loss_pct": 0.0, "drawdown_pct": 0.0,
-                  "trades_today": {"USDJPY": 1, "GBPUSD": 1, "XAUUSD": 0, "EURUSD": 0}},
+                  "trades_today": {"USDJPY": 1, "GBPUSD": 1, "XAUUSD": 0, "EURUSD": 0},
+                  "scalp_trades_today": {"XAUUSD": 2}},
         "risk_budget": {"daily_loss_used": 0.12, "drawdown_used": 0.04, "open_trades": 1, "max_open_trades": 4},
         "positions": [{"ticket": 9005, "symbol": "GBPUSD", "side": "buy", "volume": 0.05, "price_open": 1.32871,
                        "price_current": 1.32905, "sl": 1.32790, "tp": 1.32993, "profit": 3.54, "ours": True,
@@ -104,11 +106,13 @@ def demo_state(now: datetime = FIXED_NOW, ai_auto: bool = True) -> dict:
                    "USDJPY": {"bid": 157.877, "ask": 157.896, "spread_pts": 19.0}},
         "decisions": decisions, "enabled_symbols": sorted({s for v in ENABLED.values() for s in v}),
         "watchlist": ["XAUUSD", "EURUSD", "GBPUSD", "USDJPY"],
-        "instruments": {"offered": None, "ai": None}, "calendar": cal,
+        "instruments": {"offered": None, "ai": None}, "calendar": cal, "scalping": ["XAUUSD"],
+        "ai_limits": {"scalp_trades_per_day": 10},
         "news_guard": {"enabled": True, "feed": True, "minutes_before": 30, "minutes_after": 30, "impact": ["high"]},
         "switches": {"quiet_range": False, "volume_profile:EURUSD": False}, "risk_missing": [],
         "server_time": _iso(now), "broker_offset_s": 0, "connection_grace_s": 60, "connection_lost_for_s": None,
-        "configs": {"order_block": 9, "session_breakout": 4, "supply_demand": 5, "volume_profile": 3, "risk": 10},
+        "configs": {"order_block": 9, "session_breakout": 4, "supply_demand": 5, "volume_profile": 3,
+                    "scalp_reversion": 2, "risk": 10},
         "pending_approvals": 1,
     }
 
@@ -123,6 +127,8 @@ def demo_stats() -> dict:
             "avg_spread_points": 12.0, "avg_slippage_points": 2.0,
             "by_symbol": {"XAUUSD": g(2, 2, 143.7, 1.51), "EURUSD": g(1, 0, -38.1, -1.0),
                           "USDJPY": g(1, 1, 76.4, 2.0)},
+            "by_strategy": {"session_breakout": g(2, 2, 169.2, 2.0), "order_block": g(1, 0, -38.1, -1.0),
+                            "ai_chart": g(1, 1, 50.9, 1.02)},
             "by_session": {"London": g(3, 2, 131.1, 1.0), "New York": g(1, 1, 50.9, 1.02)},
             "by_weekday": {"Tue": g(3, 2, 105.6, 0.67), "Wed": g(1, 1, 76.4, 2.0)},
             "by_year": {"2026": g(4, 3, 182.0, 1.0)}}
@@ -175,10 +181,27 @@ def demo_instruments(offered: list[str] | None = None) -> dict:
                   ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "XAGUSD")}  # silver: watched, no cap yet
     risk = load_risk_config(FIXTURE_CONFIG)
     return {"version": 2, "risk_version": 10, "offered": offered, "ai": risk.ai.model_dump(),
-            "rule_trades_per_day": risk.max_trades_per_symbol_per_day, "limits": risk.limits.model_dump(),
+            "rule_trades_per_day": risk.max_trades_per_symbol_per_day,
+            "scalp_trades_per_day": risk.scalp_trades_per_symbol_per_day, "limits": risk.limits.model_dump(),
             "instruments": [{"symbol": s, "watched": True, "max_spread_points": CAPS.get(s),
                              "strategies": strategies[s], "ai_auto": s in ("XAUUSD", "USDJPY"),
                              "offered": s in offered} for s in strategies]}
+
+
+def demo_scalping(enabled: bool = True) -> dict:
+    """GET /scalping (FR-43): scalping on Gold with a lab result, or switched off with none."""
+    lab = {"strategy": "scalp_reversion", "symbol": "XAUUSD", "verdict": "FAILED the holdout", "oos_trades": 1840,
+           "oos_win_rate": 0.49, "oos_pf_r": 1.04, "oos_avg_r": 0.02, "oos_sum_r": 36.8, "holdout_trades": 1310,
+           "holdout_sum_r": -21.5, "trades_per_week": 25.2, "data_end": "2026-10-16T20:58:00+00:00",
+           "report": "docs/research-report-scalp.md"} if enabled else None
+    return {"strategy": "scalp_reversion", "symbol": "XAUUSD", "enabled": enabled, "version": 2 if enabled else 1,
+            "switch": True, "timeframe": "M5",
+            "params": {"confirm": "reentry", "tp": "rr", "rr": 1.0, "bb_period": 20, "bb_std": 2.0,
+                       "max_hold_minutes": 90, "max_spread_stop_frac": 0.25, "trend_filter": "none",
+                       "session": "07:00-17:00 UTC"},
+            "today": 2 if enabled else 0, "per_day": 10,
+            "decision": {"candle_utc": "2026-10-28 12:55", "reason": "no band extreme", "signal": False}
+            if enabled else None, "lab": lab}
 
 
 def demo_users(now: datetime = FIXED_NOW) -> list[dict]:
@@ -254,6 +277,8 @@ class DemoApi:
                                     "EURUSD": "no trade: price mid-range, no level within reach",
                                     "GBPUSD": "skipped: a bot position is open on it",
                                     "USDJPY": "skipped: already traded today (one trade per instrument per day)"}}}
+        if path == "/scalping":
+            return demo_scalping(enabled=not self.empty)
         if path == "/approvals":
             if self.empty:
                 return []
@@ -347,6 +372,8 @@ class DemoApi:
             return {**demo_users(self.now)[2], "email": email, "invite_url": "https://bot.example.com/?invite=i_demo"}
         if path.startswith("/configs/"):  # a saved config: the next version
             return {"name": path.split("/")[2], "version": 11, "reload": None}
+        if path == "/scalping":
+            return {**demo_scalping(enabled=bool((json or {}).get("enabled"))), "version": 3, "reload": None}
         if path == "/me/telegram-code":
             return {"code": "t_demo123", "expires_at": _iso(self.now + timedelta(minutes=30)), "bot": "neketrader_bot",
                     "link": "https://t.me/neketrader_bot?start=t_demo123", "qr_svg": DEMO_QR}

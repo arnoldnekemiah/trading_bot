@@ -31,7 +31,7 @@ RESULTS = [REPORTS / "lab_results.parquet", REPORTS / "lab_results_vp.parquet", 
 SUMMARY = REPORTS / "lab_summary.csv"
 OUT_DIR = ROOT / "config" / "profiles"
 MIN_PER_WEEK = 0.5
-EXCLUDE = ("quiet_range",)  # lost in every test: never in a profile
+EXCLUDE = ("quiet_range", "scalp_reversion")  # lost in every test / switched on by the owner only (FR-43)
 PATIENT_PICKS = [("session_breakout", "XAUUSD"), ("order_block", "XAUUSD"), ("order_block", "GBPUSD"),
                  ("volume_profile", "USDJPY"), ("volume_profile", "EURUSD"), ("supply_demand", "BTCUSD")]
 

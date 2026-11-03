@@ -226,6 +226,9 @@ class RiskConfig(BaseModel):
     # Trades per pair per UTC day of the rule strategies (and manual test trades); the AI scanner has its own count,
     # ai.max_trades_per_symbol_per_day, so one never uses up the other's turn (owner decision 2026-11-01).
     max_trades_per_symbol_per_day: int = Field(1, ge=1, le=20)
+    # Trades per pair per UTC day of the scalping strategy (scalp_reversion), its own count apart from the other
+    # rule strategies and the AI (owner decision 2026-11-02, FR-43); the owner sets it on Administration -> Instruments.
+    scalp_trades_per_symbol_per_day: int = Field(1, ge=1, le=50)
     ai: AiLimits = AiLimits()
     news: NewsGuard = NewsGuard()
     weekend: WeekendGuard = WeekendGuard()
@@ -253,9 +256,14 @@ class RiskConfig(BaseModel):
     def symbol(self, base: str) -> SymbolRisk:
         return self.symbols.get(base, SymbolRisk())
 
-    def max_trades_per_day(self, ai: bool) -> int:
-        """Trades per pair per UTC day: the AI scanner's own count, or the rule strategies' (and manual trades')."""
-        return self.ai.max_trades_per_symbol_per_day if ai else self.max_trades_per_symbol_per_day
+    def max_trades_per_day(self, group: str) -> int:
+        """Trades per pair per UTC day of a trade group (bot.risk.trade_group): the AI scanner's own count, the
+        scalping strategy's own count, or the rule strategies' (and manual trades')."""
+        if group == "ai":
+            return self.ai.max_trades_per_symbol_per_day
+        if group == "scalp":
+            return self.scalp_trades_per_symbol_per_day
+        return self.max_trades_per_symbol_per_day
 
     def missing(self, symbols: list[str]) -> list[str]:
         """Settings the owner still has to fill before orders can be placed."""
@@ -448,6 +456,30 @@ class SessionBreakoutParams(BaseModel):
         return self
 
 
+class ScalpParams(BaseModel):
+    """Scalping (FR-43): fade a Bollinger-band extreme on a short timeframe for a small target and a short hold.
+    `confirm`: "close" enters on the close beyond the band, "reentry" only when the bar after one closes back
+    inside it. SL beyond the signal bar's extreme + exit.sl_buffer_atr x ATR; TP at exit.rr x risk ("rr") or the
+    middle band ("mid", skipped when nearer than min_target_r R); time exit after exit.max_hold_minutes. No entry
+    when the spread is more than max_spread_stop_frac of the stop (the cost of a small target)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    atr_period: int = Field(14, ge=2)
+    bb_period: int = Field(20, ge=5)
+    bb_std: float = Field(2.0, gt=0)
+    confirm: Literal["close", "reentry"] = "reentry"
+    tp: Literal["rr", "mid"] = "rr"
+    min_target_r: float = Field(0.5, gt=0)
+    max_spread_stop_frac: float = Field(0.25, gt=0, le=1)
+    trend_filter: Literal["none", "ema"] = "none"
+    ema_period: int = Field(200, ge=5)
+    htf_trend: HtfTrend = "none"
+    session: SessionWindow = SessionWindow()
+    exit: TradeExit = TradeExit(rr=1.0, sl_buffer_atr=0.2, min_stop_atr=0.3, max_stop_atr=2.0, max_hold_minutes=90)
+    management: Management = Management()
+
+
 VP_SETUPS = ("breakout", "va_reversal", "poc_bounce")
 
 
@@ -507,12 +539,13 @@ PARAMS_BY_STRATEGY: dict[str, type[BaseModel]] = {
     "supply_demand": ZoneParams,
     "session_breakout": SessionBreakoutParams,
     "volume_profile": VolumeProfileParams,
+    "scalp_reversion": ScalpParams,
 }
 
 
 def uses_trade_exit(strategy: str) -> bool:
     """Engines whose exits are a TradeExit (`exit.rollover_utc` must follow the risk config's rollover)."""
-    return PARAMS_BY_STRATEGY.get(strategy) in (ZoneParams, VolumeProfileParams)
+    return PARAMS_BY_STRATEGY.get(strategy) in (ZoneParams, VolumeProfileParams, ScalpParams)
 
 
 class StrategyConfig(BaseModel):

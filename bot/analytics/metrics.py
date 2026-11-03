@@ -114,6 +114,8 @@ def summarize(trades: pd.DataFrame, starting_equity: float | None = None) -> dic
                 for k, g in t.groupby(key)}
 
     out["by_symbol"] = by(t["symbol"])
+    if "strategy" in t:  # rule strategies, scalping, the AI and manual trades apart (FR-43)
+        out["by_strategy"] = by(t["strategy"])
     out["by_session"] = by(t["open_time"].dt.hour.map(session_of))
     out["by_weekday"] = by(t["open_time"].dt.weekday.map(lambda d: WEEKDAYS[d]))
     out["by_year"] = by(t["open_time"].dt.year)

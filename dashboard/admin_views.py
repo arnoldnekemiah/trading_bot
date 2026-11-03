@@ -446,8 +446,8 @@ def _trade_frequency(api, t: dict) -> None:
 
         st.caption("More trades also put more at risk at the same time: each trade risks the risk per trade "
                    f"({pct('risk_per_trade_pct')}), and only the daily loss limit ({pct('max_daily_loss_pct')}) and "
-                   f"the drawdown limit ({pct('max_drawdown_pct')}) stop a losing run. The AI and the rule "
-                   "strategies each count their own trades per pair per day.")
+                   f"the drawdown limit ({pct('max_drawdown_pct')}) stop a losing run. The rule strategies, the AI "
+                   "and scalping each count their own trades per pair per day.")
         c = st.columns(3)
         rules_day = _int_field(c[0], "Rule strategies: trades per pair per day", t.get("rule_trades_per_day"),
                                "Rule strategies and manual test trades", "tf_rules_day")
@@ -463,7 +463,9 @@ def _trade_frequency(api, t: dict) -> None:
                              hi=10)
         ai_open = _int_field(c[2], "AI: trades open or waiting at once", ai.get("max_open"),
                              "A waiting entry plan holds one too", "tf_ai_open")
-        c = st.columns(2)
+        c = st.columns(3)
+        scalp_day = _int_field(c[2], "Scalping: trades per pair per day", t.get("scalp_trades_per_day"),
+                               "Scalping on Gold's own count (Strategies → Scalping on Gold)", "tf_scalp_day", hi=50)
         grades = c[0].multiselect("AI: grades it trades by itself", GRADES, default=ai.get("auto_grades") or [],
                                   key="tf_grades", help="Other grades ask Yes/No (entry plans: paper)")
         sessions = c[1].multiselect("AI: scan sessions", SESSIONS, default=ai.get("sessions") or [],
@@ -475,7 +477,8 @@ def _trade_frequency(api, t: dict) -> None:
                     limits[k] = v
             new_ai = {**ai, "max_trades_per_symbol_per_day": ai_day, "max_per_scan": ai_scan, "max_open": ai_open,
                       "auto_grades": grades, "sessions": sessions}
-            _save_risk(api, {"max_trades_per_symbol_per_day": rules_day, "limits": limits, "ai": new_ai},
+            _save_risk(api, {"max_trades_per_symbol_per_day": rules_day, "scalp_trades_per_symbol_per_day": scalp_day,
+                             "limits": limits, "ai": new_ai},
                        "trade limits from Administration → Instruments", "Trade limits saved.")
 
 

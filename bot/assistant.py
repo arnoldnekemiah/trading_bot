@@ -50,6 +50,8 @@ STRATEGY_INFO = {
     "volume_profile": "previous-session volume profile: value-area breakout with a retest, POC bounce, value-area "
                       "reversal (M15)",
     "quiet_range": "quiet-hours range fade (M5)",
+    "scalp_reversion": "scalping on Gold: fade of a Bollinger-band extreme for a small target, closes within about "
+                       "90 minutes (M5); its own trades per day; switched on by the owner (Strategies page)",
 }
 
 

@@ -66,10 +66,19 @@ GRIDS: dict[str, list[list[dict]]] = {
         [{"vol_filter.max_percentile": 80}],
         [{}, {"entry.max_edge_overshoot_atr": 0.5}],
     ],
+    # scalp_reversion (FR-43): how wide the band, whether to wait for the close back inside, how small the target,
+    # whether the EMA trend must agree, and the busiest hours only (London + New York) or New York alone
+    "scalp_reversion": [
+        [{"bb_std": 2.0}, {"bb_std": 2.5}],
+        [{"confirm": "close"}, {"confirm": "reentry"}],
+        [{"tp": "rr", "exit.rr": 0.8}, {"tp": "rr", "exit.rr": 1.0}, {"tp": "rr", "exit.rr": 1.5}, {"tp": "mid"}],
+        [{"trend_filter": "none"}, {"trend_filter": "ema"}],
+        [SESSIONS["london+ny"], SESSIONS["ny"]],
+    ],
 }
 
 TIMEFRAMES = {"order_block": "M15", "supply_demand": "M15", "session_breakout": "M15", "quiet_range": "M5",
-              "volume_profile": "M15"}
+              "volume_profile": "M15", "scalp_reversion": "M5"}
 
 
 def combos(strategy: str, extra: list[list[dict]] | None = None) -> list[dict]:

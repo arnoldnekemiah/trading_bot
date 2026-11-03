@@ -28,7 +28,7 @@ from bot.engine import Engine
 from bot.indicators import atr
 from bot.market import closed_bars
 from bot.mt5_client import MT5Client
-from bot.risk import AccountState, check_entry
+from bot.risk import AccountState, check_entry, split_trade_counts, trade_group
 from tests import test_engine
 from tests.test_ai_scanner import GOOD, LLM, NOW, analysis, state
 from tests.test_engine import OneShot, cmd
@@ -93,7 +93,48 @@ def test_the_day_counts_come_apart_from_one_query(env):
         env.repo.open_trade(kind="live", signal_id=None, strategy=strategy, config_version=1, symbol=sym, side="buy",
                             magic=1, position_ticket=None, volume=0.1, open_time=day + timedelta(hours=1),
                             open_price=1.1, sl=1.09, tp=1.12, initial_sl=1.09)
-    assert env.repo.count_trades_split(day, AI_STRATEGY) == ({"GBPUSD": 1}, {"GBPUSD": 1, "EURUSD": 1})
+    counts = split_trade_counts(env.repo.count_trades_by_strategy(day))
+    assert counts == {"rule": {"GBPUSD": 1}, "ai": {"GBPUSD": 1, "EURUSD": 1}, "scalp": {}}
+
+
+# --------------------------------------------------------------------------- scalping's own count (FR-43)
+
+
+def test_scalping_has_its_own_daily_count(client, risk_cfg_complete):
+    spec, now = client.spec("EURUSD"), datetime(2026, 10, 14, 10, 0, tzinfo=UTC)
+    tick = Tick("EURUSD", now, 1.1000, 1.1001)
+    assert (trade_group("scalp_reversion"), trade_group(AI_STRATEGY), trade_group("order_block"),
+            trade_group("manual")) == ("scalp", "ai", "rule", "rule")
+    st = AccountState(equity=10_000, day_start_equity=10_000, peak_equity=10_000, trades_today={"EURUSD": 1},
+                      scalp_trades_today={})
+    assert check_entry(_sig("scalp_reversion"), spec, tick, risk_cfg_complete, st, now).allowed  # rules' turn used
+    st = replace(st, trades_today={}, scalp_trades_today={"EURUSD": 1})
+    assert check_entry(_sig("order_block"), spec, tick, risk_cfg_complete, st, now).allowed  # a scalp: not theirs
+    blocked = check_entry(_sig("scalp_reversion"), spec, tick, risk_cfg_complete, st, now)
+    assert not blocked.allowed and "already traded EURUSD today" in blocked.reason
+    more = risk_cfg_complete.model_copy(update={"scalp_trades_per_symbol_per_day": 10})
+    assert check_entry(_sig("scalp_reversion"), spec, tick, more, replace(st, scalp_trades_today={"EURUSD": 9}),
+                       now).allowed
+    ten = check_entry(_sig("scalp_reversion"), spec, tick, more, replace(st, scalp_trades_today={"EURUSD": 10}), now)
+    assert not ten.allowed and "(10 of max 10)" in ten.reason
+
+
+def test_scalping_limit_is_owner_set_and_old_versions_keep_one():
+    assert RiskConfig.model_validate({"limits": {}}).scalp_trades_per_symbol_per_day == 1
+    cfg = RiskConfig.model_validate({"limits": {}, "scalp_trades_per_symbol_per_day": 12})
+    assert (cfg.max_trades_per_day("scalp"), cfg.max_trades_per_day("rule"), cfg.max_trades_per_day("ai")) == (12, 1, 1)
+    with pytest.raises(ValidationError):
+        RiskConfig.model_validate({"limits": {}, "scalp_trades_per_symbol_per_day": 0})
+
+
+def test_scalps_are_counted_apart_from_the_day_counts(env):
+    day = datetime(2026, 1, 1, tzinfo=UTC)
+    for strategy in ("scalp_reversion", "scalp_reversion", "order_block"):
+        env.repo.open_trade(kind="live", signal_id=None, strategy=strategy, config_version=1, symbol="XAUUSD",
+                            side="buy", magic=1, position_ticket=None, volume=0.01, open_time=day + timedelta(hours=1),
+                            open_price=4000.0, sl=3995.0, tp=4005.0, initial_sl=3995.0)
+    assert split_trade_counts(env.repo.count_trades_by_strategy(day)) == {"rule": {"XAUUSD": 1}, "ai": {},
+                                                                          "scalp": {"XAUUSD": 2}}
 
 
 def test_an_ai_trade_no_longer_blocks_a_rule_signal_on_the_same_pair(env, risk_cfg_complete):

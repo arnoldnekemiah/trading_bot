@@ -31,7 +31,7 @@ from bot.config import RiskConfig, StrategyConfig
 from bot.domain import Side, Signal, SymbolSpec, Tick, Timeframe
 from bot.fills import exit_label, managed_sl, r_multiple, resolve_bar_exit
 from bot.indicators import atr
-from bot.risk import AccountState, NewsCalendar, Verdict, check_entry, spread_points
+from bot.risk import AccountState, NewsCalendar, Verdict, check_entry, spread_points, trade_group
 from bot.strategies.base import MarketData, Strategy
 from research.backtest.costs import CostModel
 
@@ -68,6 +68,7 @@ class BacktestResult:
 
 TRADE_COLUMNS = ["symbol", "side", "open_time", "close_time", "open_price", "close_price", "sl", "tp", "volume",
                  "profit", "commission", "swap", "r_multiple", "close_reason", "spread_at_entry", "signal_reason"]
+GROUP_FIELD = {"rule": "trades_today", "scalp": "scalp_trades_today", "ai": "ai_trades_today"}  # AccountState
 EXCURSION_COLUMNS = ["mfe_r", "mae_r"]  # best / worst point each trade reached, in R (not in the lab cache)
 
 
@@ -190,6 +191,8 @@ class Backtester:
         realized = peak = self.starting_equity
         day, day_start = None, realized
         trades_today: Counter = Counter()
+        group = trade_group(self.strategy.name)  # one strategy per run: its own daily count (rule / scalp)
+        day_cap = self.risk.max_trades_per_day(group)
         open_: dict[str, _Open] = {}
         exits: list[tuple[datetime, int, str]] = []  # heap of (exit_time, seq, symbol)
         seq = 0
@@ -224,7 +227,7 @@ class Backtester:
                 trades_today.clear()
             if halted or sym in open_:
                 continue
-            if trades_today[sym] >= self.risk.max_trades_per_symbol_per_day:  # the guard would block it: skip
+            if trades_today[sym] >= day_cap:  # the guard would block it: skip
                 result.blocks[f"already traded {sym} today"] += 1
                 continue
             sd, spec = data[sym], self.specs[sym]
@@ -241,7 +244,7 @@ class Backtester:
                 continue
             state = AccountState(equity=realized, day_start_equity=day_start, peak_equity=peak,
                                  open_total=len(open_), open_by_symbol={s: 1 for s in open_},
-                                 trades_today=dict(trades_today))
+                                 **{GROUP_FIELD[group]: dict(trades_today)})
             risk = check_entry(decision.signal, spec, tick, self.risk, state, close_t, self.news)
             if risk.verdict is Verdict.FORCE_OFF:
                 result.forced_off.append((close_t, risk.reason))
@@ -268,11 +271,16 @@ class Backtester:
         return result
 
 
-def research_risk_config(cfg: RiskConfig, risk_pct: float, symbols: list[str]) -> RiskConfig:
+def research_risk_config(cfg: RiskConfig, risk_pct: float, symbols: list[str],
+                         trades_per_day: int | None = None) -> RiskConfig:
     """Research variant of the owner's risk config for parameter searches: sizing at `risk_pct`, account limits
     that never bind (daily loss, drawdown, open-trade caps) and no spread cap, so every combination is judged on
-    its full trade history. Owner limits are applied only in the final portfolio check. Never used live."""
+    its full trade history. Owner limits are applied only in the final portfolio check. Never used live.
+    `trades_per_day` (a research assumption, e.g. for scalping) sets the rule and scalp trades per pair per day;
+    None keeps the risk config's."""
     data = cfg.model_dump()
+    if trades_per_day is not None:
+        data["max_trades_per_symbol_per_day"] = data["scalp_trades_per_symbol_per_day"] = trades_per_day
     for sym in symbols:
         data["symbols"].setdefault(sym, {"max_spread_points": None})
     data["limits"] = {"risk_per_trade_pct": risk_pct, "max_daily_loss_pct": 100, "max_drawdown_pct": 100,

@@ -136,6 +136,8 @@ def _status_badges(s: dict, state: dict) -> list[tuple]:
                       "blue" if demo else "orange", ":material/account_balance:"))
     on = bool(state.get("ai_auto"))
     items.append((f"AI scanner {'ON' if on else 'off'}", "violet" if on else "gray", ":material/psychology:"))
+    if state.get("scalping"):  # read-only here: switched on the Strategies page (FR-43)
+        items.append((f"Scalping ON · {', '.join(state['scalping'])}", "green", ":material/bolt:"))
     if age is not None:
         items.append((f"heartbeat {age:.0f}s", "gray" if age < 10 else "orange", ":material/favorite:"))
     return items
@@ -211,11 +213,13 @@ def live() -> None:
                     f"{fmt.money(today.get('account_change'))}")
         ui.kpi(c[3], "Open trades", f"{budget.get('open_trades', 0)} / {budget.get('max_open_trades') or '-'}")
         per_sym, ai_sym = today.get("trades_today") or {}, today.get("ai_trades_today") or {}
+        scalp_sym = today.get("scalp_trades_today") or {}
         lim = state.get("ai_limits") or {}
-        ui.kpi(c[4], "Trades today", sum(per_sym.values()) + sum(ai_sym.values()),
+        ui.kpi(c[4], "Trades today", sum(per_sym.values()) + sum(ai_sym.values()) + sum(scalp_sym.values()),
                help=f"Rule setups and test trades: up to {lim.get('rule_trades_per_day') or 1} per pair a day; the "
-                    f"AI scanner: up to {lim.get('max_trades_per_symbol_per_day') or 1} per pair a day, counted "
-                    "apart (Administration → Instruments).")
+                    f"AI scanner: up to {lim.get('max_trades_per_symbol_per_day') or 1} and scalping: up to "
+                    f"{lim.get('scalp_trades_per_day') or 1} per pair a day, each counted apart "
+                    "(Administration → Instruments).")
 
         if state.get("risk_missing"):
             st.warning("Risk limits are not set, so Approve and Auto stay disabled. " +
@@ -300,6 +304,9 @@ def _market_watch(api: Api, state: dict) -> None:
                      (f"{r['trades_today']}/{r['day_cap']} today" + (f" · AI {r['ai_today']}/{r['ai_day_cap']}"
                                                                          if r["ai_today"] else ""),
                       "green" if r["trades_today"] or r["ai_today"] else "gray")]
+            if r["scalping"]:
+                items.append((f"scalps {r['scalp_today']}/{r['scalp_day_cap']}",
+                              "green" if r["scalp_today"] else "gray", ":material/bolt:"))
             if r["open"]:
                 items.append(("position open", "blue", ":material/work:"))
             if r["offered"] is False:
@@ -448,6 +455,53 @@ def _switches(api: Api, state: dict) -> None:
                            args=(k, strat, sym))
 
 
+def _scalping(api: Api) -> None:
+    """Scalping on Gold (FR-43): what it does, today's count, the lab's result, and the administrator's On/Off
+    button. The button asks to confirm and only adds or removes XAUUSD (a new config version): trading still
+    needs Approve or Auto, like every strategy."""
+    status = _call(api.get, "/scalping")
+    if not status:
+        return
+    card = tables.scalping_card(status)
+    with ui.card("Scalping on Gold"):
+        ui.badges(card["badges"])
+        st.write(card["rule"])
+        st.caption(card["today"] + (f" · last check {card['decision']}" if card["decision"] else ""))
+        if card["lab"]:
+            st.caption(card["lab"])
+        else:
+            st.caption("The lab has not tested it yet: research/run_research.py --symbols XAUUSD --strategies "
+                       "scalp_reversion --tag scalp (README).")
+        if not _is_admin():
+            return
+        want = not card["on"]
+        if st.session_state.get("scalp_confirm") is None:
+            if st.button("Turn scalping on" if want else "Turn scalping off", key="scalp_switch",
+                         icon=":material/bolt:", type="primary" if want else "secondary"):
+                st.session_state["scalp_confirm"] = want
+                st.rerun()
+            return
+        target = st.session_state["scalp_confirm"]
+        lab = status.get("lab")
+        if target:
+            st.warning(f"Scalping trades XAUUSD by itself in Auto (in Approve it asks Yes/No). Lab: "
+                       f"{lab.get('verdict') if lab else 'not run'}. Up to {status.get('per_day', 1)} scalps a day "
+                       "(Administration → Instruments).", icon=":material/warning:")
+        c1, c2 = st.columns(2)
+        if c1.button("Confirm: scalping on" if target else "Confirm: scalping off", key="scalp_confirm_yes",
+                     type="primary"):
+            st.session_state.pop("scalp_confirm", None)
+            res = _call(api.post, "/scalping", {"enabled": target})
+            if res is not None:
+                _enabled.clear()  # the monitor and the switches show the new pair list at once
+                _report({"ok": True, "message": f"scalping {'on' if res.get('enabled') else 'off'} (version "
+                                                f"{res.get('version')})"})
+            st.rerun()
+        if c2.button("Cancel", key="scalp_confirm_no"):
+            st.session_state.pop("scalp_confirm", None)
+            st.rerun()
+
+
 def strategies() -> None:
     """The rule strategies of the administrator's bot: why each did or did not trade, and their switches. Client
     accounts trade the signals it publishes, on the pairs offered to clients (Administration → Instruments)."""
@@ -458,6 +512,7 @@ def strategies() -> None:
                             "switches. Client accounts trade the signals it publishes.",
               [("account 1 · your bot", "blue", ":material/smart_toy:")])
     _last_result()
+    _scalping(api)
     _strategy_monitor(api, state)
     _switches(api, state)
 
@@ -521,10 +576,14 @@ def analytics() -> None:
             st.plotly_chart(fig, theme="streamlit")
 
     ui.card_title("Where the result comes from")
-    groups = (("by_symbol", "Pair"), ("by_session", "Session"), ("by_weekday", "Weekday"), ("by_year", "Year"))
+    groups = (("by_symbol", "Pair"), ("by_strategy", "Strategy"), ("by_session", "Session"),
+              ("by_weekday", "Weekday"), ("by_year", "Year"))
     for tab, (key, title) in zip(st.tabs([t for _, t in groups], key="an_tabs"), groups, strict=True):
         with tab:
-            fig = charts.signed_bars(m.get(key, {}), f"Net by {title.lower()}", unit or "ccy")
+            data = m.get(key, {})
+            if key == "by_strategy":
+                data = {tables.strategy_label(k): v for k, v in data.items()}
+            fig = charts.signed_bars(data, f"Net by {title.lower()}", unit or "ccy")
             if fig:
                 st.plotly_chart(fig, key=f"chart_{key}", theme="streamlit")
             else:
@@ -540,7 +599,8 @@ def analytics() -> None:
     with c1, st.expander("Table view", icon=":material/table:"):
         rows = [{"group": f"{k.removeprefix('by_')}: {g}", **{x: v.get(x) for x in ("trades", "win_rate", "net_profit",
                                                                                    "avg_r")}}
-                for k in ("by_symbol", "by_session", "by_weekday", "by_year") for g, v in m.get(k, {}).items()]
+                for k in ("by_symbol", "by_strategy", "by_session", "by_weekday", "by_year")
+                for g, v in m.get(k, {}).items()]
         st.dataframe(ui.styled(pd.DataFrame(rows), ("net_profit", "avg_r"),
                                {"win_rate": "{:.0%}", "net_profit": "{:+,.2f}", "avg_r": "{:+.2f}"}), hide_index=True)
     if c2.button("PDF report", icon=":material/picture_as_pdf:", width="stretch"):

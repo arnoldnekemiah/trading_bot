@@ -21,6 +21,12 @@ def strategy_names() -> list[str]:
     return sorted(set(CONFIG_MODELS) - {"risk"})
 
 
+def active_or_seed(repo, name: str, config_dir: Path | None = None) -> tuple[int, dict]:
+    """The active version of a strategy config, seeded from its repo YAML when it has none yet (a strategy added
+    after the bot last started)."""
+    return repo.active_config(name) or repo.seed_config(name, load_strategy_config(name, config_dir).model_dump())
+
+
 def lab_evidence(name: str, symbols: list[str], summary_csv: Path) -> dict[str, str]:
     """One line per symbol: the lab's walk-forward and holdout result for `name` and whether it holds up."""
     import csv
@@ -80,7 +86,8 @@ def load_profile(path: Path) -> dict:
     return data
 
 
-def apply_profile(repo, profile: dict, *, actor: str = "owner", source: str = "cli") -> dict[str, int]:
+def apply_profile(repo, profile: dict, *, actor: str = "owner", source: str = "cli",
+                  config_dir: Path | None = None) -> dict[str, int]:
     """Every strategy gets exactly the profile's instruments and settings (a new config version each, with the
     evidence in the comment); strategies the profile does not name are switched off (no instruments). Crypto pairs
     in a profile are left out (never traded). All changes are checked first, so a refused one saves nothing.
@@ -88,7 +95,7 @@ def apply_profile(repo, profile: dict, *, actor: str = "owner", source: str = "c
     wanted = profile.get("strategies") or {}
     plan = {name: {s: v for s, v in (wanted.get(name) or {}).items() if not is_crypto(s)} for name in strategy_names()}
     for name, per_sym in plan.items():  # validate everything before saving anything
-        _, data = repo.active_config(name)
+        _, data = active_or_seed(repo, name, config_dir)
         trial = {**data, "symbols": sorted(per_sym), "overrides": {s: nest_params(v.get("params") or {})
                                                                     for s, v in per_sym.items()}}
         try:
@@ -124,7 +131,7 @@ def set_symbols(repo, name: str, symbols: list[str], *, max_spread: dict[str, fl
     """
     if name == "risk" or name not in CONFIG_MODELS:
         raise ConfigChangeRefused(f"unknown strategy {name!r}; choose from {strategy_names()}")
-    _, data = repo.active_config(name)
+    _, data = active_or_seed(repo, name, config_dir)
     given = {k.upper(): v for k, v in (overrides or {}).items()}
     symbols = [s.upper() for s in symbols]
     if asked := [s for s in symbols if is_crypto(s) and s not in set(data.get("symbols") or [])]:

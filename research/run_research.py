@@ -27,6 +27,15 @@
    symbols: []), writes their per-symbol overrides and max spreads into config/ (limits are never written: they
    are the owner's); --save-db saves them as new DB versions (the ACTIVE DB risk version is patched, so dashboard
    edits survive), the portfolio run plus one FR-23 baseline per live engine, and tells the bot to reload.
+
+A separate run (one new engine, e.g. scalping on Gold, FR-43) takes --tag: its CSVs, report and holdout-look count
+carry the tag, the main lab's files stay as they are, and config/lab/<tag>.json holds the verdict for the
+dashboard. --trades-per-day sets the trades per pair per day as a research assumption (a scalper trades more than
+once a day; the counts reset every UTC day, so the walk-forward slices still equal separate runs):
+
+    .venv/bin/python -u -m research.run_research --symbols XAUUSD --strategies scalp_reversion --tag scalp \\
+        --trades-per-day 6 --data-end 2026-10-16T20:58:00+00:00 \\
+        --results-out research/reports/lab_results_scalp.parquet
 """
 
 from __future__ import annotations
@@ -78,6 +87,7 @@ SLIPPAGE_POINTS = {"XAUUSD": 30, "GBPUSD": 3, "EURUSD": 2, "USDJPY": 3, "BTCUSD"
 PDF_DIR = PROJECT_ROOT / "reports" / "research"
 RESULTS_CACHE = REPORTS_DIR / "lab_results.parquet"
 HOLDOUT_LOOKS = PROJECT_ROOT / "research" / "holdout_looks.json"
+LAB_RESULTS_DIR = PROJECT_ROOT / "config" / "lab"  # tagged runs' results for the dashboard (--tag)
 STARTING_EQUITY = 10_000.0
 
 _DATA: dict = {}
@@ -236,14 +246,48 @@ def load_results(path: Path) -> dict[tuple[str, str], dict[str, pd.DataFrame]]:
     return out
 
 
-def bump_holdout_looks(path: Path, holdout_start: datetime, fresh: bool) -> tuple[int, dict[str, int]]:
-    """How often the holdout starting at `holdout_start` has been evaluated (incremented on fresh grid runs)."""
+def bump_holdout_looks(path: Path, holdout_start: datetime, fresh: bool,
+                       tag: str | None = None) -> tuple[int, dict[str, int]]:
+    """How often the holdout starting at `holdout_start` has been evaluated (incremented on fresh grid runs). A
+    tagged run (--tag, e.g. one new strategy) counts its own looks under "<date>:<tag>"."""
     data = json.loads(path.read_text()) if path.exists() else {}
-    key = holdout_start.date().isoformat()
+    key = holdout_start.date().isoformat() + (f":{tag}" if tag else "")
     if fresh:
         data[key] = int(data.get(key, 0)) + 1
         path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
     return int(data.get(key, 0)), {k: int(v) for k, v in data.items() if k != key}
+
+
+def tag_name(v: str) -> str:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,30}", v):
+        raise argparse.ArgumentTypeError("a short lower-case name: letters, digits, - and _")
+    return v
+
+
+def lab_verdict(r: dict) -> str:
+    """The walk-forward / holdout verdict of one (strategy, symbol), worded as bot.strategy_admin.lab_evidence."""
+    oos, hold = r["wf_oos"].get("sum_r", 0), r["holdout"].get("sum_r", 0)
+    return "holds up" if oos > 0 and hold > 0 else "FAILED the holdout" if oos > 0 else "FAILED out of sample"
+
+
+def write_lab_result(path: Path, rows: list[dict], criteria: dict[str, bool], verdict: bool, data_end: datetime,
+                     holdout_start: datetime, report: str) -> Path:
+    """A tagged run's result for the dashboard (config/lab/<tag>.json, read through the API's config mount): per
+    (strategy, symbol) the verdict, walk-forward and holdout R stats, trades per week and the chosen parameters,
+    plus the holdout portfolio's PRD criteria."""
+    weeks = max((data_end - holdout_start).days / 7, 1)
+    results = [{"strategy": r["strategy"], "symbol": r["symbol"], "verdict": lab_verdict(r),
+                **{f"oos_{k}": v for k, v in r["wf_oos"].items()},
+                **{f"holdout_{k}": v for k, v in r["holdout"].items()},
+                "trades_per_week": round(r["holdout"].get("trades", 0) / weeks, 1),
+                "params": json.loads(r["params"])} for r in rows]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"generated": datetime.now(UTC).isoformat(timespec="seconds"),
+                                "data_end": data_end.isoformat(), "holdout_start": holdout_start.isoformat(),
+                                "report": report, "meets_criteria": verdict,
+                                "criteria": {k: bool(v) for k, v in criteria.items()}, "results": results},
+                               indent=2) + "\n")
+    return path
 
 
 def holdout_note(holdout_start: datetime, looks: int, others: dict[str, int]) -> str:
@@ -302,6 +346,11 @@ def main() -> None:
                          "so a new engine can be tested on exactly the period of an earlier lab run")
     ap.add_argument("--grid-only", action="store_true",
                     help="run and cache the backtests, then stop: no analysis, no holdout look, no reports")
+    ap.add_argument("--tag", metavar="NAME", type=tag_name,
+                    help="a separate run (e.g. one new strategy): outputs named *_<tag>, docs/research-report-<tag>.*"
+                         " and config/lab/<tag>.json; the main lab's files are left alone")
+    ap.add_argument("--trades-per-day", type=int, metavar="N",
+                    help="research assumption: trades per pair per day (rule and scalp counts; default: risk.yaml)")
     ap.add_argument("--also-results", metavar="PARQUET", action="append", default=[],
                     help="with --from-results: merge more cached backtests (e.g. a new engine's grid-only run)")
     args = ap.parse_args()
@@ -335,7 +384,8 @@ def main() -> None:
     else:
         symbols = [s.strip() for s in args.symbols.split(",")]
         strategies = [s.strip() for s in args.strategies.split(",")]
-    research_risk = research_risk_config(owner_risk, risk_pct, symbols)
+    research_risk = research_risk_config(owner_risk, risk_pct, symbols, args.trades_per_day)
+    suffix = f"_{args.tag}" if args.tag else ""
 
     m1 = {s: cut(load_bars(s, "M1"), args.data_end) for s in symbols}
     specs = {s: load_spec(s) for s in symbols}
@@ -386,7 +436,7 @@ def main() -> None:
                   f"<cache> --also-results {args.results_out}", flush=True)
             return
     looks, other_looks = bump_holdout_looks(HOLDOUT_LOOKS, holdout_start,
-                                            fresh=not args.from_results and not args.quick)
+                                            fresh=not args.from_results and not args.quick, tag=args.tag)
 
     # 2-4. walk-forward, final params, holdout per (strategy, symbol)
     rows, folds, oos_curves, chosen_params = [], [], {}, {}
@@ -420,7 +470,7 @@ def main() -> None:
             o = oos_df.sort_values("close_time")
             oos_curves[(strat, s)] = pd.Series(o["r_multiple"].astype(float).cumsum().to_numpy(),
                                                index=o["close_time"])
-    pd.DataFrame(folds).to_csv(REPORTS_DIR / "walkforward_folds.csv", index=False)
+    pd.DataFrame(folds).to_csv(REPORTS_DIR / f"walkforward_folds{suffix}.csv", index=False)
 
     def oos_score(r: dict) -> tuple:
         w = r["wf_oos"]
@@ -445,6 +495,12 @@ def main() -> None:
     # 6. portfolio holdout with the owner's settings (per-engine runs merged by time); nothing that failed trades
     live_risk, risk_notes = portfolio_risk(owner_risk, research_risk, symbols,
                                            {s: v for s, v in max_spread.items() if v is not None})
+    if args.trades_per_day is not None:
+        live_risk = RiskConfig.model_validate({**live_risk.model_dump(),
+                                               "max_trades_per_symbol_per_day": args.trades_per_day,
+                                               "scalp_trades_per_symbol_per_day": args.trades_per_day})
+        risk_notes = [*risk_notes, f"{args.trades_per_day} trades per pair per day (research assumption, "
+                                   "--trades-per-day)"]
     trade_syms = passing
     end_incl = data_end + timedelta(days=1)
 
@@ -489,21 +545,28 @@ def main() -> None:
                              **{f"oos_{k}": v for k, v in r["wf_oos"].items()},
                              **{f"holdout_{k}": v for k, v in r["holdout"].items()},
                              "chosen": chosen[r["symbol"]] is r, "params": r["params"]} for r in rows])
-    summary.to_csv(REPORTS_DIR / "lab_summary.csv", index=False)
-    hold_trades.to_csv(REPORTS_DIR / "holdout_trades.csv", index=False)
+    summary.to_csv(REPORTS_DIR / f"lab_summary{suffix}.csv", index=False)
+    hold_trades.to_csv(REPORTS_DIR / f"holdout_trades{suffix}.csv", index=False)
     written = {s: bool(args.write_config and s in trade_syms) for s in symbols}
     looks_text = holdout_note(holdout_start, looks, other_looks)
     pdf = build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, chosen, chosen_params,
                     passing, trade_syms, hold_trades, hold_m, mc, stress, news, criteria, verdict, folds,
                     oos_curves, max_spread, risk_pct, live_risk, n_tasks, risk_notes, written, looks_text)
     PDF_DIR.mkdir(parents=True, exist_ok=True)
-    pdf_path = PDF_DIR / f"research_{'quick_' if args.quick else ''}{stamp}.pdf"
+    pdf_path = PDF_DIR / f"research_{'quick_' if args.quick else ''}{args.tag + '_' if args.tag else ''}{stamp}.pdf"
     pdf_path.write_bytes(pdf)
+    doc = f"research-report{'-' + args.tag if args.tag else ''}"
     md = render_markdown(data_start, data_end, holdout_start, rows, chosen, passing, hold_m, criteria, verdict,
-                         pdf_path, n_tasks, risk_notes, max_spread, written, looks_text)
+                         pdf_path, n_tasks, risk_notes, max_spread, written, looks_text,
+                         title=f"{args.tag}: {', '.join(strategies)} on {', '.join(symbols)}" if args.tag else "",
+                         doc=doc)
     if not args.quick:  # a quick run must not replace the real report
-        shutil.copy(pdf_path, PROJECT_ROOT / "docs" / "research-report.pdf")
-        (PROJECT_ROOT / "docs" / "research-report.md").write_text(md)
+        shutil.copy(pdf_path, PROJECT_ROOT / "docs" / f"{doc}.pdf")
+        (PROJECT_ROOT / "docs" / f"{doc}.md").write_text(md)
+        if args.tag:
+            path = write_lab_result(LAB_RESULTS_DIR / f"{args.tag}.json", rows, criteria, verdict, data_end,
+                                    holdout_start, f"docs/{doc}.md")
+            print("lab result for the dashboard:", path, flush=True)
     print(md, flush=True)
     print("PDF:", pdf_path, flush=True)
 
@@ -708,10 +771,11 @@ def build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, ch
 
 
 def render_markdown(data_start, data_end, holdout_start, rows, chosen, passing, hold_m, criteria, verdict, pdf_path,
-                    n_tasks, risk_notes=(), max_spread=None, written=None, looks_text: str = "") -> str:
-    lines = ["# Research report: strategy lab", "",
+                    n_tasks, risk_notes=(), max_spread=None, written=None, looks_text: str = "", title: str = "",
+                    doc: str = "research-report") -> str:
+    lines = ["# Research report: strategy lab" + (f" ({title})" if title else ""), "",
              f"Generated {datetime.now(UTC):%Y-%m-%d %H:%M} UTC by `python -m research.run_research`. Full report "
-             f"with charts: [docs/research-report.pdf](research-report.pdf) (archived as `{pdf_path.name}` in "
+             f"with charts: [docs/{doc}.pdf]({doc}.pdf) (archived as `{pdf_path.name}` in "
              "`reports/research/`).", "",
              f"Data {data_start:%Y-%m-%d} -> {data_end:%Y-%m-%d}; holdout from {holdout_start:%Y-%m-%d}; "
              f"{n_tasks} backtests. Not financial advice.", ""]

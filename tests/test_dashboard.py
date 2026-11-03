@@ -107,3 +107,21 @@ def test_market_watch_strategy_monitor_ai_scan_and_profile():
     assert tables.active_profile([{"action": "config_profile", "time": "2026-10-28T10:15:00+00:00",
                                    "details": {"profile": "active"}}]) == ("active", "2026-10-28 13:15:00")
     assert tables.active_profile([]) is None
+
+
+def test_scalping_card_and_market_watch_counts():
+    """FR-43: the Strategies page's card in plain words, and the scalp count on its pair's Market watch card."""
+    from dashboard.demo import CAPS, ENABLED, demo_scalping, demo_state
+
+    on = tables.scalping_card(demo_scalping())
+    assert on["on"] and ("Scalping ON", "green", ":material/bolt:") in on["badges"]
+    assert ("lab: FAILED the holdout", "red", ":material/science:") in on["badges"]
+    assert "5-minute" not in on["rule"] and "M5 Bollinger-band extreme (20, 2 sd) on XAUUSD" in on["rule"]
+    assert "Target 1R" in on["rule"] and "90 minutes" in on["rule"] and "25% of the stop" in on["rule"]
+    assert on["today"] == "2/10 scalps on XAUUSD today" and "25.2 a week" in on["lab"]
+    off = tables.scalping_card(demo_scalping(enabled=False))
+    assert not off["on"] and ("lab not run", "gray", ":material/science:") in off["badges"] and off["lab"] is None
+    assert tables.strategy_label("scalp_reversion") == "⚡ Scalping (Gold)"
+    cards = {c["symbol"]: c for c in tables.market_watch(demo_state(), CAPS, ENABLED)}
+    assert cards["XAUUSD"]["scalping"] and (cards["XAUUSD"]["scalp_today"], cards["XAUUSD"]["scalp_day_cap"]) == (2, 10)
+    assert not cards["EURUSD"]["scalping"]

@@ -80,7 +80,8 @@ def symbol_choices(configs: list[dict]) -> list[str]:
 
 STRATEGY_LABEL = {"ai_chart": "🤖 AI chart", "manual": "✋ Manual test", "order_block": "Order blocks",
                   "supply_demand": "Supply & demand", "session_breakout": "Session breakout",
-                  "volume_profile": "Volume profile", "quiet_range": "Quiet range"}
+                  "volume_profile": "Volume profile", "quiet_range": "Quiet range",
+                  "scalp_reversion": "⚡ Scalping (Gold)"}
 SIDE_LABEL = {"buy": "▲ Buy", "sell": "▼ Sell"}
 
 
@@ -128,6 +129,8 @@ def market_watch(state: dict, caps: dict[str, float | None], configs: dict[str, 
     by_sym = strategies_by_symbol(configs)
     today = (state.get("today") or {}).get("trades_today") or {}
     ai_today = (state.get("today") or {}).get("ai_trades_today") or {}
+    scalp_today = (state.get("today") or {}).get("scalp_trades_today") or {}
+    scalping = set(state.get("scalping") or [])
     lim = state.get("ai_limits") or {}
     open_syms = {p.get("symbol") for p in state.get("positions") or [] if p.get("ours")}
     inst = state.get("instruments") or {}
@@ -139,6 +142,8 @@ def market_watch(state: dict, caps: dict[str, float | None], configs: dict[str, 
                      "cap": caps.get(sym, q.get("max_spread")), "trades_today": today.get(sym, 0),
                      "day_cap": lim.get("rule_trades_per_day") or 1, "ai_today": ai_today.get(sym, 0),
                      "ai_day_cap": lim.get("max_trades_per_symbol_per_day") or 1,
+                     "scalping": sym in scalping, "scalp_today": scalp_today.get(sym, 0),
+                     "scalp_day_cap": lim.get("scalp_trades_per_day") or 1,
                      "open": sym in open_syms, "strategies": [strategy_label(n) for n in by_sym.get(sym, [])],
                      "offered": None if offered is None else sym in offered,
                      "ai": None if ai is None else sym in ai})
@@ -159,6 +164,44 @@ def strategy_monitor(state: dict, configs: dict[str, list[str]]) -> pd.DataFrame
                          "decision": d.get("reason") or "waiting for the next closed candle",
                          "signal": "✅ signal" if d.get("signal") else ""})
     return pd.DataFrame(rows, columns=["strategy", "pair", "switch", "last candle", "decision", "signal"])
+
+
+VERDICT_TONE = {"holds up": "green", "FAILED the holdout": "red", "FAILED out of sample": "red"}
+
+
+def scalping_card(status: dict) -> dict:
+    """The Strategies page's "Scalping on Gold" card from GET /scalping: badges, the rule in plain words, today's
+    count and the lab's result (FR-43)."""
+    p, lab = status.get("params") or {}, status.get("lab")
+    on, switch = bool(status.get("enabled")), status.get("switch", True)
+    badges = [("Scalping ON" if on else "Scalping off", "green" if on else "gray", ":material/bolt:")]
+    if on and not switch:
+        badges.append(("paused (switch)", "orange", ":material/pause_circle:"))
+    if lab:
+        verdict = lab.get("verdict")
+        badges.append((f"lab: {verdict}", VERDICT_TONE.get(verdict, "gray"), ":material/science:"))
+    else:
+        badges.append(("lab not run", "gray", ":material/science:"))
+    rr = p.get("rr", 1)
+    target = "the middle band" if p.get("tp") == "mid" else f"{rr:g}R (the stop distance x {rr:g})"
+    wait = "waits for the next candle to close back inside the band" if p.get("confirm") == "reentry" else \
+        "enters on the close outside the band"
+    trend = ", only with the 200-EMA trend" if p.get("trend_filter") == "ema" else ""
+    rule = (f"Fades a {status.get('timeframe', 'M5')} Bollinger-band extreme ({p.get('bb_period', 20)}, "
+            f"{p.get('bb_std', 2):g} sd) on {status.get('symbol', 'XAUUSD')}: {wait}{trend}. Target {target}; "
+            f"closes after {p.get('max_hold_minutes', 90)} minutes at most; no entry while the spread is over "
+            f"{p.get('max_spread_stop_frac', 0.25):.0%} of the stop. Hours: {p.get('session', '-')}.")
+    lab_line = None
+    if lab:
+        lab_line = (f"Lab ({str(lab.get('data_end') or '')[:10]}): walk-forward {lab.get('oos_trades', 0)} trades, "
+                    f"win rate {(lab.get('oos_win_rate') or 0):.0%}, average {lab.get('oos_avg_r', 0):+g}R, "
+                    f"PF {lab.get('oos_pf_r', '-')}; holdout {lab.get('holdout_trades', 0)} trades "
+                    f"({lab.get('trades_per_week', 0):g} a week), {lab.get('holdout_sum_r', 0):+g}R. "
+                    f"Report: {lab.get('report', '-')}.")
+    d = status.get("decision") or {}
+    return {"badges": badges, "rule": rule, "lab": lab_line, "on": on,
+            "today": f"{status.get('today', 0)}/{status.get('per_day', 1)} scalps on {status.get('symbol')} today",
+            "decision": (f"{fmt.local(d.get('candle_utc'), False)}: {d.get('reason')}" if d else None)}
 
 
 AI_RESULT_TONE = (("traded", "green"), ("sent for", "blue"), ("not traded", "red"), ("idea refused", "orange"),

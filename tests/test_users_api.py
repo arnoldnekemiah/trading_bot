@@ -102,8 +102,10 @@ def test_clients_cannot_use_admin_routes(api):
     h = client_login(client)
     for method, path in (("get", "/admin/users"), ("get", "/admin/accounts"), ("get", "/audit"), ("get", "/errors"),
                          ("get", "/configs/risk"), ("get", "/backtests"), ("get", "/scorecards/ai"),
-                         ("post", "/switches"), ("post", "/admin/users/1/suspend")):
-        kw = {"json": {"strategy": "x", "enabled": True}} if path == "/switches" else {}
+                         ("post", "/switches"), ("post", "/admin/users/1/suspend"), ("get", "/scalping"),
+                         ("post", "/scalping")):
+        kw = {"json": {"strategy": "x", "enabled": True}} if method == "post" and path in ("/switches",
+                                                                                          "/scalping") else {}
         assert getattr(client, method)(path, headers=h, **kw).status_code == 403, path
 
 

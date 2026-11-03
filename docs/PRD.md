@@ -360,6 +360,21 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   (published signals, approvals, AI ideas, entry plans and paper ideas, confirmed setups, `/trade`, and
   `Engine.execute` last). Spread caps already saved for them stay in the risk config (the owner's values); the
   backtester and the lab still run on crypto data.
+- FR-43 Scalping on Gold (owner decision 2026-11-02: "small wins incrementally"). A rule strategy `scalp_reversion`
+  (M5, `bot/strategies/scalp_reversion.py`, magic 260106): it fades a Bollinger-band extreme (on the close beyond the
+  band, or on the next close back inside it), with an optional EMA / H1-H4 trend filter. The stop is beyond the
+  extreme plus a buffer, the target is a small R multiple or the middle band, and the time exit comes after
+  `exit.max_hold_minutes` (90) and before the rollover. No entry while the spread is more than
+  `max_spread_stop_frac` of the stop. Its trades have their own count per pair per day
+  (`scalp_trades_per_symbol_per_day`, the owner's value on Administration -> Instruments), apart from the other rule
+  strategies' and the AI's (`bot.risk.trade_group`). It ships off (`symbols: []`) and is never in a generated
+  profile. The administrator switches it on or off on Strategies -> Scalping on Gold. That button confirms first, then
+  saves a new version with XAUUSD (the lab's settings from the repo YAML) or none, audits it and reloads the bot. It
+  never changes the mode or the switches: it trades only in Approve / Auto, through the normal risk check, sizing and
+  SL/TP. Before any live use it is tested in the lab
+  (`research/run_research.py --symbols XAUUSD --strategies scalp_reversion --tag scalp --trades-per-day 6`). That run
+  writes `docs/research-report-scalp.md` and `config/lab/scalp.json`, which the card shows. The Live page shows a
+  read-only "Scalping ON" badge and the pair's scalp count; Analytics groups results by strategy.
 
 ## Non-functional requirements
 

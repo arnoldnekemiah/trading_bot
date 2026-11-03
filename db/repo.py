@@ -219,19 +219,15 @@ class Repo:
         with self.session() as s:
             return {sym: n for sym, n in s.execute(q).all()}
 
-    def count_trades_split(self, since: datetime, ai_strategy: str,
-                           kinds: tuple[str, ...] = ("live",)) -> tuple[dict[str, int], dict[str, int]]:
-        """Trades opened since `since` per symbol, in one query: (every other strategy's, `ai_strategy`'s). The
-        rule strategies and the AI scanner each have their own daily count (FR-41)."""
-        is_ai = TradeRow.strategy == ai_strategy
-        q = self._scope(sa.select(TradeRow.symbol, is_ai, sa.func.count(TradeRow.id)).where(
-            TradeRow.open_time >= since, TradeRow.kind.in_(kinds)).group_by(TradeRow.symbol, is_ai), TradeRow)
-        rules: dict[str, int] = {}
-        ai: dict[str, int] = {}
+    def count_trades_by_strategy(self, since: datetime,
+                                 kinds: tuple[str, ...] = ("live",)) -> dict[tuple[str, str], int]:
+        """Trades opened since `since` per (symbol, strategy), in one query. bot.risk.split_trade_counts turns it
+        into the daily counts of the rule strategies, the AI scanner (FR-41) and the scalping strategy (FR-43)."""
+        q = self._scope(sa.select(TradeRow.symbol, TradeRow.strategy, sa.func.count(TradeRow.id)).where(
+            TradeRow.open_time >= since, TradeRow.kind.in_(kinds)).group_by(TradeRow.symbol, TradeRow.strategy),
+            TradeRow)
         with self.session() as s:
-            for sym, flag, n in s.execute(q).all():
-                (ai if flag else rules)[sym] = n
-        return rules, ai
+            return {(sym, strategy): n for sym, strategy, n in s.execute(q).all()}
 
     @staticmethod
     def _equity_at_open():

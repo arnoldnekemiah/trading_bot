@@ -405,6 +405,18 @@ Done (phase B, 2026-10-30, tested on the mock adapter):
 - **No crypto (FR-42)**: the bot does not trade BTCUSD, ETHUSD, LTCUSD, XRPUSD or any other crypto pair, on any
   account. They are left out of every pair list (even when `WATCHLIST` or an older strategy version names them) and
   every order path refuses them. A crypto trade still open closes at its SL, TP or time exit.
+- **Scalping on Gold (FR-43)**: a separate M5 strategy (`scalp_reversion`) that fades Bollinger-band extremes on
+  XAUUSD for a small target and closes within about 90 minutes. It is off until you press *Turn scalping on* on
+  Strategies -> Scalping on Gold (a confirm step, a new config version). It then trades like every strategy, only in
+  Approve or Auto. Its trades per pair per day are your own setting (Administration -> Instruments, "Scalping"),
+  counted apart from the other strategies and the AI. At the minimum lot a gold stop of about $5 risks about $5, so
+  on a small account each scalp can risk far more than the risk per trade (`min_lot_max_risk_pct` decides). The lab
+  test and its verdict, also shown on the card:
+
+  ```
+  .venv/bin/python -u -m research.run_research --symbols XAUUSD --strategies scalp_reversion --tag scalp \
+      --trades-per-day 6 --data-end 2026-10-16T20:58:00+00:00 --results-out research/reports/lab_results_scalp.parquet
+  ```
 - **AI scanner for clients** (owner decision 2026-10-31): a client switches it for their own account with `/ai on|off`
   in their chat or the Live page's AI scanner tab (off after every restart of their bot). Your hourly scan serves
   every account whose scanner is on (one AI read per pair for all): in Auto their ideas on the pairs and grades you

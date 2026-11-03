@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
@@ -10,6 +13,7 @@ from api.deps import audit, bus, repo, send_command
 from bot.bus import CommandType
 from bot.config import CONFIG_MODELS, load_risk_config, load_strategy_config, validate_config
 from bot.instruments import NO_CRYPTO, is_crypto, without_crypto
+from bot.strategy_admin import ConfigChangeRefused, set_symbols
 from db.repo import row_to_dict
 
 router = APIRouter(dependencies=[Depends(require_admin)])  # the owner's strategy and risk settings
@@ -91,3 +95,71 @@ def save(name: str, body: ConfigIn, request: Request, p: Principal = Depends(req
     if bus(request).bot_online(request.app.state.settings.heartbeat_stale_s):
         reload = send_command(request, user, CommandType.RELOAD_CONFIG)
     return {"name": name, "version": version, "reload": reload}
+
+
+# ------------------------------------------------------------------ scalping on Gold (FR-43)
+
+SCALP, SCALP_SYMBOL = "scalp_reversion", "XAUUSD"
+SCALP_LAB = "scalp"  # the lab run's tag: config/lab/scalp.json (research/run_research.py --tag scalp)
+
+
+class ScalpingIn(BaseModel):
+    enabled: bool
+
+
+def scalp_lab(config_dir) -> dict | None:
+    """The lab's result for the scalping strategy on Gold (written by research/run_research.py --tag scalp), or
+    None when the lab has not run."""
+    try:
+        lab = json.loads((Path(config_dir) / "lab" / f"{SCALP_LAB}.json").read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    hit = next((r for r in lab.get("results") or [] if r.get("strategy") == SCALP and r.get("symbol") == SCALP_SYMBOL),
+               None)
+    return {**hit, **{k: lab.get(k) for k in ("generated", "data_end", "holdout_start", "report")}} if hit else None
+
+
+def _scalp_status(request: Request) -> dict:
+    r, b, settings = repo(request), bus(request), request.app.state.settings
+    version, data = r.active_config(SCALP) or _seed(request, SCALP)
+    cfg = validate_config(SCALP, data)
+    p = cfg.params_for(SCALP_SYMBOL)
+    active = r.active_config("risk")
+    risk = validate_config("risk", active[1]) if active else load_risk_config(settings.config_dir)
+    state = b.read_state() or {}
+    return {"strategy": SCALP, "symbol": SCALP_SYMBOL, "enabled": SCALP_SYMBOL in cfg.symbols, "version": version,
+            "switch": b.is_enabled(SCALP, SCALP_SYMBOL), "timeframe": cfg.timeframe,
+            "params": {"confirm": p.confirm, "tp": p.tp, "rr": p.exit.rr, "bb_period": p.bb_period,
+                       "bb_std": p.bb_std, "max_hold_minutes": p.exit.max_hold_minutes,
+                       "max_spread_stop_frac": p.max_spread_stop_frac, "trend_filter": p.trend_filter,
+                       "session": f"{p.session.start_utc}-{p.session.end_utc}" + (f" {p.session.tz}" if p.session.tz
+                                                                                  else " UTC")},
+            "today": ((state.get("today") or {}).get("scalp_trades_today") or {}).get(SCALP_SYMBOL, 0),
+            "per_day": risk.scalp_trades_per_symbol_per_day,
+            "decision": (state.get("decisions") or {}).get(f"{SCALP}:{SCALP_SYMBOL}"),
+            "lab": scalp_lab(settings.config_dir)}
+
+
+@router.get("/scalping")
+def get_scalping(request: Request) -> dict:
+    return _scalp_status(request)
+
+
+@router.post("/scalping")
+def set_scalping(body: ScalpingIn, request: Request, p: Principal = Depends(require_admin)) -> dict:
+    """The owner switches scalping on Gold on or off: a new scalp_reversion version with XAUUSD (the lab's settings
+    from the repo YAML) or with no pairs. Never changes the mode or the switches and places nothing: it trades only
+    in Approve / Auto, like every strategy."""
+    lab = scalp_lab(request.app.state.settings.config_dir)
+    note = (f"lab {lab.get('verdict')}" if lab else "lab not run") if body.enabled else None
+    try:
+        version, _ = set_symbols(repo(request), SCALP, [SCALP_SYMBOL] if body.enabled else [], from_yaml=True,
+                                 config_dir=request.app.state.settings.config_dir, actor=p.name,
+                                 source="dashboard", note=note)
+    except ConfigChangeRefused as e:
+        raise HTTPException(409, str(e)) from e
+    audit(request, p.name, "scalping", {"enabled": body.enabled, "version": version, "lab": note})
+    reload = None
+    if bus(request).bot_online(request.app.state.settings.heartbeat_stale_s):
+        reload = send_command(request, p.name, CommandType.RELOAD_CONFIG)
+    return {**_scalp_status(request), "reload": reload}
