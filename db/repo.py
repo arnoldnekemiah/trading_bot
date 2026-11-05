@@ -169,10 +169,11 @@ class Repo:
 
     def close_trade(self, trade_id: int, *, close_time: datetime, close_price: float, close_reason: str,
                     profit: float | None, commission: float | None, swap: float | None, r_multiple: float | None,
-                    chart: dict | None = None) -> None:
+                    chart: dict | None = None, **execution: Any) -> None:
+        """`execution`: exit_slippage_points, mfe_r, mae_r (FR-46) when the closer knows them."""
         self.update_trade(trade_id, status="closed", close_time=close_time, close_price=close_price,
                           close_reason=close_reason, profit=profit, commission=commission, swap=swap,
-                          r_multiple=r_multiple, chart=chart)
+                          r_multiple=r_multiple, chart=chart, **execution)
 
     def get_trade(self, trade_id: int) -> TradeRow | None:
         with self.session() as s:

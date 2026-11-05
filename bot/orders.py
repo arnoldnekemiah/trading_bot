@@ -35,6 +35,7 @@ class OrderOutcome:
     deal: int | None = None
     price: float | None = None
     volume: float = 0.0
+    requested: float | None = None  # the price of the request that filled (exit slippage, FR-46)
 
     @property
     def needs_owner(self) -> bool:
@@ -91,14 +92,18 @@ def stops_problem(spec: SymbolSpec, side: Side, tick: Tick, sl: float, tp: float
 
 class OrderManager:
     def __init__(self, client: MT5Client, record: Recorder | None = None, *, max_attempts: int = 3,
-                 deviation_points: int = 10, retry_delay_s: float = 0.25,
+                 deviation_points: int | Callable[[str], int] = 10, retry_delay_s: float = 0.25,
                  sleep: Callable[[float], None] = time.sleep):
         self.client = client
         self.record = record or (lambda **kw: None)
         self.max_attempts = max_attempts
+        # points, or a function of the symbol (the risk config's per-symbol deviation, FR-46)
         self.deviation = deviation_points
         self.retry_delay_s = retry_delay_s
         self.sleep = sleep
+
+    def deviation_for(self, symbol: str) -> int:
+        return self.deviation(symbol) if callable(self.deviation) else self.deviation
 
     def _log(self, req: OrderRequest, res: OrderResult, attempt: int, signal_id: str | None) -> None:
         try:
@@ -144,7 +149,8 @@ class OrderManager:
             self._log(req, res, attempt, signal_id)
             if res.retcode in rc.SUCCESS:
                 return OrderOutcome(True, res.retcode, res.comment, attempt, ticket=res.order or req.position,
-                                    deal=res.deal, price=res.price or req.price, volume=res.volume or req.volume)
+                                    deal=res.deal, price=res.price or req.price, volume=res.volume or req.volume,
+                                    requested=req.price or None)
             if res.retcode == rc.INVALID_FILL and fi + 1 < len(fillings):
                 fi += 1
                 continue
@@ -158,30 +164,41 @@ class OrderManager:
 
     # ------------------------------------------------------------------ public
 
-    def open(self, signal: Signal, volume: float, magic: int) -> OrderOutcome:
+    def open(self, signal: Signal, volume: float, magic: int, max_drift: float | None = None) -> OrderOutcome:
+        """Market order with the signal's SL/TP. `max_drift` (price units): refuse an attempt whose fresh price is
+        further than that from `signal.entry` (a retry after a requote must not buy a different trade, FR-46)."""
         try:
             signal.validate()
         except ValueError as e:
             return OrderOutcome(False, rc.LOCAL_REFUSED, f"refused: {e}", 0)
         spec = self.client.spec(signal.symbol)
         sl, tp = spec.round_price(signal.sl), spec.round_price(signal.tp)
+        deviation = self.deviation_for(signal.symbol)
 
         def build(tick: Tick, filling: Filling) -> OrderRequest | str:
+            price = tick.price_for(signal.side)
+            if max_drift is not None and abs(price - signal.entry) > max_drift + 1e-12:
+                return (f"refused: price moved {abs(price - signal.entry) / spec.point:.0f} pts since the signal "
+                        f"(max {max_drift / spec.point:.0f})")
             problem = stops_problem(spec, signal.side, tick, sl, tp)
             if problem:
                 return f"refused: {problem}"
-            return OrderRequest(OrderAction.OPEN, signal.symbol, signal.side, volume, tick.price_for(signal.side),
-                                sl, tp, magic, comment_for(signal), self.deviation, filling)
+            return OrderRequest(OrderAction.OPEN, signal.symbol, signal.side, volume, price, sl, tp, magic,
+                                comment_for(signal), deviation, filling)
 
         return self._send(build, spec, signal.id)
 
-    def close(self, position: Position, signal_id: str | None = None) -> OrderOutcome:
+    def close(self, position: Position, signal_id: str | None = None, volume: float | None = None) -> OrderOutcome:
+        """Close the position, or `volume` lots of it (a partial take-profit, FR-48; the rest stays open with its
+        SL/TP)."""
         spec = self.client.spec(position.symbol)
+        deviation = self.deviation_for(position.symbol)
+        lots = position.volume if volume is None else min(volume, position.volume)
 
         def build(tick: Tick, filling: Filling) -> OrderRequest:
-            return OrderRequest(OrderAction.CLOSE, position.symbol, position.side.opposite, position.volume,
+            return OrderRequest(OrderAction.CLOSE, position.symbol, position.side.opposite, lots,
                                 tick.price_for(position.side, closing=True), 0.0, 0.0, position.magic,
-                                position.comment, self.deviation, filling, position=position.ticket)
+                                position.comment, deviation, filling, position=position.ticket)
 
         out = self._send(build, spec, signal_id, check=False)
         if out.retcode == rc.POSITION_CLOSED:  # already gone (SL/TP hit meanwhile): the reconciler records it
@@ -191,13 +208,14 @@ class OrderManager:
     def modify(self, position: Position, sl: float, tp: float, signal_id: str | None = None) -> OrderOutcome:
         spec = self.client.spec(position.symbol)
         sl, tp = spec.round_price(sl), spec.round_price(tp)
+        deviation = self.deviation_for(position.symbol)
 
         def build(tick: Tick, filling: Filling) -> OrderRequest | str:
             problem = stops_problem(spec, position.side, tick, sl, tp)
             if problem:
                 return f"refused: {problem}"
             return OrderRequest(OrderAction.MODIFY, position.symbol, position.side, position.volume, 0.0, sl, tp,
-                                position.magic, position.comment, self.deviation, filling, position=position.ticket)
+                                position.magic, position.comment, deviation, filling, position=position.ticket)
 
         return self._send(build, spec, signal_id, check=False)
 

@@ -36,6 +36,24 @@ def baselines(runs: list) -> dict[tuple[str, str], object]:
     return out
 
 
+SIGNIFICANT_Z = 2.0  # live average R this many standard errors below the backtest's: drift, not noise (FR-49)
+
+
+def significance(live_r: pd.Series | None, bt_avg_r: float | None, min_trades: int = 20) -> dict:
+    """{z, significant}: how many standard errors the live average R sits below the backtest's average R.
+    Significant only with at least min_trades trades, a dispersion to measure and z >= SIGNIFICANT_Z."""
+    if live_r is None or bt_avg_r is None:
+        return {"z": None, "significant": False}
+    r = pd.to_numeric(live_r, errors="coerce").dropna()
+    if len(r) < min_trades or len(r) < 2:
+        return {"z": None, "significant": False}
+    sd = float(r.std(ddof=1))
+    if not sd > 0:
+        return {"z": None, "significant": False}
+    z = (float(bt_avg_r) - float(r.mean())) / (sd / len(r) ** 0.5)
+    return {"z": round(z, 2), "significant": bool(z >= SIGNIFICANT_Z)}
+
+
 def drift_rows(trades: pd.DataFrame, runs: list, tolerance: dict[str, float], min_trades: int = 20) -> list[dict]:
     """One row per (kind, strategy, symbol) with closed trades: its sample, the baseline it is held against and
     the metrics outside tolerance."""
@@ -47,12 +65,13 @@ def drift_rows(trades: pd.DataFrame, runs: list, tolerance: dict[str, float], mi
         live = summarize(g)
         row = {"kind": kind, "strategy": strategy, "symbol": sym, "trades": live.get("trades", 0),
                "avg_r": live.get("avg_r"), "win_rate": live.get("win_rate"), "run_id": None, "drift": [],
-               "enough": (live.get("trades") or 0) >= min_trades}
+               "enough": (live.get("trades") or 0) >= min_trades, "significant": False, "z": None}
         run = base.get((strategy, sym))
         if run is not None:
             bt = run.metrics["by_symbol"][sym]
             row.update(run_id=run.id, bt_avg_r=bt.get("avg_r"), bt_win_rate=bt.get("win_rate"),
                        drift=[c for c in compare(live, bt, tolerance, min_trades) if c["drift"]])
+            row.update(significance(g.get("r_multiple"), bt.get("avg_r"), min_trades))
         rows.append(row)
     return sorted(rows, key=lambda r: (not r["drift"], r["kind"], r["strategy"], r["symbol"]))
 

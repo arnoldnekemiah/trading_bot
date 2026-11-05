@@ -29,8 +29,17 @@ import pandas as pd
 from bot.analytics.metrics import summarize
 from bot.config import RiskConfig, StrategyConfig
 from bot.domain import Side, Signal, SymbolSpec, Tick, Timeframe
-from bot.fills import exit_label, managed_sl, r_multiple, resolve_bar_exit
-from bot.indicators import atr
+from bot.fills import (
+    blended_exit,
+    exit_label,
+    managed_sl,
+    partial_hit,
+    partial_level,
+    r_multiple,
+    resolve_bar_exit,
+    stale,
+)
+from bot.indicators import atr, vol_ratio
 from bot.risk import AccountState, NewsCalendar, Verdict, check_entry, spread_points, trade_group
 from bot.strategies.base import MarketData, Strategy
 from research.backtest.costs import CostModel
@@ -88,7 +97,7 @@ class Backtester:
         self._mgmt = {}
         for s in strat_cfg.symbols if params_for else ():
             mgmt = getattr(params_for(s), "management", None)
-            if mgmt is not None and (mgmt.breakeven_at_r is not None or mgmt.trail_atr_mult is not None):
+            if mgmt is not None and mgmt.enabled:
                 self._mgmt[s] = (mgmt, getattr(params_for(s), "atr_period", 14))
 
     def costs(self, symbol: str) -> CostModel:
@@ -133,36 +142,51 @@ class Backtester:
             atr_t, atr_v = self._atr_cache[sym]
             seg_end = seg.index.as_unit("ns").asi8 + int(fine_step.total_seconds() * 1e9)
         sl, mfe, mae = sig.sl, 0.0, 0.0
+        m = mgmt[0] if mgmt is not None else None
+        # FR-48: partial take-profit (one blended exit price) and the stale exit
+        p_level = partial_level(side, entry, sig.sl, m.partial_tp_r) if m is not None and m.partial_tp_r else None
+        p_frac = m.partial_fraction if m is not None else 0.0
+        partial_px: float | None = None
+        stale_at = open_time + m.stale_after_bars * self.tf if m is not None and m.stale_after_bars else None
+        slip_pts = costs.slippage_points * spec.point
+
+        def done(when: datetime, price: float, reason: str) -> tuple[datetime, float, str, float, float]:
+            return when, spec.round_price(blended_exit(partial_px, p_frac, price)), reason, mfe, mae
+
         for k, ts in enumerate(seg.index):
             spr = costs.spread_price(spreads[k], spec, ts.to_pydatetime())
             hit = resolve_bar_exit(side, sl, sig.tp, highs[k], lows[k], spr, open_bid=opens[k])
             fav = (highs[k] - entry) if side is Side.BUY else (entry - (lows[k] + spr))
             adv = (entry - lows[k]) if side is Side.BUY else ((highs[k] + spr) - entry)
             mfe, mae = max(mfe, fav / risk), max(mae, adv / risk)
+            if p_level is not None and partial_px is None and not (hit and hit.reason != "tp") \
+                    and partial_hit(side, p_level, highs[k], lows[k], spr):
+                partial_px = p_level - side.sign * costs.tp_slippage_points * spec.point
             if hit:
                 reason = hit.reason if hit.reason == "tp" else exit_label(side, entry, sig.sl, sl)
-                slip = costs.slippage_points * spec.point * (reason != "tp")
-                when = ts.to_pydatetime() + fine_step - timedelta(seconds=1)
-                return when, spec.round_price(hit.price - side.sign * slip), reason, mfe, mae
-            if mgmt is not None:
-                m = mgmt[0]
+                slip = (costs.tp_slippage_points if reason == "tp" else costs.slippage_points) * spec.point
+                return done(ts.to_pydatetime() + fine_step - timedelta(seconds=1), hit.price - side.sign * slip, reason)
+            price = closes[k] if side is Side.BUY else closes[k] + spr
+            if stale_at is not None and ts.to_pydatetime() + fine_step >= stale_at:
+                if stale(side, entry, sig.sl, price, m.stale_min_r):
+                    return done(ts.to_pydatetime() + fine_step - timedelta(seconds=1), price - side.sign * slip_pts,
+                                "stale")
+                stale_at = None  # it was in profit at the check: it runs on
+            if mgmt is not None and (m.breakeven_at_r is not None or m.trail_atr_mult is not None):
                 j = int(np.searchsorted(atr_t, seg_end[k], side="right")) - 1
                 a = atr_v[j] if j >= 0 else float("nan")
                 trail = a * m.trail_atr_mult if m.trail_atr_mult is not None and a == a else None
-                price = closes[k] if side is Side.BUY else closes[k] + spr
                 new = managed_sl(side, entry, sig.sl, sl, price, m.breakeven_at_r, trail, m.trail_after_r)
                 if new is not None:
                     sl = spec.round_price(new)
         if sig.expires_at is None:
             last, last_t = sd.bars.iloc[-1], sd.bars.index[-1].to_pydatetime() + self.tf
             t = self._tick(sym, float(last["close"]), float(last["spread"]), last_t)
-            return t.time, t.price_for(side, closing=True), "end", mfe, mae
+            return done(t.time, t.price_for(side, closing=True), "end")
         # time exit at the close of the strategy bar that ends at expires_at (or the last bar before it)
         j = max(sd.bars.index.searchsorted(pd.Timestamp(sig.expires_at - self.tf), side="right") - 1, 0)
         t = self._tick(sym, float(sd.bars["close"].iat[j]), float(sd.bars["spread"].iat[j]), sig.expires_at)
-        slip = costs.slippage_points * spec.point
-        return (sig.expires_at, spec.round_price(t.price_for(side, closing=True) - side.sign * slip), "time",
-                mfe, mae)
+        return done(sig.expires_at, t.price_for(side, closing=True) - side.sign * slip_pts, "time")
 
     def run(self, data: dict[str, SymbolData], start: datetime | None = None,
             end: datetime | None = None) -> BacktestResult:
@@ -245,7 +269,11 @@ class Backtester:
             state = AccountState(equity=realized, day_start_equity=day_start, peak_equity=peak,
                                  open_total=len(open_), open_by_symbol={s: 1 for s in open_},
                                  **{GROUP_FIELD[group]: dict(trades_today)})
-            risk = check_entry(decision.signal, spec, tick, self.risk, state, close_t, self.news)
+            ratio = None
+            if self.risk.adaptive.high_vol_atr_ratio:  # FR-49: the same ratio the live bot computes on its bars
+                lo = max(0, i - hist[sym] + 1)
+                ratio = vol_ratio(sd.bars.iloc[lo:i + 1])
+            risk = check_entry(decision.signal, spec, tick, self.risk, state, close_t, self.news, atr_ratio=ratio)
             if risk.verdict is Verdict.FORCE_OFF:
                 result.forced_off.append((close_t, risk.reason))
                 halted = self.halt_on_force_off

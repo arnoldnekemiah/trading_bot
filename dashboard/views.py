@@ -73,6 +73,15 @@ def _enabled(_api: Api, key: tuple) -> dict[str, list[str]]:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
+def _lab(_api: Api, key: tuple) -> dict[tuple[str, str], dict]:
+    """The lab's verdict per (strategy, symbol) (FR-45), cached a minute."""
+    try:
+        return {(r.get("strategy"), r.get("symbol")): r for r in _api.get("/lab") or []}
+    except ApiError:
+        return {}
+
+
+@st.cache_data(ttl=60, show_spinner=False)
 def _caps(_api: Api, key: tuple) -> dict[str, float | None]:
     try:
         syms = ((_api.get("/configs/risk") or {}).get("data") or {}).get("symbols") or {}
@@ -186,6 +195,18 @@ def _approvals(api: Api) -> None:
                 _report(_call(api.post, f"/signals/{a['signal_id']}/reject"))
 
 
+def fidelity_text(state: dict) -> str:
+    """One line on how faithfully the bot is running today (FR-46, FR-50): candles seen too late, MT5 link losses,
+    pairs paused for a wide spread, the rollover its time exits follow."""
+    paused = state.get("spread_paused") or {}
+    parts = [f"{state.get('missed_candles', 0)} missed candle(s)",
+             f"{state.get('disconnects_today', 0)} MT5 disconnect(s) today",
+             ("paused for spread: " + ", ".join(sorted(paused))) if paused else "no pair paused for spread"]
+    if state.get("rollover_utc"):
+        parts.append(f"rollover {state['rollover_utc']} UTC ({state.get('trading_day', 'utc')} day)")
+    return "Fidelity: " + " · ".join(parts) + "."
+
+
 def live() -> None:
     api = _api()
 
@@ -239,6 +260,7 @@ def live() -> None:
             st.caption(guard_text(state.get("news_guard")))
             if feed_text(state.get("news_status")):
                 st.warning(feed_text(state.get("news_status")), icon=":material/warning:")
+            st.caption(fidelity_text(state))
         with right, ui.card("Next high-impact news"):
             st.markdown(_next_event(state))
             _last_result()
@@ -330,18 +352,25 @@ def _strategy_monitor(api: Api, state: dict) -> None:
     items = [(f"Profile: {prof[0]}", "violet", ":material/tune:"), (f"applied {prof[1]}", "gray")] if prof else \
         [("Profile: custom", "gray", ":material/tune:")]
     ui.badges(items)
-    df = tables.strategy_monitor(state, _enabled(api, _k(api)))
+    df = tables.strategy_monitor(state, _enabled(api, _k(api)), _lab(api, _k(api)))
     if df.empty:
         ui.empty("No strategy has an instrument enabled (Settings, or scripts/set_profile.py).", ":material/rule:")
         return
     sty = df.style.map(lambda v: ui.tone_css("green") if v else "", subset=["signal"]) \
-        .map(lambda v: ui.tone_css("orange") if v == "paused" else "", subset=["switch"])
+        .map(lambda v: ui.tone_css("orange") if v == "paused" else "", subset=["switch"]) \
+        .map(lambda v: ui.tone_css("green" if v.startswith("✅") else "red" if v.startswith("❌") else "gray"),
+             subset=["lab"])
     st.dataframe(sty, hide_index=True,
                  column_config={"decision": st.column_config.TextColumn(width="large"),
+                                "lab": st.column_config.TextColumn(
+                                    help="The strategy lab's verdict on this strategy and pair: walk-forward trades "
+                                         "and R out of sample, then the holdout year. It tested the lab's own best "
+                                         "settings for the pair; the live settings may differ (the profile)."),
                                 "last candle": st.column_config.TextColumn(help="Kampala time of the last closed "
                                                                                  "candle the strategy checked")})
     st.caption("Each strategy checks its rules on every closed candle inside its entry hours; the decision says why "
-               "it did or did not trade. Trades per pair per day: the administrator's limit.")
+               "it did or did not trade. Lab: ✅ held up in testing, ❌ did not (its live results are the forward "
+               "test). Trades per pair per day: the administrator's limit.")
 
 
 def _ai_panel(api: Api, state: dict, scan: dict | None) -> None:
@@ -595,12 +624,22 @@ def analytics() -> None:
             else:
                 st.caption("No data.")
 
-    with ui.card("Costs"):
+    with ui.card("Costs and execution"):
         c = st.columns(4)
         c[0].metric("Avg spread at entry", f"{fmt.num(m.get('avg_spread_points'), 1)} pts")
         c[1].metric("Avg slippage", f"{fmt.num(m.get('avg_slippage_points'), 1)} pts")
         c[2].metric("Commission", fmt.money(m.get("commission")))
         c[3].metric("Swap", fmt.money(m.get("swap")))
+        if any(m.get(k) is not None for k in ("avg_exit_slippage_points", "avg_latency_ms", "avg_mfe_r")):
+            c = st.columns(4)
+            c[0].metric("Avg exit slippage", f"{fmt.num(m.get('avg_exit_slippage_points'), 1)} pts",
+                        help="Exit fill vs the stop/target level or the price asked; positive = worse")
+            c[1].metric("Avg send-to-fill", f"{fmt.num(m.get('avg_latency_ms'), 0)} ms",
+                        help=f"Order attempts per trade: {fmt.num(m.get('avg_attempts'), 2)}")
+            c[2].metric("Losers: best point", f"{ui.signed(m.get('losers_avg_mfe_r'))} R",
+                        help="How far losing trades were in profit before they lost (average MFE)")
+            c[3].metric("Winners: worst point", f"{ui.signed(m.get('winners_avg_mae_r'))} R",
+                        help="How far winning trades went against the entry first (average MAE)")
     c1, c2 = st.columns([3, 1], vertical_alignment="center")
     with c1, st.expander("Table view", icon=":material/table:"):
         rows = [{"group": f"{k.removeprefix('by_')}: {g}", **{x: v.get(x) for x in ("trades", "win_rate", "net_profit",
@@ -673,6 +712,13 @@ def trade_detail(api: Api, trade_id: int) -> None:
         c = st.columns(2)
         c[0].metric("Slippage", f"{fmt.num(trade.get('slippage_points'), 1)} pts")
         c[1].metric("Spread at entry", f"{fmt.num(trade.get('spread_at_entry'), 1)} pts")
+        if trade.get("mfe_r") is not None or trade.get("exit_slippage_points") is not None:
+            c = st.columns(2)
+            sent = f"Sent in {fmt.num(trade.get('latency_ms'), 0)} ms, {trade.get('attempts') or 1} attempt(s)"
+            c[0].metric("Exit slippage", f"{fmt.num(trade.get('exit_slippage_points'), 1)} pts", help=sent)
+            excursion = f"{ui.signed(trade.get('mfe_r'))} / -{fmt.num(trade.get('mae_r'), 2)} R"
+            c[1].metric("Best / worst point", excursion,
+                        help="How far the trade went for and against the entry (MFE / MAE), against the stop")
         st.markdown(f"**Why:** {sig.get('reason', '-')}")
         versions = (f" · config v{trade.get('config_version')}, risk v{trade.get('risk_config_version')}"
                     if _is_admin() else "")  # the administrator's config versions mean nothing to a client

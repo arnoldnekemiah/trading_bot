@@ -475,6 +475,14 @@ def _trade_frequency(api, t: dict) -> None:
         c = st.columns(3)
         scalp_day = _int_field(c[2], "Scalping: trades per pair per day", t.get("scalp_trades_per_day"),
                                "Scalping on Gold's own count (Strategies → Scalping on Gold)", "tf_scalp_day", hi=50)
+        scopes = {"pair": "One count per pair, shared by all rule strategies",
+                  "strategy_pair": "Each rule strategy its own count per pair (as the lab tested them)"}
+        current_scope = t.get("rule_trades_scope") or "pair"
+        scope = c[0].selectbox("Rule strategies: whose turn the daily count is", list(scopes),
+                               index=list(scopes).index(current_scope if current_scope in scopes else "pair"),
+                               format_func=scopes.get, key="tf_scope",
+                               help="Shared: the first strategy to fire on a pair takes the day, the others are "
+                                    "blocked. Own count: every strategy gets the trades its backtest assumed.")
         if ai_trading():
             grades = c[0].multiselect("AI: grades it trades by itself", GRADES, default=ai.get("auto_grades") or [],
                                       key="tf_grades", help="Other grades ask Yes/No (entry plans: paper)")
@@ -488,8 +496,53 @@ def _trade_frequency(api, t: dict) -> None:
                 if lim.get(k) is not None or v != 1:  # an unset limit stays unset unless changed
                     limits[k] = v
             _save_risk(api, {"max_trades_per_symbol_per_day": rules_day, "scalp_trades_per_symbol_per_day": scalp_day,
-                             "limits": limits, "ai": new_ai},
+                             "trades_per_day_scope": scope, "limits": limits, "ai": new_ai},
                        "trade limits from Administration → Instruments", "Trade limits saved.")
+
+
+def _opt_field(col, label: str, current, help: str, key: str, hi: float = 100.0, step: float = 1.0,
+               fmt: str = "%g") -> float | None:
+    """A number field where 0 means off (saved as null)."""
+    v = col.number_input(label, min_value=0.0, max_value=float(hi), value=float(current or 0), step=step, key=key,
+                         help=help + " 0 = off.", format=fmt)
+    return v or None
+
+
+def _loss_brakes(api, t: dict) -> None:
+    """Portfolio brakes (FR-49): weekly loss, open risk, currency cap, per-strategy pauses and the drift auto-pause.
+    All off by default; the administrator switches them on, saved as one risk config version."""
+    b = t.get("brakes") or {}
+    sp = b.get("strategy_pause") or {}
+    with ui.card("Brakes"):
+        st.caption("Each brake is off until you set it. The daily loss and drawdown limits (Settings) stay as they "
+                   "are; these add a weekly limit, a cap on the risk open at once, a currency cap, and pauses per "
+                   "strategy and pair that switch a pair off by itself (you switch it back on from the Live page).")
+        c = st.columns(3)
+        weekly = _opt_field(c[0], "Weekly loss limit (%)", b.get("max_weekly_loss_pct"),
+                            "The bot's own trades since Monday; hit -> Off.", "brk_weekly", step=0.5)
+        open_risk = _opt_field(c[1], "Max risk open at once (%)", b.get("max_open_risk_pct"),
+                               "Open positions' risk to their stops plus the new trade's, % of equity.", "brk_open",
+                               step=0.5)
+        cap = _opt_field(c[2], "Currency cap (trades per currency direction)", b.get("max_same_currency_direction"),
+                         "No new entry when this many open trades already hold the same currency the same way "
+                         "(EURUSD sell + GBPUSD sell are both long USD).", "brk_cap", hi=20)
+        c = st.columns(3)
+        losses = _opt_field(c[0], "Pause a pair after N losses in a row", sp.get("max_consecutive_losses"),
+                            "Closed live trades of that strategy and pair.", "brk_losses", hi=50)
+        day_r = _opt_field(c[1], "Pause a pair after R lost today", sp.get("max_daily_loss_r"),
+                           "Summed R of that strategy and pair's trades closed today.", "brk_day_r", hi=50,
+                           step=0.5)
+        auto = c[2].toggle("Drift auto-pause", value=bool(b.get("drift_auto_pause")), key="brk_drift",
+                           help="Once a trading day, switch off a live pair whose average R is at least two standard "
+                                "errors below its backtest's (20+ trades). Off: the daily Telegram message with its "
+                                "switch-off buttons only.")
+        if st.button("Save brakes", key="brk_save", icon=":material/save:"):
+            _save_risk(api, {"max_weekly_loss_pct": weekly, "max_open_risk_pct": open_risk,
+                             "max_same_currency_direction": None if cap is None else int(cap),
+                             "strategy_pause": {"max_consecutive_losses": None if losses is None else int(losses),
+                                                "max_daily_loss_r": day_r},
+                             "drift_auto_pause": bool(auto)},
+                       "brakes from Administration → Instruments", "Brakes saved.")
 
 
 def instruments() -> None:
@@ -506,6 +559,7 @@ def instruments() -> None:
     if not t:
         return
     _trade_frequency(api, t)
+    _loss_brakes(api, t)
     rows = t.get("instruments") or []
     offered_now = t.get("offered") or []
     if not offered_now:

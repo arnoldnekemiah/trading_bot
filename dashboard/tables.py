@@ -81,7 +81,7 @@ def symbol_choices(configs: list[dict]) -> list[str]:
 STRATEGY_LABEL = {"ai_chart": "🤖 AI chart", "manual": "✋ Manual test", "order_block": "Order blocks",
                   "supply_demand": "Supply & demand", "session_breakout": "Session breakout",
                   "volume_profile": "Volume profile", "quiet_range": "Quiet range",
-                  "scalp_reversion": "⚡ Scalping (Gold)"}
+                  "scalp_reversion": "⚡ Scalping (Gold)", "trend_pullback": "Trend pullback (H1)"}
 SIDE_LABEL = {"buy": "▲ Buy", "sell": "▼ Sell"}
 
 
@@ -150,8 +150,25 @@ def market_watch(state: dict, caps: dict[str, float | None], configs: dict[str, 
     return rows
 
 
-def strategy_monitor(state: dict, configs: dict[str, list[str]]) -> pd.DataFrame:
-    """Every enabled strategy/instrument with its switch, last checked candle and the decision (why or why not)."""
+LAB_ICON = {"holds up": "✅", "weak evidence": "⚠️", "not better than chance": "⚠️", "too few trades": "⚪",
+            "FAILED the holdout": "❌", "FAILED out of sample": "❌"}
+
+
+def lab_text(result: dict | None) -> str:
+    """The lab's verdict on one strategy and pair in a few words (FR-45): walk-forward trades and R, the estimate,
+    and (FR-47) the t-stat of the average R when the lab computed it."""
+    if not result:
+        return "not tested"
+    verdict = str(result.get("verdict") or "?")
+    t = result.get("oos_t_stat")
+    return (f"{LAB_ICON.get(verdict, '')} {verdict.lower()} · {result.get('oos_trades') or 0} trades "
+            f"{float(result.get('oos_sum_r') or 0):+.1f}R" + (f" · t {float(t):.1f}" if t is not None else "")).strip()
+
+
+def strategy_monitor(state: dict, configs: dict[str, list[str]],
+                     lab: dict[tuple[str, str], dict] | None = None) -> pd.DataFrame:
+    """Every enabled strategy/instrument with its switch, the lab's verdict on it, the last checked candle and the
+    decision (why or why not)."""
     decisions = state.get("decisions") or {}
     switches = state.get("switches") or {}
     rows = []
@@ -160,13 +177,15 @@ def strategy_monitor(state: dict, configs: dict[str, list[str]]) -> pd.DataFrame
             d = decisions.get(f"{name}:{sym}") or {}
             on = switches.get(name, True) and switches.get(f"{name}:{sym}", True)
             rows.append({"strategy": strategy_label(name), "pair": sym, "switch": "on" if on else "paused",
+                         "lab": lab_text((lab or {}).get((name, sym))),
                          "last candle": fmt.local(d.get("candle_utc"), False) if d else "-",
                          "decision": d.get("reason") or "waiting for the next closed candle",
                          "signal": "✅ signal" if d.get("signal") else ""})
-    return pd.DataFrame(rows, columns=["strategy", "pair", "switch", "last candle", "decision", "signal"])
+    return pd.DataFrame(rows, columns=["strategy", "pair", "switch", "lab", "last candle", "decision", "signal"])
 
 
-VERDICT_TONE = {"holds up": "green", "FAILED the holdout": "red", "FAILED out of sample": "red"}
+VERDICT_TONE = {"holds up": "green", "weak evidence": "orange", "not better than chance": "orange",
+                "too few trades": "gray", "FAILED the holdout": "red", "FAILED out of sample": "red"}
 
 
 def scalping_card(status: dict) -> dict:

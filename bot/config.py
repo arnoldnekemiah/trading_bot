@@ -75,6 +75,9 @@ class Settings(BaseSettings):
 
     log_file_level: str = "INFO"  # logs/<component>.jsonl level; DEBUG logs every MT5 call (~700 MB/day)
     loop_interval_s: float = 0.5
+    # A candle that closed while the bot was down or reconnecting is still evaluated when its close is at most
+    # this many seconds ago (FR-46); older ones are counted as missed. 0 = never catch up.
+    candle_catch_up_s: int = 120
     heartbeat_interval_s: float = 5.0
     heartbeat_stale_s: float = 20.0
     display_tz: str = "Africa/Kampala"
@@ -117,10 +120,16 @@ class RiskLimits(BaseModel):
     max_open_trades_per_symbol: int | None = Field(None, ge=1)
 
 
+DEFAULT_DEVIATION_POINTS = 10
+
+
 class SymbolRisk(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     max_spread_points: float | None = Field(None, gt=0)
+    # Max price deviation (points) a market order accepts (FR-46). Null = half the spread cap, at least 10 points:
+    # a fixed 10 points was $0.01 on gold and invited requotes.
+    deviation_points: int | None = Field(None, ge=0)
 
 
 class NewsGuard(BaseModel):
@@ -187,11 +196,32 @@ class AiLimits(BaseModel):
         return self
 
 
+class StrategyPause(BaseModel):
+    """Per strategy and pair brakes (FR-49, owner-set, null = off): the pair is switched off (audited, alerted; the
+    owner switches it back on) after this many losing live trades in a row, or once its closed trades today sum to
+    this many R lost."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_consecutive_losses: int | None = Field(None, ge=2)
+    max_daily_loss_r: float | None = Field(None, gt=0)
+
+
 class RiskConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     version: int = 1
     limits: RiskLimits = RiskLimits()
+    # Portfolio brakes (FR-49, owner-set, null = off). Weekly loss: the bot's own trades since Monday's trading day
+    # start, in % as the daily limit, hit -> Off. Open risk: no new entry when the open bot positions' risk to their
+    # stops plus the new trade's exceeds this % of equity.
+    max_weekly_loss_pct: float | None = Field(None, gt=0, le=100)
+    max_open_risk_pct: float | None = Field(None, gt=0, le=100)
+    strategy_pause: StrategyPause = StrategyPause()
+    # FR-49: switch a strategy-pair off by itself when its live results fall significantly below its backtest
+    # (bot.analytics.scorecards drift rows with `significant`, checked once a trading day); off = the daily
+    # Telegram message with its switch-off buttons only
+    drift_auto_pause: bool = False
     symbols: dict[str, SymbolRisk] = {}
     spread_breach_seconds: int = Field(120, ge=1)
     # MT5 link lost while trading: keep the owner's mode (no orders can be sent anyway) for this long, then fall
@@ -206,7 +236,16 @@ class RiskConfig(BaseModel):
     # (scales with the trade: 20 points is nothing on gold), and optionally more than an absolute number of points.
     max_entry_drift_r: float = Field(0.3, gt=0)
     max_entry_drift_points: float | None = Field(None, ge=0)
+    # Broker rollover (swap) time, UTC: "HH:MM", or "auto" = the broker's server midnight, from the terminal's
+    # server-time offset (follows the broker's daylight saving; FR-46). The zone/scalp time exits follow it.
     rollover_utc: str = "21:00"
+    # The day the daily loss limit and the trades-per-day counts run on (FR-46): "utc" = the UTC calendar day;
+    # "broker" = from one rollover to the next (the broker's trading day, as the statement shows it).
+    trading_day: Literal["utc", "broker"] = "utc"
+    # Whose turn a trades-per-pair-per-day count is (FR-46): "pair" = all rule strategies share one count per pair
+    # (the first to fire takes the day); "strategy_pair" = each strategy has its own count per pair, which is what
+    # every single-engine backtest assumed. The scalping strategy and the AI keep their own counts either way.
+    trades_per_day_scope: Literal["pair", "strategy_pair"] = "pair"
     crypto_block_over_rollover: bool = True
     # The drawdown limit measures from the peak of the bot's own result since this ISO-8601 instant (UTC). Balance
     # changes no longer move it (each trade counts in % of the equity it was sized on); the owner sets this to start
@@ -246,6 +285,13 @@ class RiskConfig(BaseModel):
             raise ValueError(f"drawdown_peak_since must be an ISO-8601 date/time, got {v!r}") from e
         return v
 
+    @field_validator("rollover_utc")
+    @classmethod
+    def _rollover(cls, v: str) -> str:
+        if v != "auto":
+            parse_hhmm(v)
+        return v
+
     @property
     def drawdown_peak_since_dt(self) -> datetime | None:
         if self.drawdown_peak_since is None:
@@ -253,8 +299,21 @@ class RiskConfig(BaseModel):
         dt = datetime.fromisoformat(self.drawdown_peak_since)
         return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
+    @property
+    def rollover_is_auto(self) -> bool:
+        return self.rollover_utc == "auto"
+
     def symbol(self, base: str) -> SymbolRisk:
         return self.symbols.get(base, SymbolRisk())
+
+    def deviation_for(self, base: str) -> int:
+        """Max price deviation (points) for a market order on `base`: the owner's value, else half the spread cap
+        and at least DEFAULT_DEVIATION_POINTS."""
+        s = self.symbol(base)
+        if s.deviation_points is not None:
+            return s.deviation_points
+        cap = s.max_spread_points
+        return max(DEFAULT_DEVIATION_POINTS, int(round(cap / 2))) if cap else DEFAULT_DEVIATION_POINTS
 
     def max_trades_per_day(self, group: str) -> int:
         """Trades per pair per UTC day of a trade group (bot.risk.trade_group): the AI scanner's own count, the
@@ -316,6 +375,30 @@ class Management(BaseModel):
     breakeven_at_r: float | None = Field(None, gt=0)
     trail_atr_mult: float | None = Field(None, gt=0)
     trail_after_r: float | None = Field(None, gt=0)
+    # FR-48 exits, lab-tested first (research/exits.py), all off by default:
+    # partial take-profit: close partial_fraction of the position once the trade is partial_tp_r R in profit, the
+    # rest runs to the target (needs at least two minimum lots live);
+    partial_tp_r: float | None = Field(None, gt=0)
+    partial_fraction: float = Field(0.5, gt=0, lt=1)
+    # stale exit: close a trade that is less than stale_min_r R in profit stale_after_bars strategy bars after entry
+    stale_after_bars: int | None = Field(None, ge=1)
+    stale_min_r: float = Field(0.3, ge=0)
+
+    @property
+    def enabled(self) -> bool:
+        return any(v is not None for v in (self.breakeven_at_r, self.trail_atr_mult, self.partial_tp_r,
+                                           self.stale_after_bars))
+
+
+class VolBand(BaseModel):
+    """Volatility filter (FR-48): trade only while the ATR's percentile rank over the last lookback_bars bars lies
+    inside [min_percentile, max_percentile] (the quiet-range engine's idea, for the gold strategies)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lookback_bars: int = Field(1920, ge=50)  # 20 days of M15
+    min_percentile: float = Field(0, ge=0, le=100)
+    max_percentile: float = Field(100, ge=0, le=100)
 
 
 class QuietRangeParams(BaseModel):
@@ -378,6 +461,10 @@ class TradeExit(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     rr: float = Field(2.0, gt=0)  # take profit at rr x the initial risk
+    # FR-48: "structure" targets the next opposing level (zones: the nearest opposite zone or confirmed swing) when
+    # it is at least min_target_r R away, else rr x the risk as before
+    tp: Literal["rr", "structure"] = "rr"
+    min_target_r: float = Field(1.0, gt=0)
     sl_buffer_atr: float = Field(0.2, ge=0)  # SL beyond the zone/level by this many ATR
     min_stop_atr: float = Field(0.0, ge=0)  # skip signals whose stop is smaller than this many ATR (0 = off)
     max_stop_atr: float | None = Field(None, gt=0)  # ... or larger than this many ATR (null = off)
@@ -412,8 +499,35 @@ class ZoneParams(BaseModel):
     ema_period: int = Field(200, ge=5)
     htf_trend: HtfTrend = "none"
     session: SessionWindow = SessionWindow()
+    vol_band: VolBand | None = None  # FR-48, null = off
     exit: TradeExit = TradeExit()
     management: Management = Management()
+
+
+class TrendPullbackParams(BaseModel):
+    """Trend-following on H1 (FR-48): with the mid EMA above the slow EMA and price above the mid EMA (an uptrend;
+    mirrored for a downtrend), buy the candle that closes back above the fast EMA after a pullback touched it within
+    the last pullback_bars bars. SL below the pullback's low minus sl_buffer_atr x ATR, TP at exit.rr x risk, time
+    exit after exit.max_hold_minutes (days, not hours: swaps are paid, the trade runs over the rollover)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    atr_period: int = Field(14, ge=2)
+    ema_fast: int = Field(20, ge=3)
+    ema_mid: int = Field(50, ge=5)
+    ema_slow: int = Field(200, ge=10)
+    pullback_bars: int = Field(3, ge=1, le=20)  # the touch of the fast EMA must be within this many bars
+    buffer_atr: float = Field(0.2, ge=0)  # how close to the fast EMA counts as a touch, in ATR
+    htf_trend: HtfTrend = "none"
+    vol_band: VolBand | None = None
+    exit: TradeExit = TradeExit(rr=2.0, sl_buffer_atr=0.3, max_hold_minutes=3 * 24 * 60, exit_before_rollover=False)
+    management: Management = Management()
+
+    @model_validator(mode="after")
+    def _emas(self) -> TrendPullbackParams:
+        if not self.ema_fast < self.ema_mid < self.ema_slow:
+            raise ValueError("need ema_fast < ema_mid < ema_slow")
+        return self
 
 
 class SessionBreakoutParams(BaseModel):
@@ -432,9 +546,13 @@ class SessionBreakoutParams(BaseModel):
     sl: Literal["range_mid", "range_opposite", "atr"] = "range_mid"
     sl_atr_mult: float = Field(1.5, gt=0)
     rr: float = Field(1.5, gt=0)
+    # FR-48: "prev_day" targets the previous day's high (buy) / low (sell) when at least min_target_r R away
+    tp: Literal["rr", "prev_day"] = "rr"
+    min_target_r: float = Field(1.0, gt=0)
     trend_filter: Literal["none", "ema"] = "none"
     ema_period: int = Field(200, ge=5)
     htf_trend: HtfTrend = "none"
+    vol_band: VolBand | None = None  # FR-48, null = off
     management: Management = Management()
 
     @field_validator("range_start_utc", "range_end_utc", "entry_end_utc", "exit_utc")
@@ -540,12 +658,13 @@ PARAMS_BY_STRATEGY: dict[str, type[BaseModel]] = {
     "session_breakout": SessionBreakoutParams,
     "volume_profile": VolumeProfileParams,
     "scalp_reversion": ScalpParams,
+    "trend_pullback": TrendPullbackParams,
 }
 
 
 def uses_trade_exit(strategy: str) -> bool:
     """Engines whose exits are a TradeExit (`exit.rollover_utc` must follow the risk config's rollover)."""
-    return PARAMS_BY_STRATEGY.get(strategy) in (ZoneParams, VolumeProfileParams, ScalpParams)
+    return PARAMS_BY_STRATEGY.get(strategy) in (ZoneParams, VolumeProfileParams, ScalpParams, TrendPullbackParams)
 
 
 class StrategyConfig(BaseModel):

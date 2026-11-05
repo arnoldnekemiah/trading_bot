@@ -51,6 +51,8 @@ def trade_report(repo, trade_id: int) -> bytes:
             "requested entry": t.requested_price, "slippage (points)": t.slippage_points,
             "spread at entry (points)": t.spread_at_entry, "stop loss": t.initial_sl, "take profit": t.tp,
             "closed (UTC)": t.close_time, "exit": t.close_price, "close reason": t.close_reason,
+            "exit slippage (points)": t.exit_slippage_points, "send-to-fill (ms)": t.latency_ms,
+            "order attempts": t.attempts, "best point (R)": t.mfe_r, "worst point (R)": t.mae_r,
             "result (R)": t.r_multiple, "profit": t.profit, "commission": t.commission, "swap": t.swap,
             "net": net, "approved by": sig.decided_by if sig else None})
     if sig is not None:

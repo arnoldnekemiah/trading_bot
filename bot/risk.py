@@ -38,6 +38,36 @@ def split_trade_counts(counts: dict[tuple[str, str], int]) -> dict[str, dict[str
     return out
 
 
+def daily_count(counts: dict[tuple[str, str], int], signal: Signal, cfg: RiskConfig) -> tuple[int, list[str]]:
+    """(trades today that use up `signal`'s turn, the strategies that made them) from {(symbol, strategy): n}.
+    The signal's trade group counts (rule / scalp / ai); with trades_per_day_scope "strategy_pair" a rule
+    strategy counts only its own trades on the pair (FR-46), as its single-engine backtest did."""
+    group = trade_group(signal.strategy)
+    if group == "rule" and cfg.trades_per_day_scope == "strategy_pair":
+        n = counts.get((signal.symbol, signal.strategy), 0)
+        return n, [signal.strategy] if n else []
+    used = [(s, n) for (sym, s), n in counts.items() if sym == signal.symbol and trade_group(s) == group and n]
+    return sum(n for _, n in used), sorted(s for s, _ in used)
+
+
+def rollover_from_offset(offset_s: int) -> str:
+    """The broker's server midnight as HH:MM UTC, from server time minus UTC in seconds (a server on UTC+3 rolls
+    over at 21:00 UTC; UTC+2 in its winter: 22:00)."""
+    secs = (-int(offset_s)) % 86400
+    return f"{secs // 3600:02d}:{secs % 3600 // 60:02d}"
+
+
+def day_start(now: datetime, trading_day: str, rollover_utc: str) -> datetime:
+    """Start of the trading day `now` is in: the UTC midnight, or (trading_day "broker") the last rollover at or
+    before `now` (FR-46)."""
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if trading_day != "broker":
+        return midnight
+    h, m = parse_hhmm(rollover_utc)
+    roll = midnight.replace(hour=h, minute=m)
+    return roll if roll <= now else roll - timedelta(days=1)
+
+
 class Verdict(StrEnum):
     ALLOW = "allow"
     BLOCK = "block"
@@ -83,7 +113,12 @@ class AccountState:
     bot_drawdown: float | None = None  # money below the peak of the bot's cumulative net result (incl. floating)
     bot_day_pct: float | None = None  # bot_pnl_today in % (BotResult.day_pct)
     bot_drawdown_pct: float | None = None  # the bot's drawdown in % (BotResult.drawdown_pct)
+    bot_week_pct: float | None = None  # the bot's result this trading week in % (FR-49 weekly loss limit)
+    open_risk_pct: float = 0.0  # the open bot positions' risk to their stops, % of equity (FR-49 open-risk cap)
     open_positions: list[tuple[str, str]] = field(default_factory=list)  # (symbol, side) of the bot's open trades
+    # {(symbol, strategy): trades today}, the raw counts behind the three dicts above; when set, daily_count()
+    # decides whose turn a signal uses (trades_per_day_scope, FR-46)
+    trade_counts: dict[tuple[str, str], int] = field(default_factory=dict)
 
     def today_for(self, group: str) -> dict[str, int]:
         """Trades per pair today of a trade group (trade_group): each group has its own daily count."""
@@ -102,6 +137,24 @@ class AccountState:
         if self.bot_drawdown_pct is not None:
             return self.bot_drawdown_pct
         return max(0.0, (self.peak_equity - self.equity) / self.peak_equity * 100) if self.peak_equity else 0.0
+
+    @property
+    def weekly_loss_pct(self) -> float:
+        return max(0.0, -self.bot_week_pct) if self.bot_week_pct is not None else 0.0
+
+
+def open_risk(positions: list, specs: dict) -> float:
+    """Money the open positions would lose at their current stops (FR-49): (entry - SL) x lots in account currency,
+    nothing for a stop already at or beyond the entry. `specs`: symbol -> SymbolSpec."""
+    total = 0.0
+    for p in positions:
+        spec = specs.get(p.symbol)
+        if spec is None or not p.sl:
+            continue
+        dist = (p.price_open - p.sl) * p.side.sign
+        if dist > 0:
+            total += dist / spec.tick_size * spec.tick_value * p.volume
+    return round(total, 2)
 
 
 @dataclass(frozen=True)
@@ -223,16 +276,42 @@ def account_breach(state: AccountState, cfg: RiskConfig) -> str | None:
         return f"daily loss {state.daily_loss_pct:.2f}% >= limit {lim.max_daily_loss_pct}%"
     if lim.max_drawdown_pct is not None and state.drawdown_pct >= lim.max_drawdown_pct:
         return f"drawdown {state.drawdown_pct:.2f}% >= limit {lim.max_drawdown_pct}%"
+    if cfg.max_weekly_loss_pct is not None and state.weekly_loss_pct >= cfg.max_weekly_loss_pct:
+        return f"weekly loss {state.weekly_loss_pct:.2f}% >= limit {cfg.max_weekly_loss_pct}%"
     return None
 
 
+def entry_drift(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig) -> tuple[str | None, float]:
+    """(why the price has moved too far from the signal's entry to send it, else None; the move in points). The
+    cap is max_entry_drift_r of the stop distance and, when set, max_entry_drift_points (FR-12, FR-46: Approve, Auto
+    and owner-confirmed trades alike; an executor's signals can be up to feed_max_age_s old)."""
+    moved = abs(tick.price_for(signal.side) - signal.entry)
+    drift_r = moved / signal.risk_distance if signal.risk_distance else 0.0
+    pts = moved / spec.point
+    cap = cfg.max_entry_drift_points
+    if drift_r > cfg.max_entry_drift_r or (cap is not None and pts > cap):
+        return f"price moved {pts:.0f} pts ({drift_r:.2f} of the stop distance) since the signal", pts
+    return None, pts
+
+
+def max_drift_price(signal: Signal, spec: SymbolSpec, cfg: RiskConfig) -> float:
+    """The most the fill price may move from `signal.entry` (price units), for the order manager's retries."""
+    out = cfg.max_entry_drift_r * signal.risk_distance
+    if cfg.max_entry_drift_points is not None:
+        out = min(out, cfg.max_entry_drift_points * spec.point)
+    return out
+
+
 def entry_guards(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, now: datetime,
-                 news: NewsCalendar | None, trades_today: int, *, strict: bool) -> str | None:
+                 news: NewsCalendar | None, trades_today: int, *, strict: bool,
+                 used_by: list[str] | None = None) -> str | None:
     if signal.expires_at is not None and now >= signal.expires_at:
         return "window already closed"
     cap = cfg.max_trades_per_day(trade_group(signal.strategy))
     if trades_today >= cap:
-        return f"already traded {signal.symbol} today" + (f" ({trades_today} of max {cap})" if cap > 1 else "")
+        who = [s for s in used_by or [] if s != signal.strategy]
+        return (f"already traded {signal.symbol} today" + (f" ({trades_today} of max {cap})" if cap > 1 else "")
+                + (f" (by {', '.join(who)})" if who else ""))
     max_spread = cfg.symbol(signal.symbol).max_spread_points
     spr = spread_points(tick, spec)
     if max_spread is None:
@@ -287,8 +366,11 @@ def check_entry(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, s
         return RiskDecision(Verdict.BLOCK, f"open trades {state.open_total} >= max {lim.max_open_trades_total}")
     if state.open_by_symbol.get(signal.symbol, 0) >= lim.max_open_trades_per_symbol:
         return RiskDecision(Verdict.BLOCK, f"open trades on {signal.symbol} >= max {lim.max_open_trades_per_symbol}")
-    today = state.today_for(trade_group(signal.strategy))
-    guard = entry_guards(signal, spec, tick, cfg, now, news, today.get(signal.symbol, 0), strict=True)
+    if state.trade_counts:
+        n_today, used_by = daily_count(state.trade_counts, signal, cfg)
+    else:
+        n_today, used_by = state.today_for(trade_group(signal.strategy)).get(signal.symbol, 0), []
+    guard = entry_guards(signal, spec, tick, cfg, now, news, n_today, strict=True, used_by=used_by)
     if guard:
         return RiskDecision(Verdict.BLOCK, guard)
     exposure = exposure_block(signal.symbol, signal.side.value, state.open_positions, cfg.max_same_currency_direction)
@@ -299,6 +381,11 @@ def check_entry(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, s
                          cfg.min_lot_max_risk_pct)
     if size.volume <= 0:
         return RiskDecision(Verdict.BLOCK, size.reason or "zero size", risk_pct=risk_pct)
+    if cfg.max_open_risk_pct is not None and state.equity > 0:  # FR-49: the portfolio's risk to the stops
+        total = state.open_risk_pct + size.risk_amount / state.equity * 100
+        if total > cfg.max_open_risk_pct:
+            return RiskDecision(Verdict.BLOCK, f"open risk would be {total:.2f}% of equity > max "
+                                               f"{cfg.max_open_risk_pct:g}% ({state.open_risk_pct:.2f}% already open)")
     if size.reason:  # the minimum lot of a small account: more than risk_pct is at risk
         return RiskDecision(Verdict.ALLOW, f"{size.volume} lots risking {size.risk_amount:.2f} ({size.reason})",
                             volume=size.volume, risk_pct=size.risk_amount / state.equity * 100)

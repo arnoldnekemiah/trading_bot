@@ -14,14 +14,21 @@
    never depends on earlier trades (one per symbol per day, no account limits), so slicing a full run by date
    equals separate runs.
 3. Per symbol, the engine with the best walk-forward OUT-OF-SAMPLE result is chosen (never the holdout).
-   Its final parameters are the best on the whole in-sample period.
+   Its final parameters are the STABILITY pick (FR-47, research/evidence.py): the setting positive in most
+   walk-forward test windows whose grid neighbours agree, not the in-sample best (which is reported beside it).
+   Every pair also gets its evidence: the t-stat and bootstrap interval of the out-of-sample average R, how often
+   the best of N settings with no edge would look as good (best-of-N p), the result with the spread 1.5x wider,
+   with the historical news blackout (research/news_history.py) and by market regime (trend / range, calm / busy).
+   The verdict grades a positive result: too few trades, not better than chance, weak evidence, holds up.
 4. The last 12 months (holdout) are evaluated once for every engine's final parameters, as validation. The report
-   counts how often this holdout has been looked at (research/holdout_looks.json): it is validation, not
-   out-of-sample, after the first look.
+   counts how often this holdout has been looked at (research/holdout_looks.json; every analysis counts, cached
+   re-runs included): it is validation, not out-of-sample, after the first look.
 5. Max spread per symbol is suggested from the chosen engine's real trading window (p95 spread x 1.5).
 6. Portfolio holdout with the OWNER's risk settings (missing spread caps filled with the suggestions; research
    risk only when the owner's limits themselves are unset, and the report says so), Monte Carlo, spread stress,
-   NFP-day split, PRD criteria.
+   NFP-day split, PRD criteria; the chosen engines' walk-forward trades merged under the LIVE rules (daily count,
+   open-trade caps, currency cap). Slippage comes from the live bot's measured fills when
+   research/data/live_execution.csv (scripts/export_execution.py) has enough trades.
 7. Outputs: reports/research/research_<ts>.pdf (also docs/research-report.pdf), docs/research-report.md,
    research/reports/*.csv. --write-config enables ONLY the symbols that pass (every other engine gets
    symbols: []), writes their per-symbol overrides and max spreads into config/ (limits are never written: they
@@ -64,10 +71,14 @@ from bot.config import (
     parse_hhmm,
     uses_trade_exit,
 )
+from bot.news import StaticCalendar
+from bot.news import load_csv as load_news_csv
 from bot.reporting.pdf import PdfReport, add_performance, line_figure
 from bot.strategies import STRATEGIES
 from bot.strategies.structure import clock_minutes, in_window
+from bot.strategy_admin import lab_verdict as verdict_of
 from bot.synthetic import resample
+from research import evidence
 from research.backtest.costs import CostModel
 from research.backtest.engine import TRADE_COLUMNS, Backtester, SymbolData, research_risk_config
 from research.data_io import REPORTS_DIR, load_bars, load_spec
@@ -87,7 +98,16 @@ SLIPPAGE_POINTS = {"XAUUSD": 30, "GBPUSD": 3, "EURUSD": 2, "USDJPY": 3, "BTCUSD"
 PDF_DIR = PROJECT_ROOT / "reports" / "research"
 RESULTS_CACHE = REPORTS_DIR / "lab_results.parquet"
 HOLDOUT_LOOKS = PROJECT_ROOT / "research" / "holdout_looks.json"
-LAB_RESULTS_DIR = PROJECT_ROOT / "config" / "lab"  # tagged runs' results for the dashboard (--tag)
+LAB_RESULTS_DIR = PROJECT_ROOT / "config" / "lab"  # each run's verdicts for the dashboard (FR-43, FR-45)
+NEWS_HISTORY = PROJECT_ROOT / "research" / "data" / "news" / "history.csv"  # research/news_history.py (FR-47)
+LIVE_EXECUTION = PROJECT_ROOT / "research" / "data" / "live_execution.csv"  # scripts/export_execution.py (FR-46)
+LIVE_SLIPPAGE: dict[str, dict] = {}  # per symbol, the broker's measured slippage; costs_for() prefers it (FR-47)
+SPREAD_STRESS_X = 1.5  # the verdict's spread stress: every trade's R with the spread this much wider
+
+
+def lab_result_name(tag: str | None) -> str:
+    """config/lab/<tag>.json for a tagged run, main.json for the main lab."""
+    return f"{tag or 'main'}.json"
 STARTING_EQUITY = 10_000.0
 
 _DATA: dict = {}
@@ -108,8 +128,21 @@ def nested(params: dict) -> dict:
 
 
 def costs_for(symbol: str, rollover_utc: str, **kw) -> CostModel:
-    return CostModel(commission_per_lot_side=0.0, slippage_points=SLIPPAGE_POINTS.get(symbol, 2),
+    """Exness Standard costs for `symbol`: the live bot's measured slippage (LIVE_SLIPPAGE, FR-47) when it has
+    enough trades, else the lab's assumption; take-profit slippage only when measured."""
+    live = LIVE_SLIPPAGE.get(symbol) or {}
+    slip = live["entry"] if live.get("entry") is not None else SLIPPAGE_POINTS.get(symbol, 2)
+    return CostModel(commission_per_lot_side=0.0, slippage_points=slip, tp_slippage_points=live.get("tp_exit") or 0.0,
                      rollover_utc=rollover_utc, **kw)
+
+
+def slippage_note() -> str:
+    if not LIVE_SLIPPAGE:
+        return (f"slippage {SLIPPAGE_POINTS} points (lab assumption; run scripts/export_execution.py after live "
+                "trades to replace it with the broker's measured fills)")
+    measured = ", ".join(f"{s}: {v['entry']} in / {v['tp_exit'] or 0} out ({v['trades']} trades)"
+                         for s, v in sorted(LIVE_SLIPPAGE.items()))
+    return f"slippage from the live bot's fills (points): {measured}; other symbols {SLIPPAGE_POINTS}"
 
 
 def pf_r(t: pd.DataFrame) -> float:
@@ -246,16 +279,34 @@ def load_results(path: Path) -> dict[tuple[str, str], dict[str, pd.DataFrame]]:
     return out
 
 
-def bump_holdout_looks(path: Path, holdout_start: datetime, fresh: bool,
+def _look_window(key: str) -> tuple[str, str | None]:
+    """A holdout_looks.json key ("2025-10-19", "2025-10:scalp", ...) -> (holdout month, tag)."""
+    date_part, _, tag = key.partition(":")
+    return date_part[:7], tag or None
+
+
+def bump_holdout_looks(path: Path, holdout_start: datetime, counted: bool,
                        tag: str | None = None) -> tuple[int, dict[str, int]]:
-    """How often the holdout starting at `holdout_start` has been evaluated (incremented on fresh grid runs). A
-    tagged run (--tag, e.g. one new strategy) counts its own looks under "<date>:<tag>"."""
+    """How often the holdout window starting in `holdout_start`'s month has been evaluated. Every analysis of it
+    counts (FR-47): a fresh grid run and a --from-results re-analysis alike (only --quick plumbing checks and
+    --grid-only runs do not, `counted` False), and a data end moved by a few days is the same window. A tagged
+    run (--tag, e.g. one new strategy) counts its own looks under "<month>:<tag>". Older date-keyed entries of
+    the same month are counted in. Returns (looks at this window, looks at other windows)."""
     data = json.loads(path.read_text()) if path.exists() else {}
-    key = holdout_start.date().isoformat() + (f":{tag}" if tag else "")
-    if fresh:
+    month = holdout_start.strftime("%Y-%m")
+    key = month + (f":{tag}" if tag else "")
+    if counted:
         data[key] = int(data.get(key, 0)) + 1
         path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
-    return int(data.get(key, 0)), {k: int(v) for k, v in data.items() if k != key}
+    looks, others = 0, {}
+    for k, v in data.items():
+        m, t = _look_window(k)
+        if (m, t) == (month, tag):
+            looks += int(v)
+        else:
+            label = m + (f":{t}" if t else "")
+            others[label] = others.get(label, 0) + int(v)
+    return looks, others
 
 
 def tag_name(v: str) -> str:
@@ -264,23 +315,32 @@ def tag_name(v: str) -> str:
     return v
 
 
+EVIDENCE_KEYS = ("oos_t_stat", "oos_avg_r_p05", "oos_avg_r_p95", "oos_pf_r_p05", "oos_pf_r_p95",
+                 "oos_stressed_sum_r", "pick", "pick_t_stat", "pick_p_best_of_n", "pick_oos", "stability",
+                 "insample_best_params", "insample_best_holdout", "oos_by_regime", "oos_news")
+
+
 def lab_verdict(r: dict) -> str:
-    """The walk-forward / holdout verdict of one (strategy, symbol), worded as bot.strategy_admin.lab_evidence."""
-    oos, hold = r["wf_oos"].get("sum_r", 0), r["holdout"].get("sum_r", 0)
-    return "holds up" if oos > 0 and hold > 0 else "FAILED the holdout" if oos > 0 else "FAILED out of sample"
+    """The verdict of one (strategy, symbol): walk-forward / holdout, graded by the evidence when the row has it
+    (bot.strategy_admin.lab_verdict, FR-45 / FR-47)."""
+    return verdict_of(r["wf_oos"].get("sum_r", 0), r["holdout"].get("sum_r", 0),
+                      oos_trades=r["wf_oos"].get("trades"), t_stat=r.get("oos_t_stat"),
+                      p_best_of_n=r.get("pick_p_best_of_n"), stressed_sum_r=r.get("oos_stressed_sum_r"))
 
 
 def write_lab_result(path: Path, rows: list[dict], criteria: dict[str, bool], verdict: bool, data_end: datetime,
                      holdout_start: datetime, report: str) -> Path:
-    """A tagged run's result for the dashboard (config/lab/<tag>.json, read through the API's config mount): per
-    (strategy, symbol) the verdict, walk-forward and holdout R stats, trades per week and the chosen parameters,
-    plus the holdout portfolio's PRD criteria."""
+    """A run's result for the dashboard (config/lab/<tag>.json, main.json for the main lab; read through the API's
+    config mount, FR-45): per
+    (strategy, symbol) the verdict, walk-forward and holdout R stats, trades per week, the chosen parameters and
+    (FR-47) the evidence behind the verdict, plus the holdout portfolio's PRD criteria."""
     weeks = max((data_end - holdout_start).days / 7, 1)
     results = [{"strategy": r["strategy"], "symbol": r["symbol"], "verdict": lab_verdict(r),
                 **{f"oos_{k}": v for k, v in r["wf_oos"].items()},
                 **{f"holdout_{k}": v for k, v in r["holdout"].items()},
                 "trades_per_week": round(r["holdout"].get("trades", 0) / weeks, 1),
-                "params": json.loads(r["params"])} for r in rows]
+                "params": json.loads(r["params"]),
+                **{k: r[k] for k in EVIDENCE_KEYS if k in r}} for r in rows]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"generated": datetime.now(UTC).isoformat(timespec="seconds"),
                                 "data_end": data_end.isoformat(), "holdout_start": holdout_start.isoformat(),
@@ -291,10 +351,11 @@ def write_lab_result(path: Path, rows: list[dict], criteria: dict[str, bool], ve
 
 
 def holdout_note(holdout_start: datetime, looks: int, others: dict[str, int]) -> str:
-    note = (f"Holdout from {holdout_start:%Y-%m-%d} evaluated {looks} time(s): after the first look it is "
-            f"validation, not out-of-sample; the walk-forward table is the estimate, the forward test the proof.")
+    note = (f"Holdout from {holdout_start:%Y-%m-%d} evaluated {looks} time(s) (every analysis counts, cached "
+            f"re-runs included): after the first look it is validation, not out-of-sample; the walk-forward table "
+            f"is the estimate, the forward test the proof.")
     if others:
-        note += " Earlier holdouts: " + ", ".join(f"{k} x{v}" for k, v in sorted(others.items())) + "."
+        note += " Other holdout windows: " + ", ".join(f"{k} x{v}" for k, v in sorted(others.items())) + "."
     return note
 
 
@@ -358,6 +419,8 @@ def main() -> None:
     risk_pct = owner_risk.limits.risk_per_trade_pct or 0.5
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M")
+    LIVE_SLIPPAGE.update(evidence.live_slippage(LIVE_EXECUTION))
+    print(slippage_note(), flush=True)
 
     results: dict[tuple[str, str], dict[str, pd.DataFrame]] = {}
     if args.from_results:
@@ -435,18 +498,19 @@ def main() -> None:
             print(f"grid only: {n_tasks} backtests cached in {args.results_out}; analyse with --from-results "
                   f"<cache> --also-results {args.results_out}", flush=True)
             return
-    looks, other_looks = bump_holdout_looks(HOLDOUT_LOOKS, holdout_start,
-                                            fresh=not args.from_results and not args.quick, tag=args.tag)
+    looks, other_looks = bump_holdout_looks(HOLDOUT_LOOKS, holdout_start, counted=not args.quick, tag=args.tag)
 
-    # 2-4. walk-forward, final params, holdout per (strategy, symbol)
-    rows, folds, oos_curves, chosen_params = [], [], {}, {}
+    # 2-4. walk-forward, final params (the stability pick), evidence and holdout per (strategy, symbol)
+    windows = evidence.fold_windows(is_start, holdout_start, TRAIN_MONTHS, TEST_MONTHS)
+    news_cal = StaticCalendar(load_news_csv(NEWS_HISTORY)) if NEWS_HISTORY.exists() else None
+    news_guard = owner_risk.news
+    tags = {s: evidence.regime_tags(resample(m1[s], 900)) for s in symbols}
+    end_incl = data_end + timedelta(days=1)
+    rows, folds, oos_curves, oos_frames, chosen_params = [], [], {}, {}, {}
     for (strat, s), runs in results.items():
-        fold_start, oos = pd.Timestamp(is_start).normalize(), []
-        while True:
-            tr_end = fold_start + pd.DateOffset(months=TRAIN_MONTHS)
-            te_end = tr_end + pd.DateOffset(months=TEST_MONTHS)
-            if te_end > pd.Timestamp(holdout_start):
-                break
+        oos = []
+        for tr_end, te_end in windows:
+            fold_start = tr_end - pd.DateOffset(months=TRAIN_MONTHS)
             score, key = max((pf_r(t) if len(t) >= MIN_TRADES_TRAIN else -1.0, k)
                              for k, df in runs.items() for t in [sl(df, fold_start, tr_end)])
             test = sl(runs[key], tr_end, te_end)
@@ -454,22 +518,44 @@ def main() -> None:
             folds.append({"strategy": strat, "symbol": s, "test": f"{tr_end:%Y-%m}..{te_end:%Y-%m}",
                           "train_pf_r": round(score, 2), **{f"oos_{k}": v for k, v in r_stats(test).items()},
                           "params": key})
-            fold_start += pd.DateOffset(months=TEST_MONTHS)
         oos_df = pd.concat(oos) if oos else pd.DataFrame()
         insample = {k: sl(df, is_start, holdout_start) for k, df in runs.items()}
-        final = max(insample, key=lambda k: (pf_r(insample[k]) if len(insample[k]) >= MIN_TRADES_FULL else -1.0,
-                                             float(insample[k]["r_multiple"].mean()) if len(insample[k]) else -9))
+        is_best = max(insample, key=lambda k: (pf_r(insample[k]) if len(insample[k]) >= MIN_TRADES_FULL else -1.0,
+                                               float(insample[k]["r_multiple"].mean()) if len(insample[k]) else -9))
+        # FR-47: deploy the setting that held up across the test windows, not the in-sample best
+        fstats = evidence.fold_stats(runs, windows)
+        stable, stability = evidence.stability_pick(fstats, MIN_TRADES_OOS)
+        final = stable or is_best
         chosen_params[(strat, s)] = json.loads(final)
-        hold = sl(runs[final], holdout_start, data_end + timedelta(days=1))
+        hold = sl(runs[final], holdout_start, end_incl)
         by_year = ({str(y): r_stats(g) for y, g in oos_df.groupby(oos_df["open_time"].dt.year)}
                    if len(oos_df) else {})
+        point = specs[s].point
+        r = oos_df["r_multiple"].astype(float) if len(oos_df) else pd.Series(dtype=float)
+        pick_oos = pd.concat([sl(runs[final], a, b) for a, b in windows]) if windows else pd.DataFrame()
+        pick_r = pick_oos["r_multiple"].astype(float) if len(pick_oos) else pd.Series(dtype=float)
+        ev = {"oos_t_stat": evidence.t_stat(r), **{f"oos_{k}": v for k, v in evidence.bootstrap_ci(r).items()},
+              "oos_stressed_sum_r": (round(float(evidence.spread_stressed_r(oos_df, point, SPREAD_STRESS_X).sum()), 2)
+                                     if len(oos_df) else None),
+              "pick": stability.get("pick"), "stability": stability, "pick_oos": r_stats(pick_oos),
+              "pick_t_stat": evidence.t_stat(pick_r),
+              "pick_p_best_of_n": (evidence.best_of_n_p(evidence.oos_r(runs, windows), float(pick_r.sum()))
+                                   if len(pick_r) else None),
+              "insample_best_params": is_best,
+              "insample_best_holdout": r_stats(sl(runs[is_best], holdout_start, end_incl)),
+              "oos_by_regime": (evidence.regime_table(evidence.tag_regimes(oos_df, tags[s], pd.Timedelta(minutes=15)))
+                                if len(oos_df) else {}),
+              "oos_news": (r_stats(evidence.apply_news_filter(oos_df, news_cal, news_guard.minutes_before,
+                                                               news_guard.minutes_after, news_guard.impact))
+                           if news_cal is not None and len(oos_df) else None)}
         rows.append({"strategy": strat, "symbol": s, "combos": len(runs), "params": final,
                      "in_sample": r_stats(insample[final]), "wf_oos": r_stats(oos_df), "holdout": r_stats(hold),
-                     "oos_by_year": by_year})
+                     "oos_by_year": by_year, **ev})
         if len(oos_df):
             o = oos_df.sort_values("close_time")
             oos_curves[(strat, s)] = pd.Series(o["r_multiple"].astype(float).cumsum().to_numpy(),
                                                index=o["close_time"])
+            oos_frames[(strat, s)] = oos_df.assign(strategy=strat)
     pd.DataFrame(folds).to_csv(REPORTS_DIR / f"walkforward_folds{suffix}.csv", index=False)
 
     def oos_score(r: dict) -> tuple:
@@ -502,7 +588,6 @@ def main() -> None:
         risk_notes = [*risk_notes, f"{args.trades_per_day} trades per pair per day (research assumption, "
                                    "--trades-per-day)"]
     trade_syms = passing
-    end_incl = data_end + timedelta(days=1)
 
     def run_final(s: str, start, end, **cost_kw) -> pd.DataFrame:
         strat = chosen[s]["strategy"]
@@ -527,6 +612,19 @@ def main() -> None:
         stress.append({"scenario": label, **{k: m.get(k) for k in ("trades", "net_profit", "profit_factor",
                                                                     "max_drawdown_pct")}})
     news = news_day_split(hold_trades, nfp_days(holdout_start.date(), data_end.date()), STARTING_EQUITY)
+    # FR-47: the chosen engines' walk-forward trades merged, then under the live rules (daily count scope, open
+    # caps, currency cap) and with the historical news blackout
+    merged = [oos_frames[(chosen[s]["strategy"], s)] for s in trade_syms if (chosen[s]["strategy"], s) in oos_frames]
+    oos_all = pd.concat(merged, ignore_index=True) if merged else pd.DataFrame()
+    live_sim: dict[str, dict] = {}
+    if len(oos_all):
+        lim = live_risk.limits
+        kept = evidence.live_rules(oos_all, lim.max_open_trades_total or 4, lim.max_open_trades_per_symbol or 1,
+                                   live_risk.max_same_currency_direction, live_risk.trades_per_day_scope)
+        live_sim = {"merged": r_stats(oos_all), f"live rules ({live_risk.trades_per_day_scope})": r_stats(kept)}
+        if news_cal is not None:
+            live_sim["live rules + news blackout"] = r_stats(evidence.apply_news_filter(
+                kept, news_cal, news_guard.minutes_before, news_guard.minutes_after, news_guard.impact))
     oos_years: dict[str, float] = {}
     for s in trade_syms:
         for y, st in chosen[s]["oos_by_year"].items():
@@ -544,14 +642,26 @@ def main() -> None:
     summary = pd.DataFrame([{"strategy": r["strategy"], "symbol": r["symbol"], "combos": r["combos"],
                              **{f"oos_{k}": v for k, v in r["wf_oos"].items()},
                              **{f"holdout_{k}": v for k, v in r["holdout"].items()},
-                             "chosen": chosen[r["symbol"]] is r, "params": r["params"]} for r in rows])
+                             "chosen": chosen[r["symbol"]] is r, "params": r["params"],
+                             "verdict": lab_verdict(r), "oos_t_stat": r.get("oos_t_stat"),
+                             "oos_stressed_sum_r": r.get("oos_stressed_sum_r"), "pick": r.get("pick"),
+                             "pick_t_stat": r.get("pick_t_stat"), "pick_p_best_of_n": r.get("pick_p_best_of_n"),
+                             "folds_positive": (r.get("stability") or {}).get("folds_positive"),
+                             "plateau_share": (r.get("stability") or {}).get("plateau_share"),
+                             "insample_best_params": r.get("insample_best_params"),
+                             "oos_news_sum_r": (r.get("oos_news") or {}).get("sum_r")} for r in rows])
     summary.to_csv(REPORTS_DIR / f"lab_summary{suffix}.csv", index=False)
     hold_trades.to_csv(REPORTS_DIR / f"holdout_trades{suffix}.csv", index=False)
     written = {s: bool(args.write_config and s in trade_syms) for s in symbols}
     looks_text = holdout_note(holdout_start, looks, other_looks)
+    news_note = (f"News blackout in the walk-forward figures: {NEWS_HISTORY.name} ({len(news_cal.events)} scheduled "
+                 "high-impact events: NFP, FOMC, ECB, BoE; approximate, a lower bound of the live calendar)"
+                 if news_cal is not None else "No historical news filter (run research/news_history.py to add the "
+                                             "scheduled releases; the live bot pauses +-30 min around them)")
     pdf = build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, chosen, chosen_params,
                     passing, trade_syms, hold_trades, hold_m, mc, stress, news, criteria, verdict, folds,
-                    oos_curves, max_spread, risk_pct, live_risk, n_tasks, risk_notes, written, looks_text)
+                    oos_curves, max_spread, risk_pct, live_risk, n_tasks, risk_notes, written, looks_text,
+                    live_sim=live_sim, news_note=news_note)
     PDF_DIR.mkdir(parents=True, exist_ok=True)
     pdf_path = PDF_DIR / f"research_{'quick_' if args.quick else ''}{args.tag + '_' if args.tag else ''}{stamp}.pdf"
     pdf_path.write_bytes(pdf)
@@ -559,14 +669,13 @@ def main() -> None:
     md = render_markdown(data_start, data_end, holdout_start, rows, chosen, passing, hold_m, criteria, verdict,
                          pdf_path, n_tasks, risk_notes, max_spread, written, looks_text,
                          title=f"{args.tag}: {', '.join(strategies)} on {', '.join(symbols)}" if args.tag else "",
-                         doc=doc)
+                         doc=doc, live_sim=live_sim, notes=[news_note, slippage_note()])
     if not args.quick:  # a quick run must not replace the real report
         shutil.copy(pdf_path, PROJECT_ROOT / "docs" / f"{doc}.pdf")
         (PROJECT_ROOT / "docs" / f"{doc}.md").write_text(md)
-        if args.tag:
-            path = write_lab_result(LAB_RESULTS_DIR / f"{args.tag}.json", rows, criteria, verdict, data_end,
-                                    holdout_start, f"docs/{doc}.md")
-            print("lab result for the dashboard:", path, flush=True)
+        path = write_lab_result(LAB_RESULTS_DIR / lab_result_name(args.tag), rows, criteria, verdict, data_end,
+                                holdout_start, f"docs/{doc}.md")
+        print("lab result for the dashboard:", path, flush=True)
     print(md, flush=True)
     print("PDF:", pdf_path, flush=True)
 
@@ -709,9 +818,31 @@ def risk_line(risk_pct: float, live_risk: RiskConfig, risk_notes: list[str]) -> 
     return line + ("; " + "; ".join(risk_notes) if risk_notes else " (the owner's)") + "."
 
 
+def evidence_rows(rows: list[dict], chosen: dict) -> list[dict]:
+    """One line per (strategy, symbol): the verdict and the numbers behind it (FR-47)."""
+    out = []
+    for r in rows:
+        st, news = r.get("stability") or {}, r.get("oos_news") or {}
+        out.append({"strategy": r["strategy"], "symbol": r["symbol"], "verdict": lab_verdict(r),
+                    "OOS t": r.get("oos_t_stat"),
+                    "avg R 5-95%": (f"{r.get('oos_avg_r_p05')} .. {r.get('oos_avg_r_p95')}"
+                                    if r.get("oos_avg_r_p05") is not None else "-"),
+                    f"sum R spread x{SPREAD_STRESS_X:g}": r.get("oos_stressed_sum_r"),
+                    "sum R w/ news": news.get("sum_r", "-") if news else "-",
+                    "deployed": r.get("pick") or "-",
+                    "folds +": st.get("folds_positive", "-"), "plateau": st.get("plateau_share", "-"),
+                    "p best-of-N": r.get("pick_p_best_of_n", "-"),
+                    "chosen": "yes" if chosen[r["symbol"]] is r else ""})
+    return out
+
+
+def regime_rows(table: dict[str, dict[str, dict]]) -> list[dict]:
+    return [{"regime": f"{kind} {name}", **stats} for kind, by in table.items() for name, stats in by.items()]
+
+
 def build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, chosen, chosen_params, passing,
               trade_syms, hold_trades, hold_m, mc, stress, news, criteria, verdict, folds, oos_curves, max_spread,
-              risk_pct, live_risk, n_tasks, risk_notes, written, looks_text) -> bytes:
+              risk_pct, live_risk, n_tasks, risk_notes, written, looks_text, live_sim=None, news_note="") -> bytes:
     rep = PdfReport("Strategy research report",
                     f"{', '.join(symbols)} - Exness demo data {data_start:%Y-%m-%d} -> {data_end:%Y-%m-%d}")
     rep.heading("Verdict")
@@ -725,19 +856,31 @@ def build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, ch
     rep.bullets([
         f"{n_tasks} backtests ({', '.join(strategies)}). Walk-forward: train {TRAIN_MONTHS} months / test "
         f"{TEST_MONTHS} months, rolling; holdout from {holdout_start:%Y-%m-%d} (last {HOLDOUT_MONTHS} months).",
-        f"Costs: Exness Standard spreads from the data (no commission), slippage {SLIPPAGE_POINTS} points, swaps from "
+        f"Costs: Exness Standard spreads from the data (no commission), {slippage_note()}, swaps from "
         f"symbol specs; positions close before rollover by default.",
         risk_line(risk_pct, live_risk, risk_notes),
         "Many combinations were tested; walk-forward results are the honest estimate, the in-sample best is "
-        "optimistic. Backtests are not a guarantee of future results and this is not financial advice.",
-        "News: the live bot uses the Forex Factory weekly calendar; backtests have no historical news filter yet "
-        "(an NFP-day split is shown).",
+        "optimistic. The deployed setting is the stability pick (positive in most test windows, neighbours "
+        "agree) when one exists; its own numbers are still a best-of-N choice, hence the p best-of-N column. "
+        "Backtests are not a guarantee of future results and this is not financial advice.",
+        news_note or "News: the live bot uses the Forex Factory weekly calendar; an NFP-day split is shown.",
     ])
     rep.heading("Engines compared (R multiples, sizing independent)")
     rep.table([{"strategy": r["strategy"], "symbol": r["symbol"], "combos": r["combos"], **_flat(r, "wf_oos"),
                 **{k: v for k, v in _flat(r, "holdout").items() if k in ("holdout trades", "holdout pf_r",
                                                                         "holdout sum_r")},
                 "chosen": "yes" if chosen[r["symbol"]] is r else ""} for r in rows])
+    rep.heading("Evidence behind each verdict (FR-47)", 2)
+    rep.para("OOS t: the walk-forward average R over its standard error (below 1: noise; 1.64: the usual 5% bar). "
+             "avg R 5-95%: bootstrap interval. sum R spread x1.5: the same trades with a wider spread. sum R w/ "
+             "news: entries inside the historical news blackout dropped. folds +: share of test windows the "
+             "deployed setting was positive in; plateau: share of its grid neighbours positive out of sample; "
+             "p best-of-N: how often the best of the grid's settings with NO edge would reach the deployed "
+             "setting's out-of-sample sum (large = the grid search alone explains it).")
+    rep.table(evidence_rows(rows, chosen), max_rows=60)
+    if live_sim:
+        rep.heading("Chosen engines merged under the live rules (walk-forward trades)", 2)
+        rep.table([{"portfolio": k, **v} for k, v in live_sim.items()])
     for s in symbols:
         curves = {strat: c for (strat, sym), c in oos_curves.items() if sym == s}
         if curves:
@@ -760,9 +903,25 @@ def build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, ch
         strat = chosen[s]["strategy"]
         rep.heading(f"{s}: {strat}", 2)
         rep.kv(chosen_params[(strat, s)])
+        st = chosen[s].get("stability") or {}
+        if st:
+            rep.para(f"Deployed: the {st.get('pick', 'in-sample best')} pick"
+                     + (f" (positive in {st['folds_positive']:.0%} of the test windows, median window avg "
+                        f"{st['median_fold_avg_r']:+.3f}R, {st['oos_trades']} test trades"
+                        + (f", {st['plateau_share']:.0%} of {st['neighbours']} neighbours positive"
+                           if st.get("plateau_share") is not None else "") + ")"
+                        if st.get("pick") == "stability" else f": {st.get('why', '')}")
+                     + (f". In-sample best {chosen[s].get('insample_best_params')}: holdout "
+                        f"{chosen[s].get('insample_best_holdout', {}).get('sum_r', '-')}R."
+                        if chosen[s].get("insample_best_params") not in (None, chosen[s]["params"]) else ""))
         by_year = chosen[s]["oos_by_year"]
         if by_year:
             rep.table([{"OOS year": y, **v} for y, v in by_year.items()])
+        regimes = regime_rows(chosen[s].get("oos_by_regime") or {})
+        if regimes:
+            rep.para("Walk-forward trades by market regime at entry (trend from the EMA(50) slope in ATR, "
+                     "volatility from ATR against its 60-day median):")
+            rep.table(regimes)
         rep.para(spread_note(max_spread.get(s), written.get(s, False)))
     rep.page_break()
     rep.heading("Walk-forward folds")
@@ -772,7 +931,7 @@ def build_pdf(symbols, strategies, data_start, data_end, holdout_start, rows, ch
 
 def render_markdown(data_start, data_end, holdout_start, rows, chosen, passing, hold_m, criteria, verdict, pdf_path,
                     n_tasks, risk_notes=(), max_spread=None, written=None, looks_text: str = "", title: str = "",
-                    doc: str = "research-report") -> str:
+                    doc: str = "research-report", live_sim: dict | None = None, notes: list[str] = ()) -> str:
     lines = ["# Research report: strategy lab" + (f" ({title})" if title else ""), "",
              f"Generated {datetime.now(UTC):%Y-%m-%d %H:%M} UTC by `python -m research.run_research`. Full report "
              f"with charts: [docs/{doc}.pdf]({doc}.pdf) (archived as `{pdf_path.name}` in "
@@ -784,15 +943,22 @@ def render_markdown(data_start, data_end, holdout_start, rows, chosen, passing, 
     lines += [f"**Verdict: {'meets' if verdict else 'does NOT meet'} the PRD success criteria.**", ""]
     lines += [f"- {'PASS' if v else 'FAIL'}: {k}" for k, v in criteria.items()]
     lines += ["", "| strategy | symbol | OOS trades | OOS PF (R) | OOS sum R | holdout trades | holdout sum R "
-                  "| chosen |", "|---|---|---|---|---|---|---|---|"]
+                  "| verdict | OOS t | p best-of-N | chosen |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         w, h = r["wf_oos"], r["holdout"]
+        t_val, p_val = r.get("oos_t_stat"), r.get("pick_p_best_of_n")
         lines.append(f"| {r['strategy']} | {r['symbol']} | {w.get('trades', 0)} | {w.get('pf_r', '-')} | "
-                     f"{w.get('sum_r', '-')} | {h.get('trades', 0)} | {h.get('sum_r', '-')} | "
+                     f"{w.get('sum_r', '-')} | {h.get('trades', 0)} | {h.get('sum_r', '-')} | {lab_verdict(r)} | "
+                     f"{'-' if t_val is None else t_val} | {'-' if p_val is None else p_val} | "
                      f"{'yes' if chosen[r['symbol']] is r else ''} |")
     lines += ["", f"Holdout portfolio: {hold_m.get('trades', 0)} trades, profit factor {hold_m.get('profit_factor')}, "
                   f"net {hold_m.get('net_profit')}, max drawdown {hold_m.get('max_drawdown_pct')}%.",
               f"Symbols that hold up out of sample: {', '.join(passing) or 'none'}."]
+    if live_sim:
+        parts = [f"{k}: {v.get('trades', 0)} trades {v.get('sum_r', 0):+.1f}R" for k, v in live_sim.items()]
+        lines += ["", "Chosen engines' walk-forward trades merged under the live rules: " + "; ".join(parts) + "."]
+    for note in notes or ():
+        lines += ["", f"{note}."]
     if risk_notes:
         lines += ["", "Risk used for the holdout portfolio: " + "; ".join(risk_notes) + "."]
     else:

@@ -27,6 +27,39 @@ def active_or_seed(repo, name: str, config_dir: Path | None = None) -> tuple[int
     return repo.active_config(name) or repo.seed_config(name, load_strategy_config(name, config_dir).model_dump())
 
 
+MIN_OOS_TRADES = 25  # fewer walk-forward trades than this: no verdict on the edge, only "too few trades"
+T_WEAK, T_HOLDS = 1.0, 1.64  # t-stat of the average R: below 1 noise; 1.64 the usual one-sided 5% bar
+P_BEST_OF_N_MAX = 0.10  # best-of-N p-value above this: N settings tried explain the result (FR-47)
+
+VERDICTS = ("holds up", "weak evidence", "not better than chance", "too few trades", "FAILED the holdout",
+            "FAILED out of sample")
+
+
+def lab_verdict(oos_sum_r: float | None, holdout_sum_r: float | None, *, oos_trades: int | None = None,
+                t_stat: float | None = None, p_best_of_n: float | None = None,
+                stressed_sum_r: float | None = None) -> str:
+    """The lab's verdict on one strategy and pair, in the words the reports, the assistant and the dashboard all
+    use (FR-45, FR-47). Walk-forward out of sample, then the holdout year decide the FAILED states; with the
+    evidence (FR-47) a positive result is graded: "too few trades" (under MIN_OOS_TRADES), "not better than chance"
+    (t-stat under T_WEAK), "weak evidence" (t-stat under T_HOLDS, a best-of-N p-value over P_BEST_OF_N_MAX, or a
+    loss once the spread is 1.5x wider), else "holds up". Without a t-stat (older summaries) a positive result
+    "holds up" as before."""
+    oos, hold = float(oos_sum_r or 0), float(holdout_sum_r or 0)
+    if oos <= 0:
+        return "FAILED out of sample"
+    if hold <= 0:
+        return "FAILED the holdout"
+    if oos_trades is not None and oos_trades < MIN_OOS_TRADES:
+        return "too few trades"
+    if t_stat is None:
+        return "holds up"
+    if t_stat < T_WEAK:
+        return "not better than chance"
+    weak = (t_stat < T_HOLDS or (p_best_of_n is not None and p_best_of_n > P_BEST_OF_N_MAX)
+            or (stressed_sum_r is not None and stressed_sum_r <= 0))
+    return "weak evidence" if weak else "holds up"
+
+
 def lab_evidence(name: str, symbols: list[str], summary_csv: Path) -> dict[str, str]:
     """One line per symbol: the lab's walk-forward and holdout result for `name` and whether it holds up."""
     import csv
@@ -37,8 +70,7 @@ def lab_evidence(name: str, symbols: list[str], summary_csv: Path) -> dict[str, 
     for s in symbols:
         r = rows[s]
         oos, hold = float(r["oos_sum_r"] or 0), float(r["holdout_sum_r"] or 0)
-        verdict = "holds up" if oos > 0 and hold > 0 else \
-            "FAILED the holdout" if oos > 0 else "FAILED out of sample"
+        verdict = lab_verdict(oos, hold)
         out[s] = (f"{s}: lab walk-forward {r['oos_trades']} trades {oos:+g}R (PF {r['oos_pf_r']}), holdout "
                   f"{r['holdout_trades']} trades {hold:+g}R -> {verdict}")
     return out

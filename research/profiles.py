@@ -43,25 +43,45 @@ def load_trades(paths: list[Path]) -> pd.DataFrame:
     return t.drop_duplicates(["strategy", "symbol", "params", "open_time"])
 
 
+def fold_shares(t: pd.DataFrame, windows: list[tuple], keys: list[str]) -> pd.Series:
+    """Per setting, the share of walk-forward test windows (research.evidence.fold_windows) with a positive summed
+    R, among the windows it traded in; NaN with fewer than two such windows (FR-47)."""
+    bins = [pd.Timestamp(w[0]) for w in windows] + [pd.Timestamp(windows[-1][1])]
+    inside = t[(t["open_time"] >= bins[0]) & (t["open_time"] < bins[-1])].copy()
+    inside["fold"] = pd.cut(inside["open_time"], bins=bins, labels=False, right=False)
+    per_fold = inside.groupby([*keys, "fold"])["r_multiple"].sum()
+    by_key = per_fold.groupby(level=keys)
+    share = by_key.apply(lambda s: (s > 0).mean() if len(s) >= 2 else float("nan"))
+    return share.rename("fold_share")
+
+
 def active_profile(trades: pd.DataFrame, start: datetime, holdout: datetime, end: datetime,
-                   min_per_week: float = MIN_PER_WEEK) -> dict[str, dict[str, dict]]:
+                   min_per_week: float = MIN_PER_WEEK, windows: list[tuple] | None = None,
+                   min_fold_share: float = 0.5) -> dict[str, dict[str, dict]]:
     """{strategy: {symbol: {"params": {...dotted...}, "evidence": str}}}: per strategy and symbol, the setting
-    with the most trades among those with average R >= 0 over [start, end] and holdout sum R >= 0."""
+    with the most trades among those with average R >= 0 over [start, end], holdout sum R >= 0 and (FR-47, when
+    the walk-forward `windows` are given) a positive summed R in at least `min_fold_share` of the test windows it
+    traded in, so a setting carried by one good quarter is not picked."""
     t = trades[~trades["strategy"].isin(EXCLUDE)]
     weeks = (end - start).days / 7
     hold = t[t["open_time"] >= holdout]
     keys = ["strategy", "symbol", "params"]
     g = t.groupby(keys)["r_multiple"].agg(n="size", avg="mean", total="sum")
     g = g.join(hold.groupby(keys)["r_multiple"].agg(hn="size", hsum="sum")).fillna({"hn": 0, "hsum": 0.0})
-    ok = g[(g["avg"] >= 0) & (g["hsum"] >= 0) & (g["n"] / weeks >= min_per_week)].reset_index()
+    stable = g["n"] > -1  # every setting, until the windows say otherwise
+    if windows:
+        g = g.join(fold_shares(t, windows, keys))
+        stable = g["fold_share"] >= min_fold_share
+    ok = g[(g["avg"] >= 0) & (g["hsum"] >= 0) & (g["n"] / weeks >= min_per_week) & stable].reset_index()
     best = ok.sort_values(["n", "avg"], ascending=False).groupby(["strategy", "symbol"]).head(1)
     out: dict[str, dict[str, dict]] = {}
     for r in best.sort_values(["strategy", "symbol"]).itertuples():
+        folds = (f", positive in {r.fold_share:.0%} of the walk-forward test windows" if windows else "")
         out.setdefault(r.strategy, {})[r.symbol] = {
             "params": json.loads(r.params),
             "evidence": (f"{r.symbol}: active setting, {start:%Y-%m-%d} to {end:%Y-%m-%d} {r.n} trades "
                          f"({r.n / weeks:.1f}/week) avg {r.avg:+.3f}R, sum {r.total:+.1f}R; holdout year "
-                         f"{int(r.hn)} trades {r.hsum:+.1f}R (in-sample choice, not an independent test)")}
+                         f"{int(r.hn)} trades {r.hsum:+.1f}R{folds} (in-sample choice, not an independent test)")}
     return out
 
 
@@ -104,10 +124,14 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
     ap.add_argument("--min-per-week", type=float, default=MIN_PER_WEEK)
     args = ap.parse_args()
+    from research.evidence import fold_windows
+    from research.run_research import TEST_MONTHS, TRAIN_MONTHS, WARMUP_DAYS
+
     meta = json.loads((REPORTS / "lab_results.meta.json").read_text())
     start, holdout, end = (pd.Timestamp(meta[k]) for k in ("data_start", "holdout_start", "data_end"))
     trades = load_trades(RESULTS)
-    active = active_profile(trades, start, holdout, end, args.min_per_week)
+    windows = fold_windows(start + pd.Timedelta(days=WARMUP_DAYS), holdout, TRAIN_MONTHS, TEST_MONTHS)
+    active = active_profile(trades, start, holdout, end, args.min_per_week, windows=windows)
     patient = patient_profile(SUMMARY)
     write_profile(args.out_dir / "active.yaml", "active",
                   "Most active lab settings that lost nothing over 2023-2026 and in the holdout year: "

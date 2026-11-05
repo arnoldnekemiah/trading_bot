@@ -108,6 +108,18 @@ def summarize(trades: pd.DataFrame, starting_equity: float | None = None) -> dic
         out["avg_spread_points"] = _num(t["spread_at_entry"].astype(float).mean())
     if "slippage_points" in t:
         out["avg_slippage_points"] = _num(t["slippage_points"].astype(float).mean())
+    # execution quality (FR-46): exit fills, send-to-fill time, attempts, and the excursions behind exit research
+    # (how far losers were in profit first, how deep winners went under water)
+    for col, key in (("exit_slippage_points", "avg_exit_slippage_points"), ("latency_ms", "avg_latency_ms"),
+                     ("attempts", "avg_attempts"), ("mfe_r", "avg_mfe_r"), ("mae_r", "avg_mae_r")):
+        if col in t and t[col].notna().any():
+            out[key] = _num(pd.to_numeric(t[col], errors="coerce").mean())
+    if "mfe_r" in t and t["mfe_r"].notna().any():
+        losers = pd.to_numeric(t.loc[t["net"] < 0, "mfe_r"], errors="coerce")
+        out["losers_avg_mfe_r"] = _num(losers.mean()) if losers.notna().any() else None
+    if "mae_r" in t and t["mae_r"].notna().any():
+        winners = pd.to_numeric(t.loc[t["net"] > 0, "mae_r"], errors="coerce")
+        out["winners_avg_mae_r"] = _num(winners.mean()) if winners.notna().any() else None
 
     def by(key: pd.Series) -> dict:
         return {str(k): _core(g["net"], g["r_multiple"].astype(float) if "r_multiple" in g else None)

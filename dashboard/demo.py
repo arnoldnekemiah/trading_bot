@@ -47,6 +47,8 @@ def _trade(i: int, symbol: str, strategy: str, side: str, opened: datetime, entr
             "requested_price": entry, "sl": sl, "tp": tp, "initial_sl": sl, "volume": 0.05, "magic": 260100 + i,
             "close_reason": reason, "profit": profit, "r_multiple": r, "commission": 0.0, "swap": 0.0,
             "slippage_points": 2.0, "spread_at_entry": 12.0, "config_version": 8, "risk_config_version": 10,
+            "exit_slippage_points": 0.5 if closed else None, "latency_ms": 380, "attempts": 1,
+            "mfe_r": (max(r or 0, 0.4) if closed else None), "mae_r": (0.3 if closed else None),
             "signal_id": f"sig{i}", "position_ticket": 9000 + i, "expires_at": None}
 
 
@@ -124,7 +126,9 @@ def demo_stats() -> dict:
     return {"trades": 4, "wins": 3, "losses": 1, "win_rate": 0.75, "net_profit": 182.0, "gross_profit": 220.1,
             "gross_loss": -38.1, "profit_factor": 5.78, "expectancy": 45.5, "avg_win": 73.37, "avg_loss": -38.1,
             "avg_r": 1.0, "max_drawdown_pct": 0.37, "units": "money", "commission": 0.0, "swap": 0.0,
-            "avg_spread_points": 12.0, "avg_slippage_points": 2.0,
+            "avg_spread_points": 12.0, "avg_slippage_points": 2.0, "avg_exit_slippage_points": 0.5,
+            "avg_latency_ms": 380, "avg_attempts": 1.0, "avg_mfe_r": 1.2, "avg_mae_r": 0.3,
+            "losers_avg_mfe_r": 0.4, "winners_avg_mae_r": 0.3,
             "by_symbol": {"XAUUSD": g(2, 2, 143.7, 1.51), "EURUSD": g(1, 0, -38.1, -1.0),
                           "USDJPY": g(1, 1, 76.4, 2.0)},
             "by_strategy": {"session_breakout": g(2, 2, 169.2, 2.0), "order_block": g(1, 0, -38.1, -1.0),
@@ -181,11 +185,28 @@ def demo_instruments(offered: list[str] | None = None) -> dict:
                   ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY", "XAGUSD")}  # silver: watched, no cap yet
     risk = load_risk_config(FIXTURE_CONFIG)
     return {"version": 2, "risk_version": 10, "offered": offered, "ai": risk.ai.model_dump(),
-            "rule_trades_per_day": risk.max_trades_per_symbol_per_day,
+            "rule_trades_per_day": risk.max_trades_per_symbol_per_day, "rule_trades_scope": risk.trades_per_day_scope,
             "scalp_trades_per_day": risk.scalp_trades_per_symbol_per_day, "limits": risk.limits.model_dump(),
+            "brakes": {"max_weekly_loss_pct": risk.max_weekly_loss_pct, "max_open_risk_pct": risk.max_open_risk_pct,
+                       "max_same_currency_direction": risk.max_same_currency_direction,
+                       "strategy_pause": risk.strategy_pause.model_dump(), "drift_auto_pause": risk.drift_auto_pause},
             "instruments": [{"symbol": s, "watched": True, "max_spread_points": CAPS.get(s),
                              "strategies": strategies[s], "ai_auto": s in ("XAUUSD", "USDJPY"),
                              "offered": s in offered} for s in strategies]}
+
+
+def demo_lab() -> list[dict]:
+    """GET /lab (FR-45): the lab's verdicts as the main lab gave them for a few live strategies and pairs."""
+    def r(strategy, symbol, verdict, oos_trades, oos_sum_r, holdout_trades, holdout_sum_r):
+        return {"strategy": strategy, "symbol": symbol, "verdict": verdict, "oos_trades": oos_trades,
+                "oos_sum_r": oos_sum_r, "holdout_trades": holdout_trades, "holdout_sum_r": holdout_sum_r,
+                "data_end": "2026-10-16T20:58:00+00:00", "report": "docs/research-report.md"}
+
+    return [r("session_breakout", "XAUUSD", "holds up", 109, 5.75, 12, 10.44),
+            r("order_block", "XAUUSD", "holds up", 56, 1.2, 13, 6.1),
+            r("order_block", "USDJPY", "FAILED out of sample", 34, -3.35, 15, -4.1),
+            r("volume_profile", "EURUSD", "FAILED the holdout", 37, 4.58, 20, -1.83),
+            r("scalp_reversion", "XAUUSD", "FAILED out of sample", 438, -119.26, 163, 3.51)]
 
 
 def demo_scalping(enabled: bool = True) -> dict:
@@ -279,6 +300,8 @@ class DemoApi:
                                     "USDJPY": "skipped: already traded today (one trade per instrument per day)"}}}
         if path == "/scalping":
             return demo_scalping(enabled=not self.empty)
+        if path == "/lab":
+            return [] if self.empty else demo_lab()
         if path == "/approvals":
             if self.empty:
                 return []

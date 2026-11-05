@@ -1,0 +1,17 @@
+# Trend pullback on H1 (FR-48): trend-following beside the M15 engines. Off until the lab passes a symbol
+# (research/run_research.py --strategies trend_pullback --tag trend) and the owner enables it.
+name: trend_pullback
+version: 1
+magic: 260107
+timeframe: H1
+symbols: []
+defaults:
+  atr_period: 14
+  ema_fast: 20
+  ema_mid: 50
+  ema_slow: 200
+  pullback_bars: 3
+  buffer_atr: 0.2
+  htf_trend: none
+  exit: {rr: 2.0, sl_buffer_atr: 0.3, max_hold_minutes: 4320, exit_before_rollover: false, rollover_utc: "21:00"}
+overrides: {}

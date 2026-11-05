@@ -45,7 +45,35 @@ class Reconciler:
     def __init__(self, client: MT5Client, repo, magics: set[int]):
         self.client, self.repo, self.magics = client, repo, magics
         self.pending_reasons: dict[int, str] = {}  # ticket -> reason for closes the bot itself sent
+        self.pending_requested: dict[int, float] = {}  # ticket -> the close price the bot asked for (FR-46)
         self.risk_version: int | None = None  # the active risk config, recorded on adopted trades
+
+    def excursions(self, trade, close_time: datetime) -> tuple[float | None, float | None]:
+        """(MFE, MAE) in R of a closed trade from the M1 bars it was open through (FR-46): how far it went for and
+        against the entry, against the initial stop. None when the bars are unavailable."""
+        risk = abs(trade.open_price - trade.initial_sl)
+        if not risk:
+            return None, None
+        try:
+            bars = self.client.bars_range(trade.symbol, "M1", trade.open_time, close_time)
+        except Exception:
+            return None, None
+        if bars is None or bars.empty:
+            return None, None
+        sign = Side(trade.side).sign
+        hi, lo = float(bars["high"].max()), float(bars["low"].min())
+        favour = (hi - trade.open_price) if sign > 0 else (trade.open_price - lo)
+        adverse = (trade.open_price - lo) if sign > 0 else (hi - trade.open_price)
+        return round(max(0.0, favour) / risk, 3), round(max(0.0, adverse) / risk, 3)
+
+    @staticmethod
+    def exit_slippage(trade, reason: str, price: float, requested: float | None, point: float) -> float | None:
+        """Points the exit filled worse than asked (negative = better): the bot's own close price, or the SL/TP
+        level the broker was holding (FR-46)."""
+        expected = requested if requested is not None else {"sl": trade.sl, "tp": trade.tp}.get(reason)
+        if not expected:
+            return None
+        return round((expected - price) * Side(trade.side).sign / point, 1)
 
     def adopt(self, p: Position) -> dict | None:
         """Journal a bot position that has no trade row from the signal its comment names (None if none matches):
@@ -78,12 +106,17 @@ class Reconciler:
         price = sum(d.price * d.volume for d in outs) / vol
         close_time = max(d.time for d in outs)
         reason = reason or self.pending_reasons.pop(trade.position_ticket, None) or REASONS[outs[-1].reason]
+        requested = self.pending_requested.pop(trade.position_ticket, None)
         side = Side(trade.side)
+        mfe, mae = self.excursions(trade, close_time)
         info = {
             "close_time": close_time, "close_price": round(price, 6), "close_reason": reason,
             "profit": round(sum(d.profit for d in deals), 2), "commission": round(sum(d.commission for d in deals), 2),
             "swap": round(sum(d.swap for d in deals), 2),
             "r_multiple": round(r_multiple(side, trade.open_price, price, trade.initial_sl), 3),
+            "exit_slippage_points": self.exit_slippage(trade, reason, price, requested,
+                                                       self.client.spec(trade.symbol).point),
+            "mfe_r": mfe, "mae_r": mae,
         }
         self.repo.close_trade(trade.id, chart=chart_payload(self.client, trade.symbol, trade.open_time, close_time),
                               **info)

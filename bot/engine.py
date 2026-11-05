@@ -18,6 +18,7 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
 
 import pandas as pd
@@ -39,16 +40,18 @@ from bot.config import (
     RiskConfig,
     Settings,
     StrategyConfig,
+    deep_merge,
     load_risk_config,
     load_strategy_config,
     uses_trade_exit,
     validate_config,
 )
-from bot.domain import AccountTradeMode, Mode, Position, Side, Signal
+from bot.domain import AccountTradeMode, Mode, Position, Side, Signal, Timeframe
 from bot.engine_ai import AiEntry, AiMixin
 from bot.engine_analysis import AnalysisMixin
 from bot.feed import SignalFeed
-from bot.indicators import atr
+from bot.fills import profit_r, stale
+from bot.indicators import atr, vol_ratio
 from bot.instruments import NO_CRYPTO, ai_pairs, client_symbols, is_crypto, without_crypto
 from bot.market import CandleTracker, closed_bars
 from bot.modes import ModeController
@@ -67,10 +70,15 @@ from bot.risk import (
     account_breach,
     bot_result,
     check_entry,
+    daily_count,
+    day_start,
+    entry_drift,
     entry_guards,
+    max_drift_price,
+    open_risk,
+    rollover_from_offset,
     split_trade_counts,
     spread_points,
-    trade_group,
     weekend_blocked,
 )
 from bot.strategies import STRATEGIES, MarketData, Strategy
@@ -123,16 +131,20 @@ class Engine(AnalysisMixin, AiMixin):
         self.strategies = strategies or STRATEGIES
         self.wall = wall
         self.modes = ModeController(bus, repo, precondition=self._mode_precondition)
-        self.orders = OrderManager(client, record=repo.add_order, sleep=order_sleep)
+        self.orders = OrderManager(client, record=repo.add_order, sleep=order_sleep,
+                                   deviation_points=lambda sym: self.risk_cfg.deviation_for(sym))
         self.paper = PaperTracker(client, repo, bus)
         self.paper.management = self._management
-        self.candles = CandleTracker()
+        self.candles = CandleTracker(catch_up=timedelta(seconds=getattr(settings, "candle_catch_up_s", 120)))
         self.t = Timers()
         self.risk_cfg: RiskConfig = load_risk_config(settings.config_dir)
         self.strat_cfgs: dict[str, StrategyConfig] = {}
         self.reconciler = Reconciler(client, repo, set())
         self._ps = None
-        self._spread_breach: dict[str, float] = {}
+        self._spread_breach: dict[str, float] = {}  # symbol -> wall time its spread first exceeded the cap
+        self._spread_paused: dict[str, datetime] = {}  # symbol -> market time its entries were paused (FR-46)
+        self._rollover: str | None = None  # the effective rollover HH:MM UTC applied to the zone exits
+        self._disconnects_today = 0  # MT5 link losses this trading day (FR-50 uptime line)
         self._down_since: float | None = None  # wall time the MT5 link was first seen down (connection grace)
         self._day: object = None
         self._day_start_equity = 0.0
@@ -185,13 +197,45 @@ class Engine(AnalysisMixin, AiMixin):
         self._peak_equity = 0.0  # re-read with the (possibly new) drawdown_peak_since on the next refresh
         self.t.peak = 0.0
         self._pnl_cache = None
-        for name, cfg in self.strat_cfgs.items():  # zone time exits must stay ahead of the broker rollover
-            if uses_trade_exit(name):
-                for sym in cfg.symbols:
-                    roll = cfg.params_for(sym).exit.rollover_utc
-                    if roll != self.risk_cfg.rollover_utc:
-                        self._error("config", f"{name} {sym}: exit.rollover_utc {roll} differs from the risk "
-                                              f"config's rollover_utc {self.risk_cfg.rollover_utc}")
+        self._rollover = None
+        self._sync_rollover()
+
+    def rollover_utc(self) -> str:
+        """The broker rollover in force, HH:MM UTC: the risk config's value, or with "auto" the broker's server
+        midnight from the terminal's time offset (FR-46)."""
+        if not self.risk_cfg.rollover_is_auto:
+            return self.risk_cfg.rollover_utc
+        return rollover_from_offset(getattr(self.client.adapter, "offset_s", 0) or 0)
+
+    def _sync_rollover(self) -> None:
+        """Zone/scalp time exits must stay ahead of the broker rollover. With a fixed rollover_utc a differing
+        strategy config is reported (the lab states what it tested); with "auto" the strategies' exits follow the
+        detected rollover (patched in memory, logged), re-checked every trading day for daylight saving."""
+        roll = self.rollover_utc()
+        if roll == self._rollover:
+            return
+        self._rollover = roll
+        for name, cfg in self.strat_cfgs.items():
+            if not uses_trade_exit(name):
+                continue
+            for sym in cfg.symbols:
+                have = cfg.params_for(sym).exit.rollover_utc
+                if have == roll:
+                    continue
+                if not self.risk_cfg.rollover_is_auto:
+                    self._error("config", f"{name} {sym}: exit.rollover_utc {have} differs from the risk "
+                                          f"config's rollover_utc {roll}")
+                    continue
+                overrides = {**cfg.overrides, sym: deep_merge(cfg.overrides.get(sym, {}),
+                                                             {"exit": {"rollover_utc": roll}})}
+                self.strat_cfgs[name] = cfg = cfg.model_copy(update={"overrides": overrides})
+                logger.info("{} {}: time exits follow the broker rollover {} UTC (rollover_utc auto)", name, sym,
+                            roll)
+
+    def day_start(self, now: datetime) -> datetime:
+        """Start of the trading day (daily loss limit, trades per day): UTC midnight, or the last rollover when the
+        risk config's trading_day is "broker" (FR-46)."""
+        return day_start(now, self.risk_cfg.trading_day, self.rollover_utc())
 
     def _account_risk(self, cfg: RiskConfig) -> RiskConfig:
         """An account's own risk per trade (set by its client), never above the active risk config's value, which
@@ -278,10 +322,8 @@ class Engine(AnalysisMixin, AiMixin):
             "unexplained": [p.ticket for p in report.unexplained], "manual": [p.ticket for p in report.manual]})
         self.bus.publish_event(EventType.ALERT, {"title": title, "message": msg})
         self._announce_adopted(report.adopted)
-        for sym in self.enabled_symbols():
-            for name, cfg in self.strat_cfgs.items():
-                if sym in cfg.symbols:
-                    self.candles.new_closed(self.client, sym, cfg.timeframe, self.now(), name)  # baseline
+        # no candle baseline here: the tracker itself acts on a bar closed within candle_catch_up_s and counts an
+        # older one (closed while the bot was down) as missed (FR-46)
         self._recheck_preconditions("reconnect")
 
     def paper_resume(self) -> None:
@@ -528,6 +570,7 @@ class Engine(AnalysisMixin, AiMixin):
         grace = self.risk_cfg.connection_grace_seconds
         if self._down_since is None:
             self._down_since = w
+            self._disconnects_today += 1
             if self.modes.trading and grace:
                 logger.warning("MT5 link lost; keeping mode {} for up to {} s", self.modes.mode.value, grace)
         if self.modes.trading and w - self._down_since >= grace:
@@ -594,11 +637,15 @@ class Engine(AnalysisMixin, AiMixin):
         if self._login is not None and acc.login != self._login:
             self.modes.force_off(f"account changed from {self._login} to {acc.login}")
             self._login = acc.login
-        day = now.date()
-        if day != self._day:
-            self._day = day
-            start = datetime(day.year, day.month, day.day, tzinfo=UTC)
+        start = self.day_start(now)
+        if start != self._day:
+            first_day = self._day is None
+            self._day = start
             self._day_start_equity = self.repo.first_equity_since(start) or acc.equity
+            self._disconnects_today = 0
+            self._sync_rollover()  # a new trading day: the broker's clock may have changed with daylight saving
+            if not first_day:
+                self._daily_drift_check(now)
         w = self.wall()
         if w - self.t.peak >= 60:  # the recorded peak only grows with the 60 s equity snapshots
             self.t.peak = w
@@ -612,25 +659,42 @@ class Engine(AnalysisMixin, AiMixin):
         by_sym: dict[str, int] = {}
         for p in positions:
             by_sym[p.symbol] = by_sym.get(p.symbol, 0) + 1
-        start = datetime(now.year, now.month, now.day, tzinfo=UTC)
+        start = self.day_start(now)
         syms = set(self.enabled_symbols()) | ({extra_symbol} if extra_symbol else set())
-        counts = split_trade_counts(self.repo.count_trades_by_strategy(start, ("live",)))
+        raw = self.repo.count_trades_by_strategy(start, ("live",))
+        counts = split_trade_counts(raw)
         today = {**{s: 0 for s in syms}, **counts["rule"]}  # every pair traded today, enabled or not (AI-only pairs)
         bot = self.bot_pnl(now, positions)
+        week = self.bot_pnl(now, positions, since=self.week_start(now)) if self.risk_cfg.max_weekly_loss_pct else None
+        risk_pct = 0.0
+        if self.risk_cfg.max_open_risk_pct is not None and positions and acc.equity > 0:
+            specs = {}
+            for p in positions:
+                try:
+                    specs[p.symbol] = self.client.spec(p.symbol)
+                except (AdapterError, KeyError):
+                    continue
+            risk_pct = round(open_risk(positions, specs) / acc.equity * 100, 3)
         return AccountState(equity=acc.equity, day_start_equity=self._day_start_equity or acc.equity,
                             peak_equity=self._peak_equity or acc.equity, open_total=len(positions),
                             open_by_symbol=by_sym, trades_today=today, ai_trades_today=counts["ai"],
-                            scalp_trades_today=counts["scalp"],
+                            scalp_trades_today=counts["scalp"], trade_counts=raw,
                             bot_pnl_today=bot.pnl_today,
                             bot_drawdown=bot.drawdown, bot_day_pct=bot.day_pct, bot_drawdown_pct=bot.drawdown_pct,
+                            bot_week_pct=week.day_pct if week is not None else None, open_risk_pct=risk_pct,
                             open_positions=[(p.symbol, p.side.value) for p in positions])
 
-    def bot_pnl(self, now: datetime, positions: list[Position]) -> BotResult:
-        """Today's result and the drawdown of the bot's OWN trades: closed live trades plus the floating result of
-        its open positions, each in % of the equity it was sized on. Manual trades, deposits, withdrawals and
-        account switches are not in it, so they never trip the loss limits. The drawdown counts from
-        drawdown_peak_since (the risk config) when it is set."""
-        day = datetime(now.year, now.month, now.day, tzinfo=UTC)
+    def week_start(self, now: datetime) -> datetime:
+        """Monday's trading-day start of the week `now` is in (FR-49 weekly loss limit)."""
+        day = self.day_start(now)
+        return day - timedelta(days=day.weekday())
+
+    def bot_pnl(self, now: datetime, positions: list[Position], since: datetime | None = None) -> BotResult:
+        """Today's result (or the result since `since`, e.g. the week's start) and the drawdown of the bot's OWN
+        trades: closed live trades plus the floating result of its open positions, each in % of the equity it was
+        sized on. Manual trades, deposits, withdrawals and account switches are not in it, so they never trip the
+        loss limits. The drawdown counts from drawdown_peak_since (the risk config) when it is set."""
+        day = since or self.day_start(now)
         peak_since = self.risk_cfg.drawdown_peak_since_dt
         since = None if peak_since is None else min(day, peak_since)
         w = self.wall()
@@ -657,15 +721,19 @@ class Engine(AnalysisMixin, AiMixin):
         return forex_open(now) and not weekend_blocked(now, self.risk_cfg.weekend)
 
     def check_spreads(self, now: datetime) -> None:
-        """Spread above the symbol max for longer than spread_breach_seconds while it matters -> Off. It matters only
-        for an activated pair (enabled in a strategy and switched on; a client account: also offered to it, FR-39)
-        or one holding a bot position, while its market is open: a closed market's stale quote is never a breach
-        (31 Oct 2026: a client account fell back to Off 22 times on closed EURUSD/GBPUSD)."""
+        """Spread above the symbol max for longer than spread_breach_seconds while it matters -> that pair's entries
+        are paused (audited, alerted) until its spread is back under the cap; only when every pair that matters is
+        paused does the account fall back to Off (FR-9, FR-46). It matters only for an activated pair (enabled in a
+        strategy and switched on; a client account: also offered to it, FR-39) or one holding a bot position, while
+        its market is open: a closed market's stale quote is never a breach (31 Oct 2026: a client account fell back
+        to Off 22 times on closed EURUSD/GBPUSD)."""
         if not self.modes.places_orders:
             self._spread_breach.clear()
+            self._spread_paused.clear()
             return
         open_syms = {p.symbol for p in self.client.positions(set(self.magics))}
         active = {s for s in self.enabled_symbols() if self.offered is None or s in self.offered}
+        relevant_syms: set[str] = set()
         for name, cfg in self.strat_cfgs.items():
             for sym in cfg.symbols:
                 max_pts = self.risk_cfg.symbol(sym).max_spread_points
@@ -673,7 +741,9 @@ class Engine(AnalysisMixin, AiMixin):
                     sym in active and self.strategies[name].wants(now - timedelta(minutes=5), cfg, sym))
                 if max_pts is None or not relevant or not self.market_open(sym, now):
                     self._spread_breach.pop(sym, None)
+                    self._spread_resume(sym, now, "its market closed or the pair is no longer traded")
                     continue
+                relevant_syms.add(sym)
                 try:
                     spr = spread_points(self.client.tick(sym), self.client.spec(sym))
                 except (SymbolUnavailable, KeyError):  # a pair this broker cannot price: never a breach
@@ -681,12 +751,41 @@ class Engine(AnalysisMixin, AiMixin):
                     continue
                 if spr <= max_pts:
                     self._spread_breach.pop(sym, None)
+                    self._spread_resume(sym, now, f"spread {spr:g} <= {max_pts:g} pts")
                     continue
                 since = self._spread_breach.setdefault(sym, self.wall())
-                if self.wall() - since >= self.risk_cfg.spread_breach_seconds:
-                    self.modes.force_off(f"{sym} spread {spr:g} > {max_pts:g} pts for "
-                                         f"{self.risk_cfg.spread_breach_seconds}s")
-                    self._spread_breach.clear()
+                if self.wall() - since >= self.risk_cfg.spread_breach_seconds and sym not in self._spread_paused:
+                    self._spread_pause(sym, now, f"spread {spr:g} > {max_pts:g} pts for "
+                                                 f"{self.risk_cfg.spread_breach_seconds}s")
+        if relevant_syms and relevant_syms <= set(self._spread_paused):
+            why = "; ".join(f"{s} spread above max for {self.risk_cfg.spread_breach_seconds}s"
+                            for s in sorted(relevant_syms))
+            self.modes.force_off(f"every traded pair paused: {why}")
+            self._spread_breach.clear()
+            self._spread_paused.clear()
+
+    def _spread_pause(self, sym: str, now: datetime, why: str) -> None:
+        self._spread_paused[sym] = now
+        logger.warning("{} entries paused: {}", sym, why)
+        self.repo.audit("system", "bot", "spread_pause", {"symbol": sym, "reason": why})
+        self.bus.publish_event(EventType.ALERT, {
+            "title": f"{sym} paused: spread too wide",
+            "message": f"{why}. No new {sym} entries until the spread is back under the cap; open trades keep "
+                       "their SL/TP and the other pairs trade on."})
+
+    def _spread_resume(self, sym: str, now: datetime, why: str) -> None:
+        since = self._spread_paused.pop(sym, None)
+        if since is None:
+            return
+        mins = (now - since).total_seconds() / 60
+        logger.info("{} entries resumed after {:.0f} min: {}", sym, mins, why)
+        self.repo.audit("system", "bot", "spread_resume", {"symbol": sym, "reason": why, "paused_minutes": round(mins)})
+        self.bus.publish_event(EventType.ALERT, {"title": f"{sym} trading again",
+                                                 "message": f"Paused {mins:.0f} min for a wide spread; {why}."})
+
+    def spread_paused_reason(self, sym: str) -> str | None:
+        since = self._spread_paused.get(sym)
+        return f"{sym} entries paused since {since:%H:%M} UTC: spread above max" if since else None
 
     # ------------------------------------------------------------------ strategies
 
@@ -833,10 +932,10 @@ class Engine(AnalysisMixin, AiMixin):
         self.bus.publish_event(EventType.SIGNAL, event)
 
         if mode is Mode.WATCH:
-            start = datetime(now.year, now.month, now.day, tzinfo=UTC)
-            papered = split_trade_counts(self.repo.count_trades_by_strategy(start, ("paper",)))
-            guard = entry_guards(signal, spec, tick, self.risk_cfg, now, self.news,
-                                 papered[trade_group(signal.strategy)].get(signal.symbol, 0), strict=False)
+            papered = self.repo.count_trades_by_strategy(self.day_start(now), ("paper",))
+            n_today, used_by = daily_count(papered, signal, self.risk_cfg)
+            guard = entry_guards(signal, spec, tick, self.risk_cfg, now, self.news, n_today, strict=False,
+                                 used_by=used_by)
             if guard:
                 logger.info("signal {} {} {} {} not papered: {}", signal.id, signal.strategy, signal.symbol,
                             signal.side.value, guard)
@@ -846,8 +945,16 @@ class Engine(AnalysisMixin, AiMixin):
             self.repo.set_signal_status(signal.id, "paper")
             return
 
-        decision = check_entry(signal, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
-                               self._loss_per_lot(signal))
+        paused = self.spread_paused_reason(signal.symbol)
+        if paused:
+            self._signal_blocked(signal, event, paused)
+            return
+        live, why = self._at_market(signal, spec, tick)
+        if live is None:
+            self._signal_blocked(signal, event, why)
+            return
+        decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
+                               self._loss_per_lot(live), atr_ratio=self._vol_ratio(signal, cfg, bars))
         if decision.verdict is Verdict.FORCE_OFF:
             self._signal_blocked(signal, event, decision.reason)
             self.modes.force_off(decision.reason)
@@ -868,7 +975,38 @@ class Engine(AnalysisMixin, AiMixin):
                                                                 "risk": decision.reason, "expires_in": ttl,
                                                                 "chart": chart})
             return
-        self.execute(signal, decision.volume, self._magic_for(signal.strategy), actor="bot")
+        self.execute(live, decision.volume, self._magic_for(signal.strategy), actor="bot", tick=tick)
+
+    def _vol_ratio(self, signal: Signal, cfg: StrategyConfig | None, bars: pd.DataFrame | None) -> float | None:
+        """The adaptive risk's volatility ratio (FR-49, risk config adaptive.high_vol_atr_ratio): the strategy's
+        current ATR over the median ATR of its history bars; read only when the owner set the ratio."""
+        if not self.risk_cfg.adaptive.high_vol_atr_ratio:
+            return None
+        try:
+            if bars is None or not len(bars):
+                tf = (cfg or self.strat_cfgs.get(signal.strategy))
+                if tf is None:
+                    return None
+                bars = closed_bars(self.client, signal.symbol, tf.timeframe,
+                                   self.strategies[signal.strategy].history_bars(tf, signal.symbol), self.now())
+            return vol_ratio(bars)
+        except Exception as e:  # a missing ratio must never block the trade decision
+            logger.warning("volatility ratio unavailable for {} {}: {}", signal.strategy, signal.symbol, e)
+            return None
+
+    def _at_market(self, signal: Signal, spec, tick) -> tuple[Signal | None, str]:
+        """The signal re-anchored to the price of NOW with its own SL/TP, so it is sized on the real stop distance
+        (FR-46, as approve() always did), or (None, why) when the price has drifted past max_entry_drift_r or
+        crossed the stop or target since the signal (an executor's feed signal, a delayed loop step)."""
+        why, _ = entry_drift(signal, spec, tick, self.risk_cfg)
+        if why:
+            return None, why
+        live = replace(signal, entry=spec.round_price(tick.price_for(signal.side)))
+        try:
+            live.validate()
+        except ValueError as e:
+            return None, f"price crossed the stop or target since the signal ({e})"
+        return live, ""
 
     # ------------------------------------------------------------------ owner-triggered test trade
 
@@ -938,8 +1076,13 @@ class Engine(AnalysisMixin, AiMixin):
                  "strategy": signal.strategy}
         self.bus.publish_event(EventType.SIGNAL, event)
         head = f"{signal.side.value.upper()} {signal.symbol} @ {signal.entry} sl {signal.sl} tp {signal.tp}"
-        decision = check_entry(signal, spec, tick, self.risk_cfg, self.account_state(now, signal.symbol), now,
-                               self.news, self._loss_per_lot(signal))
+        live, why = self._at_market(signal, spec, tick)
+        if live is None or (why := self.spread_paused_reason(signal.symbol)):
+            self._charts.pop(signal.id, None)
+            self._signal_blocked(signal, event, why)
+            return False, f"{head}: not sent ({why})"
+        decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now, signal.symbol), now,
+                               self.news, self._loss_per_lot(live))
         if not decision.allowed:
             self._charts.pop(signal.id, None)
             self._signal_blocked(signal, event, decision.reason)
@@ -947,7 +1090,7 @@ class Engine(AnalysisMixin, AiMixin):
                 self.modes.force_off(decision.reason)
             return False, f"{head}: not sent ({decision.reason})"
         self.repo.set_signal_status(signal.id, "approved", decision.reason, decided_by=actor)
-        ok = self.execute(signal, decision.volume, self._magic_for(signal.strategy), actor)
+        ok = self.execute(live, decision.volume, self._magic_for(signal.strategy), actor, tick=tick)
         return ok, f"{head}: " + (f"sent, {decision.reason}" if ok else "order failed (see errors)")
 
     def _loss_per_lot(self, signal: Signal) -> float | None:
@@ -956,7 +1099,8 @@ class Engine(AnalysisMixin, AiMixin):
         except Exception:
             return None
 
-    def execute(self, signal: Signal, volume: float, magic: int, actor: str) -> bool:
+    def execute(self, signal: Signal, volume: float, magic: int, actor: str, tick=None) -> bool:
+        """Send the order. `tick`: the quote the decision was made on (its spread is recorded; FR-46)."""
         if not self.modes.places_orders:
             self.repo.set_signal_status(signal.id, "blocked", f"mode is {self.modes.mode.value}")
             return False
@@ -966,7 +1110,10 @@ class Engine(AnalysisMixin, AiMixin):
         if signal.strategy == AI_STRATEGY and not ai_trading():  # FR-44: the last stop for an AI idea
             self.repo.set_signal_status(signal.id, "blocked", AI_RETIRED)
             return False
-        out = self.orders.open(signal, volume, magic)
+        spec = self.client.spec(signal.symbol)
+        t0 = time.perf_counter()
+        out = self.orders.open(signal, volume, magic, max_drift=max_drift_price(signal, spec, self.risk_cfg))
+        latency_ms = int((time.perf_counter() - t0) * 1000)
         if out.unknown:  # the bridge failed during order_send: the reconciler adopts the position if it exists
             self.repo.set_signal_status(signal.id, "unknown", out.message)
             self._error("orders", f"open {signal.symbol}: {out.message}", {"signal_id": signal.id})
@@ -983,11 +1130,13 @@ class Engine(AnalysisMixin, AiMixin):
             if out.needs_owner:
                 self.modes.force_off(f"terminal refuses trading ({rc.name(out.retcode)}): enable Algo Trading")
             return False
-        spec = self.client.spec(signal.symbol)
-        try:  # the order is filled: a failing quote must not keep it out of the journal
-            spread = spread_points(self.client.tick(signal.symbol), spec)
-        except AdapterError:
-            spread = None
+        if tick is not None:
+            spread = spread_points(tick, spec)  # the spread the trade was decided on, not the one after the fill
+        else:
+            try:  # the order is filled: a failing quote must not keep it out of the journal
+                spread = spread_points(self.client.tick(signal.symbol), spec)
+            except AdapterError:
+                spread = None
         slippage = round((out.price - signal.entry) * signal.side.sign / spec.point, 1)
         trade_id = self.repo.open_trade(
             kind="live", signal_id=signal.id, strategy=signal.strategy, config_version=signal.config_version,
@@ -995,7 +1144,7 @@ class Engine(AnalysisMixin, AiMixin):
             symbol=signal.symbol, side=signal.side.value, magic=magic, position_ticket=out.ticket, volume=out.volume,
             open_time=self.now(), open_price=out.price, requested_price=signal.entry, sl=spec.round_price(signal.sl),
             tp=spec.round_price(signal.tp), initial_sl=spec.round_price(signal.sl), expires_at=signal.expires_at,
-            spread_at_entry=spread, slippage_points=slippage)
+            spread_at_entry=spread, slippage_points=slippage, latency_ms=latency_ms, attempts=out.attempts)
         self.repo.set_signal_status(signal.id, "filled", f"ticket {out.ticket}", decided_by=actor)
         self.bus.publish_event(EventType.TRADE_OPENED, {
             "trade_id": trade_id, "signal_id": signal.id, "symbol": signal.symbol, "side": signal.side.value,
@@ -1019,36 +1168,63 @@ class Engine(AnalysisMixin, AiMixin):
             if cfg is None:
                 continue
             mgmt = getattr(cfg.params_for(p.symbol), "management", None)
-            if mgmt is None or (mgmt.breakeven_at_r is None and mgmt.trail_atr_mult is None):
+            if mgmt is None or not mgmt.enabled:
+                continue
+            spec, tick = self.client.spec(p.symbol), self.client.tick(p.symbol)
+            price = tick.price_for(p.side, closing=True)
+            tf = timedelta(seconds=Timeframe(cfg.timeframe).seconds)
+            # FR-48 partial take-profit: once, when the position still has its full size and at least two minimum
+            # lots; the rest keeps its SL/TP
+            if mgmt.partial_tp_r is not None and p.volume >= t.volume - 1e-9 and p.volume >= 2 * spec.volume_min \
+                    and profit_r(p.side, p.price_open, t.initial_sl, price) >= mgmt.partial_tp_r:
+                step = Decimal(str(spec.volume_step))
+                lots = float((Decimal(str(p.volume * mgmt.partial_fraction)) / step).to_integral_value(ROUND_FLOOR)
+                             * step)
+                if spec.volume_min <= lots < p.volume:
+                    out = self.orders.close(p, t.signal_id, volume=lots)
+                    if out.ok:
+                        logger.info("trade {} partial take-profit: {} of {} lots at {}", t.id, lots, p.volume,
+                                    out.price)
+                        self.repo.audit("system", "bot", "partial_close", {"trade_id": t.id, "lots": lots,
+                                                                           "price": out.price})
+                    continue
+            # FR-48 stale exit: after the waiting time, a trade still under stale_min_r R is closed
+            if mgmt.stale_after_bars is not None and now >= p.time + mgmt.stale_after_bars * tf \
+                    and stale(p.side, p.price_open, t.initial_sl, price, mgmt.stale_min_r):
+                self.close_position(p, "stale")
+                continue
+            if mgmt.breakeven_at_r is None and mgmt.trail_atr_mult is None:
                 continue
             trail = None
             if mgmt.trail_atr_mult is not None:
                 bars = closed_bars(self.client, p.symbol, cfg.timeframe, 50, now)
                 trail = float(atr(bars).iloc[-1]) * mgmt.trail_atr_mult if len(bars) > 20 else None
-            tick = self.client.tick(p.symbol)
-            new_sl = managed_sl(p.side, p.price_open, t.initial_sl, p.sl, tick.price_for(p.side, closing=True),
-                                mgmt.breakeven_at_r, trail, mgmt.trail_after_r)
+            new_sl = managed_sl(p.side, p.price_open, t.initial_sl, p.sl, price, mgmt.breakeven_at_r, trail,
+                                mgmt.trail_after_r)
             if new_sl is not None:
                 out = self.orders.modify(p, new_sl, p.tp, t.signal_id)
                 if out.ok:
-                    self.repo.update_trade(t.id, sl=self.client.spec(p.symbol).round_price(new_sl))
+                    self.repo.update_trade(t.id, sl=spec.round_price(new_sl))
 
     def _management(self, strategy: str, symbol: str) -> tuple | None:
-        """(Management, ATR of the strategy timeframe) for paper trades of a strategy with break-even/trailing."""
+        """(Management, ATR of the strategy timeframe, the timeframe) for paper trades of a strategy with any
+        management rule (break-even, trailing, partial take-profit, stale exit)."""
         cfg = self.strat_cfgs.get(strategy)
         m = getattr(cfg.params_for(symbol), "management", None) if cfg is not None else None
-        if m is None or (m.breakeven_at_r is None and m.trail_atr_mult is None):
+        if m is None or not m.enabled:
             return None
         a = None
         if m.trail_atr_mult is not None:
             bars = closed_bars(self.client, symbol, cfg.timeframe, 50, self.now())
             a = float(atr(bars).iloc[-1]) if len(bars) > 20 else None
-        return m, a
+        return m, a, timedelta(seconds=Timeframe(cfg.timeframe).seconds)
 
     def close_position(self, p: Position, reason: str) -> bool:
         out = self.orders.close(p, signal_id_from_comment(p.comment))
         if out.ok:
             self.reconciler.pending_reasons[p.ticket] = reason
+            if out.requested:
+                self.reconciler.pending_requested[p.ticket] = out.requested
         else:
             self._error("orders", f"close {p.ticket} failed: {out.message}")
         return out.ok
@@ -1067,10 +1243,76 @@ class Engine(AnalysisMixin, AiMixin):
             self.bus.publish_event(EventType.TRADE_CLOSED, info)
             if info.get("signal_id"):
                 self.repo.set_signal_status(info["signal_id"], "filled", f"closed: {info['close_reason']}")
+            self._check_strategy_pause(info, now)
         if rep.unexplained:
             tickets = [p.ticket for p in rep.unexplained]
             self._error("reconciler", f"unexplained positions {tickets}")
             self.modes.force_off(f"reconciler found positions it cannot explain: {tickets}")
+
+    # ------------------------------------------------------------------ brakes per strategy and pair (FR-49)
+
+    def _pause_strategy(self, strategy: str, symbol: str, why: str, action: str) -> None:
+        """Switch a strategy-pair off by itself (the owner switches it back on from the Live page), audited."""
+        if not self.bus.is_enabled(strategy, symbol):
+            return
+        self.bus.set_switch(strategy, symbol, False)
+        self.repo.audit("system", "bot", action, {"strategy": strategy, "symbol": symbol, "reason": why})
+        logger.warning("{} {} switched off: {}", strategy, symbol, why)
+        self.bus.publish_event(EventType.ALERT, {
+            "title": f"{strategy.replace('_', ' ')} {symbol} switched off",
+            "message": f"{why}. Its open trades keep their SL/TP and the other pairs trade on. Switch it back on "
+                       "from the Live page when you have looked at it."})
+
+    def _check_strategy_pause(self, closed: dict, now: datetime) -> None:
+        """After a closed live trade: the pair's consecutive losses and today's summed R against strategy_pause."""
+        sp = self.risk_cfg.strategy_pause
+        if sp.max_consecutive_losses is None and sp.max_daily_loss_r is None:
+            return
+        trade = self.repo.get_trade(closed["trade_id"]) if closed.get("trade_id") is not None else None
+        if trade is None or trade.strategy in (AI_STRATEGY, MANUAL_STRATEGY):
+            return
+        recent = self.repo.trades(kind="live", status="closed", strategy=trade.strategy, symbol=trade.symbol, limit=50)
+        recent.sort(key=lambda t: t.close_time or t.open_time, reverse=True)
+
+        def net(t) -> float:
+            return (t.profit or 0.0) + (t.commission or 0.0) + (t.swap or 0.0)
+
+        if sp.max_consecutive_losses is not None:
+            run = 0
+            for t in recent:
+                if net(t) < 0:
+                    run += 1
+                else:
+                    break
+            if run >= sp.max_consecutive_losses:
+                self._pause_strategy(trade.strategy, trade.symbol, f"{run} losing trades in a row (limit "
+                                     f"{sp.max_consecutive_losses})", "strategy_paused_losses")
+                return
+        if sp.max_daily_loss_r is not None:
+            start = self.day_start(now)
+            day_r = sum((t.r_multiple or 0.0) for t in recent if t.close_time is not None and t.close_time >= start)
+            if day_r <= -sp.max_daily_loss_r:
+                self._pause_strategy(trade.strategy, trade.symbol, f"{day_r:+.2f}R today (limit "
+                                     f"-{sp.max_daily_loss_r:g}R)", "strategy_paused_daily_r")
+
+    def _daily_drift_check(self, now: datetime) -> None:
+        """FR-49: once a trading day, switch off the live strategy-pairs whose results are significantly below
+        their backtest (bot.analytics.scorecards), when the owner enabled drift_auto_pause."""
+        if not self.risk_cfg.drift_auto_pause:
+            return
+        try:
+            from bot.analytics.scorecards import drift_check
+
+            rows = drift_check(self.repo, self.risk_cfg.drift_tolerance, now)
+        except Exception as e:  # a failing check must never stop the loop
+            logger.error("drift check failed: {}", e)
+            return
+        for r in rows:
+            if r.get("kind") == "live" and r.get("significant") and r["strategy"] not in (AI_STRATEGY, MANUAL_STRATEGY):
+                self._pause_strategy(r["strategy"], r["symbol"],
+                                     f"live average {r.get('avg_r'):+.2f}R over {r['trades']} trades is "
+                                     f"significantly below the backtest's {r.get('bt_avg_r'):+.2f}R",
+                                     "strategy_paused_drift")
 
     def _announce_adopted(self, adopted: list[dict]) -> None:
         for a in adopted:
@@ -1109,23 +1351,12 @@ class Engine(AnalysisMixin, AiMixin):
                         tp=row.tp, reason=row.reason, bar_time=row.bar_time, expires_at=row.expires_at,
                         config_version=row.config_version, timeframe=row.timeframe, created_at=row.created_at,
                         id=row.id, published_id=row.published_id)
-        # re-validate against the market NOW (price, spread, limits) before sending
+        # re-validate against the market NOW (price, spread, limits) before sending; size and send at the price
+        # of NOW with the signal's SL/TP: the risk is what the owner approved
         now = self.now()
         spec, tick = self.client.spec(signal.symbol), self.client.tick(signal.symbol)
-        moved = abs(tick.price_for(signal.side) - signal.entry)
-        drift_r = moved / signal.risk_distance if signal.risk_distance else 0.0
-        pts = moved / spec.point
-        cap = self.risk_cfg.max_entry_drift_points
-        if drift_r > self.risk_cfg.max_entry_drift_r or (cap is not None and pts > cap):
-            why = f"price moved {pts:.0f} pts ({drift_r:.2f} of the stop distance) since the signal"
-            self.repo.set_signal_status(signal_id, "rejected", why)
-            return False, why + "; not sent"
-        # size and send at the price of NOW, with the signal's SL/TP: the risk is what the owner approved
-        live = replace(signal, entry=spec.round_price(tick.price_for(signal.side)))
-        try:
-            live.validate()
-        except ValueError as e:
-            why = f"price crossed the stop or target since the signal ({e})"
+        live, why = self._at_market(signal, spec, tick)
+        if live is None or (why := self.spread_paused_reason(signal.symbol)):
             self.repo.set_signal_status(signal_id, "rejected", why)
             return False, why + "; not sent"
         decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
@@ -1136,7 +1367,7 @@ class Engine(AnalysisMixin, AiMixin):
                 self.modes.force_off(decision.reason)
             return False, decision.reason
         self.repo.set_signal_status(signal_id, "approved", decided_by=actor)
-        ok = self.execute(live, decision.volume, self._magic_for(signal.strategy), actor)
+        ok = self.execute(live, decision.volume, self._magic_for(signal.strategy), actor, tick=tick)
         self.bus.publish_event(EventType.APPROVAL_RESOLVED,
                                {"signal_id": signal_id, "result": "sent" if ok else "failed", "by": actor})
         return ok, "order sent" if ok else "order failed (see errors)"
@@ -1306,8 +1537,16 @@ class Engine(AnalysisMixin, AiMixin):
                        "watchlist": self._watchlist(), "ai_auto": self.ai_auto,
                        "ai_limits": {**self.risk_cfg.ai.model_dump(),
                                      "rule_trades_per_day": self.risk_cfg.max_trades_per_symbol_per_day,
+                                     "rule_trades_scope": self.risk_cfg.trades_per_day_scope,
                                      "scalp_trades_per_day": self.risk_cfg.scalp_trades_per_symbol_per_day,
                                      "max_open_per_symbol": self.risk_cfg.limits.max_open_trades_per_symbol},
+                       # execution fidelity (FR-46): pairs paused for a wide spread, candles seen too late, the
+                       # rollover the time exits follow and the day the limits run on
+                       "spread_paused": {s: t.isoformat() for s, t in self._spread_paused.items()},
+                       "missed_candles": self.candles.missed_total,
+                       "disconnects_today": self._disconnects_today,
+                       "rollover_utc": self._rollover or self.rollover_utc(),
+                       "trading_day": self.risk_cfg.trading_day,
                        "ai_entries": self.entries_state(),
                        "scalping": [s for name, c in self.strat_cfgs.items() if name in SCALP_STRATEGIES
                                     for s in c.symbols if self.bus.is_enabled(name, s)],

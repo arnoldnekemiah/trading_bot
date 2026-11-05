@@ -123,7 +123,7 @@ def test_enable_strategy_saves_owner_max_spread_as_new_risk_version():
     assert (version, risk_version) == (2, 2)
     risk = repo.active_config("risk")[1]
     assert risk["symbols"]["XAUUSD"] == {"max_spread_points": 300.0}
-    assert risk["symbols"]["EURUSD"] == {"max_spread_points": None}  # nothing else touched
+    assert risk["symbols"]["EURUSD"] == {"max_spread_points": None, "deviation_points": None}  # nothing else touched
     assert risk["limits"]["risk_per_trade_pct"] is None  # limits are never written by the CLI
     assert any(r.action == "config_max_spread" and r.details["version"] == 2 for r in repo.audit_log())
     # already enabled with a cap: no new risk version, no cap needed

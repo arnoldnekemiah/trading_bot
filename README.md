@@ -149,7 +149,9 @@ scripts/status.sh
    - `/approve`: every signal arrives on Telegram and the Live page with Yes/No buttons and a 5-minute window
      (`approval_timeout_seconds`). On Yes the bot re-checks the price (`max_entry_drift_r`), sizes the order at the
      price of now with the signal's SL/TP, and sends it.
-   - `/auto`: signals are sent without asking, within the risk limits.
+   - `/auto`: signals are sent without asking, within the risk limits. The same price check applies (FR-46): a
+     signal whose price has drifted more than `max_entry_drift_r` of its stop distance (an executor's late feed
+     signal, a slow loop) is blocked, and a retry after a requote never fills further away than that either.
    On every switch, config reload and reconnect the bot re-checks Algo Trading and the risk settings and falls back
    to Off, with the reason, when they lapse.
 
@@ -310,6 +312,19 @@ scripts/start.sh
   when the Mac or VPS is down entirely.
 - **Less bridge load.** The loop reads positions and server time once per step and bars only when a candle can have
   closed: an idle step costs 5-6 MT5 calls instead of 11-16 (a test keeps it that way).
+- **Live trades the way the lab tested them (FR-46).** A pair whose spread stays above its cap for
+  `spread_breach_seconds` is **paused on its own** (Telegram tells you; it resumes by itself when the spread is back)
+  instead of switching the whole bot to Off; only when every traded pair is paused does the bot fall back to Off.
+  A candle that closed while the bot was restarting is still evaluated when its close is at most
+  `CANDLE_CATCH_UP_S` (120 s) old; older ones count as **missed candles** on the Live state. Each trade records its
+  send-to-fill time, order attempts, exit slippage and how far it went for and against the entry (MFE/MAE, in R):
+  Analytics → "Costs and execution", and `scripts/export_execution.py` writes them to
+  `research/data/live_execution.csv` for the lab's slippage model. Settings you may change in the risk config
+  (Settings page, all default to today's behaviour): `symbols.<PAIR>.deviation_points` (null = half the spread cap,
+  at least 10), `rollover_utc: auto` (the time exits follow the broker's server midnight, daylight saving included),
+  `trading_day: broker` (the daily loss limit and the trades-per-day counts run from rollover to rollover), and
+  `trades_per_day_scope: strategy_pair` (every rule strategy gets its own trades per pair per day, as its backtest
+  assumed; also on Administration → Instruments).
 
 ## Performance reports (PDF)
 
@@ -405,6 +420,9 @@ Done (phase B, 2026-10-30, tested on the mock adapter):
 - **No crypto (FR-42)**: the bot does not trade BTCUSD, ETHUSD, LTCUSD, XRPUSD or any other crypto pair, on any
   account. They are left out of every pair list (even when `WATCHLIST` or an older strategy version names them) and
   every order path refuses them. A crypto trade still open closes at its SL, TP or time exit.
+- **Lab verdicts (FR-45)**: Strategies shows, beside each live strategy and pair, whether it held up in the lab (✅) or
+  not (❌), with its walk-forward trades and R. Refresh it after a lab run with
+  `.venv/bin/python -m research.lab_verdicts` (a new main lab run writes `config/lab/main.json` itself).
 - **Scalping on Gold (FR-43)**: a separate M5 strategy (`scalp_reversion`) that fades Bollinger-band extremes on
   XAUUSD for a small target and closes within about 90 minutes. It is off until you press *Turn scalping on* on
   Strategies -> Scalping on Gold (a confirm step, a new config version). It then trades like every strategy, only in
@@ -503,8 +521,27 @@ Engines compared by the lab (all share the live bot's sizing, risk guards and ex
   `symbols: []`), writes their per-symbol overrides and max spreads (never the limits, which are yours); `--save-db`
   saves them as new config versions (your dashboard-edited limits survive), one FR-23 baseline run per live engine,
   and tells the running bot to reload. `--quick` is a plumbing check (2 combinations) that touches nothing.
-  `research/holdout_looks.json` counts how often each holdout has been evaluated: after the first look it is
-  validation, not out-of-sample.
+  `research/holdout_looks.json` counts how often each holdout has been evaluated (every analysis, cached re-runs
+  included): after the first look it is validation, not out-of-sample.
+- **How much is luck (FR-47).** The deployed setting is the *stability pick*: positive in most walk-forward test
+  windows, with its grid neighbours agreeing, not the in-sample best (shown beside it). Each strategy-pair gets a
+  t-stat and a bootstrap interval of its out-of-sample average R, the result with the spread 1.5x wider, with the
+  historical news blackout, by market regime, and a "best-of-N" p: how often the best of all the settings tried
+  with no edge would look as good. The verdict grades a positive result (too few trades / not better than chance /
+  weak evidence / holds up) and the Strategies page shows it with the t-stat. Run
+  `.venv/bin/python -m research.news_history` once to write the scheduled high-impact releases (NFP, FOMC, ECB,
+  BoE; approximate) the lab filters with, and `scripts/export_execution.py` after live trading so the lab uses the
+  broker's measured slippage.
+- **Exit study (FR-48)**: `.venv/bin/python -u -m research.exits --workers 8` backtests the profiles' settings with
+  a partial take-profit (`management.partial_tp_r`), a stale exit (`management.stale_after_bars`), structure /
+  previous-day targets (`exit.tp: structure`, `tp: prev_day`) and a volatility band (`vol_band`), adopting a
+  variant only by the refine lab's rule; `docs/exit-report.md`, `--write` applies the adopted exits to the
+  profiles. A new H1 trend family, `trend_pullback`, is off until its lab run passes a symbol:
+  `--strategies trend_pullback --tag trend`.
+- **Brakes (FR-49)**, Administration → Instruments → Brakes, all off until you set them: a weekly loss limit, a cap
+  on the risk open at once, the currency cap, pauses per strategy and pair (N losses in a row, R lost today) and
+  the drift auto-pause (a live pair significantly below its backtest switches itself off). The Live page's
+  "Fidelity" line (FR-50) shows missed candles, MT5 disconnects today and pairs paused for spread.
 - Enabling symbols by hand: `scripts/enable_strategy.py order_block XAUUSD --from-yaml --max-spread XAUUSD=300`
   (a newly enabled symbol needs a max spread, your value; `--from-yaml` copies the lab's overrides).
 - News: the live bot uses Forex Factory's weekly calendar and archives every week it fetches to

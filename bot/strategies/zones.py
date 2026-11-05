@@ -23,7 +23,7 @@ import pandas as pd
 
 from bot.config import StrategyConfig, ZoneParams
 from bot.domain import Side, Signal, Timeframe
-from bot.indicators import atr
+from bot.indicators import atr, atr_percentile
 from bot.strategies.base import Decision, MarketData
 from bot.strategies.structure import (
     clock_minutes,
@@ -68,7 +68,8 @@ class _ZoneStrategy:
     def history_bars(self, config: StrategyConfig, symbol: str) -> int:
         p = self.params(config, symbol)
         warm = 3 * p.ema_period if p.trend_filter == "ema" else 0
-        return p.lookback_bars + max(warm, 5 * p.atr_period, htf_bars(p.htf_trend, self._tf(config))) + 10
+        band = p.vol_band.lookback_bars if p.vol_band else 0
+        return p.lookback_bars + max(warm, 5 * p.atr_period, band, htf_bars(p.htf_trend, self._tf(config))) + 10
 
     def wants(self, bar_open: datetime, config: StrategyConfig, symbol: str) -> bool:
         p = self.params(config, symbol)
@@ -92,6 +93,7 @@ class _ZoneStrategy:
         body, a = c - o, f["atr"].to_numpy(float)
         big = np.abs(body) >= p.displacement_atr * np.where(a > 0, a, np.inf)
         f["impulse"] = self.impulse_filter(big, body, c, sh, sl, p)  # candidates; find_zones re-checks the rest
+        f["atr_pct"] = atr_percentile(f["atr"], p.vol_band.lookback_bars) if p.vol_band else np.nan
         return f
 
     def impulse_filter(self, big, body, c, sh, sl, p: ZoneParams) -> np.ndarray:
@@ -111,7 +113,9 @@ class _ZoneStrategy:
                 "atr": features["atr"].to_numpy(float), "ema": features["ema"].to_numpy(float),
                 "sh": features["swing_high"].to_numpy(float), "sl": features["swing_low"].to_numpy(float),
                 "impulse": features["impulse"].to_numpy(bool),
-                "htf": features["htf"].to_numpy(float) if "htf" in features else np.zeros(len(bars))}
+                "htf": features["htf"].to_numpy(float) if "htf" in features else np.zeros(len(bars)),
+                "atr_pct": (features["atr_pct"].to_numpy(float) if "atr_pct" in features
+                            else np.full(len(bars), np.nan))}
 
     def evaluate(self, data: MarketData, config: StrategyConfig) -> Decision:
         """Live path: decide on the last closed bar of `data.bars`."""
@@ -134,10 +138,17 @@ class _ZoneStrategy:
             return Decision(None, "outside session")
         if not a[i] > 0:
             return Decision(None, "ATR unavailable")
+        if p.vol_band is not None:  # FR-48
+            pct = x["atr_pct"][i]
+            if np.isnan(pct):
+                return Decision(None, "volatility rank warming up")
+            if not p.vol_band.min_percentile <= pct <= p.vol_band.max_percentile:
+                return Decision(None, f"volatility outside band (p{pct:.0f})")
         start = max(1, i - p.max_zone_age_bars)
         cand = np.flatnonzero(x["impulse"][start:i]) + start
+        zones = self.find_zones(x, p, cand)
         hits: list[Zone] = []
-        for z in self.find_zones(x, p, cand):
+        for z in zones:
             seg = slice(z.impulse + 1, i)
             if z.side is Side.BUY:
                 fresh = seg.start >= seg.stop or lo_[seg].min() > z.proximal
@@ -171,6 +182,13 @@ class _ZoneStrategy:
         else:
             entry, sl = tick.bid, z.distal + buf
             tp = entry - p.exit.rr * (sl - entry)
+        target_note = f"{p.exit.rr}R"
+        if p.exit.tp == "structure":  # FR-48: the next opposing level when it is far enough
+            level = self.structure_target(x, i, z.side, entry, zones)
+            if level is not None and abs(level - entry) >= p.exit.min_target_r * abs(entry - sl):
+                tp = level
+                reward = abs(level - entry) / abs(entry - sl)
+                target_note = f"structure target {spec.round_price(level)} ({reward:.1f}R)"
         stop_atr = abs(entry - sl) / a[i]
         if stop_atr < p.exit.min_stop_atr:
             return Decision(None, f"stop too tight ({stop_atr:.2f} ATR < {p.exit.min_stop_atr})")
@@ -181,7 +199,7 @@ class _ZoneStrategy:
             sl=spec.round_price(sl), tp=spec.round_price(tp),
             reason=(f"{self.kind} {z.side.value} zone {spec.round_price(min(z.distal, z.proximal))}-"
                     f"{spec.round_price(max(z.distal, z.proximal))} from {x['index'][z.impulse]:%m-%d %H:%M}, "
-                    f"ATR {a[i]:.{spec.digits}f}, {p.confirm}, {p.exit.rr}R"),
+                    f"ATR {a[i]:.{spec.digits}f}, {p.confirm}, {target_note}"),
             bar_time=bar_open,
             expires_at=exit_time(close_t, p.exit.max_hold_minutes, p.exit.exit_before_rollover, p.exit.rollover_utc),
             config_version=config.version, timeframe=config.timeframe, created_at=tick.time,
@@ -193,6 +211,20 @@ class _ZoneStrategy:
         if (z.side is Side.SELL and sig.sl <= tick.ask) or (z.side is Side.BUY and sig.sl >= tick.bid):
             return Decision(None, "SL inside the spread")
         return Decision(sig, sig.reason)
+
+    @staticmethod
+    def structure_target(x: dict, i: int, side: Side, entry: float, zones: list[Zone]) -> float | None:
+        """The nearest opposing level beyond the entry (FR-48 structure target): the near edge of an opposite zone
+        or the last confirmed swing high / low; None when there is none."""
+        if side is Side.BUY:
+            levels = [min(z.distal, z.proximal) for z in zones if z.side is Side.SELL]
+            levels.append(float(x["sh"][i]))
+            above = [v for v in levels if v == v and v > entry]
+            return min(above) if above else None
+        levels = [max(z.distal, z.proximal) for z in zones if z.side is Side.BUY]
+        levels.append(float(x["sl"][i]))
+        below = [v for v in levels if v == v and v < entry]
+        return max(below) if below else None
 
     def active_zones(self, x: dict, i: int, symbol: str, config: StrategyConfig) -> list[dict]:
         """Trade plan: the fresh zones a touch on the NEXT bar would trade (the rules of evaluate_at for bar i+1).

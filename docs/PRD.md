@@ -390,6 +390,96 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   - The dashboard hides the AI switch, tab, badges, By-itself ticks, AI limits and AI pairs, and shows "AI trading
     retired". Past AI trades stay in the Journal and Analytics.
   - /analyze, chart reading and rule setups (FR-32) stay.
+- FR-45 Lab verdict per strategy and pair (owner decision 2026-11-05: keep all 11 live strategy-pairs trading on
+  the demo and measure them, seeing which ones the lab rejected). Every lab run writes its verdicts to
+  `config/lab/<tag>.json`: `main.json` for the main lab (`research/run_research.py`), or `research/lab_verdicts.py` from
+  an existing `lab_summary.csv`. Each entry holds the verdict (holds up / FAILED out of sample / FAILED the holdout,
+  `bot.strategy_admin.lab_verdict`), the walk-forward and holdout R stats, trades per week and the lab's own parameters.
+  `GET /lab` (admin) merges the files, and the Strategies page monitor shows the verdict beside each live strategy and
+  pair ("not tested" when the lab has none). The verdict is for the lab's own best settings for the pair; the live
+  settings may differ (the profile).
+- FR-46 Execution fidelity: live trades the way the lab tested them (2026-11-05; every control defaults to the
+  behaviour before it, the owner switches the rest on in the risk config).
+  (a) Entry drift: Approve, Auto and owner-confirmed trades all refuse a signal whose price moved more than
+  `max_entry_drift_r` of the stop distance (or `max_entry_drift_points`) since the signal, and re-anchor the entry to
+  the price of now with the signal's SL/TP before sizing (`Engine._at_market`); an order retry after a requote never
+  fills further away than that (`OrderManager.open(max_drift=)`).
+  (b) `trades_per_day_scope`: "pair" (one count per pair shared by the rule strategies, the first to fire takes the
+  day) or "strategy_pair" (each rule strategy its own count per pair, what every single-engine backtest assumed);
+  the block reason names the strategy that used the turn. Scalping and the AI keep their own counts either way.
+  (c) A spread above the cap for `spread_breach_seconds` pauses that pair's entries (audit `spread_pause`, alert,
+  state `spread_paused`) until the spread is back under the cap; the account falls back to Off only when every
+  traded pair is paused.
+  (d) `symbols.<PAIR>.deviation_points`: the market order's max deviation per pair; null = half the spread cap,
+  at least 10 points (the former fixed 10 points was $0.01 on gold).
+  (e) `rollover_utc: auto` = the broker's server midnight from the terminal's time offset (daylight saving
+  included), re-read each trading day; the zone/scalp time exits follow it. `trading_day: broker` runs the daily
+  loss limit and the trades-per-day counts from rollover to rollover instead of the UTC day.
+  (f) Execution telemetry per trade: spread read before the send, send-to-fill `latency_ms`, order `attempts`,
+  `exit_slippage_points` (fill vs the SL/TP level or the close price asked), `mfe_r` / `mae_r` from the M1 bars of
+  the trade (how far it went for and against the entry). Analytics shows them (avg exit slippage, send-to-fill,
+  losers' best point, winners' worst point); `scripts/export_execution.py` writes `research/data/live_execution.csv`
+  for the lab's slippage model.
+  (g) A candle that closed while the bot was down or reconnecting is still evaluated when its close is at most
+  `CANDLE_CATCH_UP_S` (120 s) ago; older ones are counted as missed (state `missed_candles`), never traded.
+- FR-47 Honest lab evidence (2026-11-05, `research/evidence.py`; the lab's numbers were optimistic: the deployed
+  settings were the in-sample best, every "holds up" pair had a per-trade t-stat below 1, and the holdout had been
+  looked at five or more times while the counter skipped cached re-runs).
+  (a) Deployed parameters are the **stability pick**: the setting positive in at least half the walk-forward test
+  windows it traded in (two or more, at least 25 test trades), ranked by the median window average R, whose grid
+  neighbours (one parameter away) are mostly positive too (a plateau). The in-sample best is reported beside it
+  with its holdout; when nothing qualifies the in-sample best is deployed and the report says so.
+  (b) Per strategy and pair the report, `lab_summary.csv` and `config/lab/*.json` carry the evidence: the t-stat
+  and the bootstrap 5-95% interval of the walk-forward average R, the summed R with the spread 1.5x wider, how often
+  the best of the grid's settings with NO edge would reach the deployed setting's out-of-sample sum (best-of-N p),
+  the result with the historical news blackout, and the walk-forward trades by regime at entry (trend / range from
+  the EMA(50) slope in ATR units; calm / mid / busy from ATR against its 60-day median).
+  (c) The verdict (`bot.strategy_admin.lab_verdict`) grades a positive result: "too few trades" (under 25),
+  "not better than chance" (t below 1), "weak evidence" (t below 1.64, best-of-N p above 0.10, or a loss under the
+  spread stress), else "holds up"; the FAILED states are unchanged. The Strategies page shows the state and the
+  t-stat.
+  (d) `research/holdout_looks.json` counts every analysis of a holdout window (cached `--from-results` re-runs
+  included; only `--quick` and `--grid-only` do not), keyed by the holdout month so a data end moved by days is the
+  same window; older date-keyed entries are counted in.
+  (e) `research/news_history.py` writes `research/data/news/history.csv`: NFP (first Friday, 08:30 New York) and
+  the FOMC, ECB and BoE decisions 2023-2026 from the banks' schedules, in the `config/news.csv` format. It is
+  approximate and a lower bound of the live calendar (no CPI, PMIs, GDP); the lab shows results with and without.
+  (f) The chosen engines' walk-forward trades are merged under the live rules (`trades_per_day_scope`, open-trade
+  caps, currency cap) and with the news blackout, so the portfolio figure is not a sum of independent engines.
+  (g) Slippage: `research/data/live_execution.csv` (FR-46) replaces the lab's per-symbol assumption with the broker's
+  measured median entry slippage, and sets a take-profit slippage (`CostModel.tp_slippage_points`, 0 by default)
+  from the measured exit fills, once a symbol has 20 closed live trades.
+  (h) `research/profiles.py`'s active profile also requires a positive summed R in at least half the walk-forward
+  test windows, so a setting carried by one good quarter is not picked. `tests/test_lookahead.py` checks every
+  engine's decision at many bars on random data against the whole-series features and `evaluate_at`.
+- FR-48 Exits and a trend family, lab first (2026-11-05). Every option is off until a config sets it; the same code
+  runs live, in paper trades and in backtests (FR-13).
+  (a) `management.partial_tp_r` / `partial_fraction`: once the trade is that many R in profit, that share of the
+  position is closed (live: `OrderManager.close(volume=)`, needs two minimum lots; the journal keeps one blended
+  exit price, `bot.fills.blended_exit`). (b) `management.stale_after_bars` / `stale_min_r`: a trade still under
+  `stale_min_r` R that many strategy bars after entry is closed (reason `stale`). (c) `exit.tp: structure` (zones:
+  the nearest opposite zone or confirmed swing) and `tp: prev_day` (breakout: the previous day's extreme), each
+  only when at least `min_target_r` R away, else the rr target. (d) `vol_band` on the zone and breakout engines:
+  trade only while the ATR's percentile rank over `lookback_bars` lies inside the band (`bot.indicators.atr_percentile`).
+  (e) `trend_pullback` (H1, magic 260107): with EMA(50) above EMA(200) and the close above EMA(50), buy the candle
+  closing back above EMA(20) after a pullback touched it; SL under the pullback, TP at rr, three-day time exit,
+  swaps paid. Off (`symbols: []`) until the lab passes a symbol (`--strategies trend_pullback --tag trend`).
+  (f) `research/exits.py`: the exit study. The profiles' settings x VARIANTS (partial 1R / 1.5R, stale 8 / 16 bars,
+  structure target, volatility band p10-p90) on the lab's data, adopted only by `research.refine.decide`'s rule
+  fixed before the run; `docs/exit-report.md`, `--write` rewrites the profiles (owner-run). Limit entries at the
+  zone edge (pending orders) were left out: a new order type touching the reconciler and the executors.
+- FR-49 Portfolio brakes (2026-11-05, all off by default; Administration -> Instruments -> Brakes or the risk
+  config). `max_weekly_loss_pct` (the bot's own trades since Monday's trading day; hit -> Off, like the daily
+  limit); `max_open_risk_pct` (the open positions' risk to their current stops plus the new trade's, % of equity);
+  `strategy_pause.max_consecutive_losses` and `.max_daily_loss_r` (the strategy-pair switches itself off, audited
+  `strategy_paused_*`, alerted; the owner switches it back on from the Live page); `drift_auto_pause` (once a
+  trading day, a live pair whose average R is at least two standard errors below its backtest's over 20+ trades is
+  switched off, `bot.analytics.scorecards.significance`); the currency cap is now set on the same card. The adaptive
+  risk's `high_vol_atr_ratio` is applied: the strategy's ATR over the median ATR of its history bars
+  (`bot.indicators.vol_ratio`), the same live and in backtests.
+- FR-50 Uptime (2026-11-05): the Live page's "Fidelity" line shows missed candles, MT5 disconnects today, pairs
+  paused for spread and the rollover the time exits follow (`disconnects_today` in the state). Auto-start stays
+  `ops/launchd/install.sh` (owner-run, README).
 
 ## Non-functional requirements
 

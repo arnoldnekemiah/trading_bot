@@ -480,7 +480,18 @@ def test_with_ai_trading_retired_the_pages_have_no_ai_controls():
     assert not [n for n in at.number_input if n.key.startswith("tf_ai_")]
     assert not [m for m in at.multiselect if m.key in ("tf_grades", "tf_sessions")]
     at.number_input(key="tf_rules_day").set_value(2).run()
+    assert at.selectbox(key="tf_scope").value == "pair"  # FR-46: today's shared count per pair
+    at.selectbox(key="tf_scope").select("strategy_pair").run()
     at.button(key="tf_save").click().run()
     (saved,) = [b for p, b in at.session_state["api"].posted if p == "/configs/risk"]
     assert saved["data"]["max_trades_per_symbol_per_day"] == 2
+    assert saved["data"]["trades_per_day_scope"] == "strategy_pair"
     assert saved["data"]["ai"]["auto_symbols"] == ["USDJPY", "XAUUSD"]  # kept as it was
+
+
+def test_strategies_page_shows_the_lab_verdicts():
+    """FR-45: the monitor has the lab column, from GET /lab."""
+    at = _run("strategies")
+    (df,) = [d.value for d in at.dataframe if "lab" in d.value.columns]
+    assert "✅ holds up · 109 trades +5.8R" in set(df["lab"])
+    assert any("held up in testing" in c.value for c in at.caption)

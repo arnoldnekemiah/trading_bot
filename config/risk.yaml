@@ -17,6 +17,8 @@ limits:
 symbols:                            # per-symbol max spread in POINTS (depends on account type)
   # Owner decision 2026-10-20: lab-derived caps (p95 spread in the engine's trading hours x 1.5) may be written here.
   # XAUUSD 300 and GBPUSD 18 come from the 2026-10-19 lab (GBPUSD's old 179 was a quiet-range 22:30 value).
+  # Optional per pair (FR-46): deviation_points, the max price deviation a market order accepts; unset = half the
+  # spread cap, at least 10 points. E.g. XAUUSD: {max_spread_points: 300, deviation_points: 150}.
   EURUSD: {max_spread_points: 15}
   GBPUSD: {max_spread_points: 18}
   USDJPY: {max_spread_points: 17}
@@ -28,12 +30,19 @@ symbols:                            # per-symbol max spread in POINTS (depends o
 # demo (risk v11 in the database, set from the dashboard Settings page): 100, with both loss limits at 100%.
 min_lot_max_risk_pct: null
 
-spread_breach_seconds: 120          # spread above max for this long while trading -> fall back to Off
+spread_breach_seconds: 120          # spread above max for this long while trading -> that pair's entries pause
+                                    # (they resume when the spread is back); Off only when every traded pair is paused
 connection_grace_seconds: 60        # MT5 link lost: keep the mode (no orders) this long, then fall back to Off
 approval_timeout_seconds: 300       # Approve mode: Yes/No expiry (5 minutes, enough to judge on a phone)
-max_entry_drift_r: 0.3              # Approve mode: refuse if price moved > 30% of the stop distance since the signal
+max_entry_drift_r: 0.3              # refuse if price moved > 30% of the stop distance since the signal (Approve,
+                                    # Auto and confirmed trades alike; order retries never fill further away)
 max_entry_drift_points: null        # optional absolute cap in points
-rollover_utc: "21:00"               # broker rollover (swap) time, UTC
+rollover_utc: "21:00"               # broker rollover (swap) time, UTC; "auto" = the broker's server midnight from
+                                    # the terminal's time offset (follows its daylight saving), FR-46
+trading_day: utc                    # "utc" = the daily loss limit and trades-per-day counts run on the UTC day;
+                                    # "broker" = from one rollover to the next (FR-46)
+trades_per_day_scope: pair          # "pair" = the rule strategies share one count per pair (the first to fire takes
+                                    # the day); "strategy_pair" = each strategy its own, as its backtest assumed (FR-46)
 crypto_block_over_rollover: true    # no crypto entries whose time exit crosses rollover
 
 news:
@@ -47,10 +56,19 @@ weekend:
   friday_cutoff_utc: "20:00"
   sunday_open_utc: "22:00"
 
-adaptive:                           # Phase 5: scale risk down after drawdown / high volatility
+adaptive:                           # scale risk down after drawdown / high volatility (FR-49)
   drawdown_steps: []                # e.g. [[5, 0.5], [10, 0.25]] (applied live and in backtests)
-  high_vol_atr_ratio: null          # RESERVED, not applied yet: no ATR ratio is computed on either side
-  high_vol_multiplier: 1.0          # (would need the same ratio live, on the Approve re-check and in backtests)
+  high_vol_atr_ratio: null          # e.g. 1.5: the strategy's ATR over the median ATR of its history bars at or
+  high_vol_multiplier: 1.0          # above this -> risk x high_vol_multiplier (the same ratio live and in backtests)
+
+# Portfolio brakes (FR-49, Administration -> Instruments -> Brakes; null/false = off, today's behaviour)
+max_weekly_loss_pct: null           # the bot's own trades since Monday's trading day; hit -> Off
+max_open_risk_pct: null             # open positions' risk to their stops + the new trade's, % of equity
+strategy_pause:                     # a strategy-pair switches itself off (you switch it back on, Live page) ...
+  max_consecutive_losses: null      # ... after this many losing live trades in a row
+  max_daily_loss_r: null            # ... or once its trades closed today sum to this many R lost
+drift_auto_pause: false             # once a trading day: switch off a live pair whose average R is >= 2 standard
+                                    # errors below its backtest's (20+ trades); false = Telegram buttons only
 
 drift_tolerance:                    # FR-23: live vs backtest, absolute difference allowed
   win_rate: 0.10

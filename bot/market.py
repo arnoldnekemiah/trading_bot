@@ -23,8 +23,9 @@ def closed_bars(client: MT5Client, symbol: str, timeframe: str, count: int, now:
 
 class CandleTracker:
     """Reports each newly closed bar once per (consumer, symbol, timeframe): two strategies on the same symbol
-    and timeframe each see every candle. The first look only sets a baseline, so a restart never acts on a
-    candle that closed while the bot was down.
+    and timeframe each see every candle. A bar is reported only while its close is at most `catch_up` ago: a
+    restart or reconnect still evaluates a candle that closed moments earlier (FR-46), while an older one, which
+    closed while the bot was down, is counted in `missed` and never acted on.
 
     The terminal is asked only when a new bar can have closed: after the last seen bar's close + one timeframe,
     once per (symbol, timeframe) for all consumers, and at most every RECHECK seconds of market time while the
@@ -32,10 +33,16 @@ class CandleTracker:
 
     RECHECK = timedelta(seconds=5)
 
-    def __init__(self) -> None:
+    def __init__(self, catch_up: timedelta = timedelta(minutes=2)) -> None:
+        self.catch_up = catch_up
         self.last: dict[tuple[str, str, str], pd.Timestamp] = {}
         self._latest: dict[tuple[str, str], pd.Timestamp | None] = {}  # newest closed bar open per (symbol, tf)
         self._next_look: dict[tuple[str, str], pd.Timestamp] = {}  # market time of the next terminal read
+        self.missed: dict[tuple[str, str, str], int] = {}  # (consumer, symbol, tf) -> candles seen too late
+
+    @property
+    def missed_total(self) -> int:
+        return sum(self.missed.values())
 
     def latest_closed(self, client: MT5Client, symbol: str, timeframe: str, now: datetime) -> pd.Timestamp | None:
         key = (symbol, timeframe)
@@ -61,7 +68,12 @@ class CandleTracker:
         key = (consumer, symbol, timeframe)
         prev = self.last.get(key)
         self.last[key] = t
-        if prev is None or t <= prev:
+        if prev is not None and t <= prev:
+            return None
+        closed_at = t + timedelta(seconds=Timeframe(timeframe).seconds)
+        if pd.Timestamp(now) - closed_at > self.catch_up:  # closed while the bot was away: too late to act on
+            if prev is not None:  # the very first look sets the baseline; later ones are missed candles
+                self.missed[key] = self.missed.get(key, 0) + 1
             return None
         return t.to_pydatetime()
 

@@ -123,10 +123,10 @@ def test_two_strategies_on_one_symbol_and_timeframe_each_see_every_candle(env):
     first, second = Counter(), Counter()
     eng.strategies.update(quiet_range=first, order_block=second)
     eng.strat_cfgs["order_block"] = eng.strat_cfgs["quiet_range"].model_copy(update={"name": "order_block"})
-    env.tick()  # order_block's first look is its baseline
+    env.tick()  # order_block's first look: the candle that just closed is within the catch-up window (FR-46)
     for _ in range(3):
         env.tick()
-    assert len(second.seen) == 3 and second.seen == first.seen[-3:]
+    assert len(second.seen) == 4 and second.seen == first.seen[-4:]
     assert {"quiet_range:EURUSD", "order_block:EURUSD"} <= set(eng._decisions)
 
 
@@ -1019,9 +1019,9 @@ def test_candles_are_still_detected_once_per_close(env):
     eng.handle_command(cmd("set_mode", mode="watch"))
     counter = Counter()
     eng.strategies["quiet_range"] = counter
-    for _ in range(int(3 * 5 * 60 / 30)):  # 3 M5 candles in 30 s steps
+    for _ in range(int(3 * 5 * 60 / 30)):  # 3 M5 candles in 30 s steps (+ the one just closed: catch-up, FR-46)
         _safe_tick(env, minutes=0.5, wall_s=1)
-    assert len(counter.seen) in (2, 3) and len(set(counter.seen)) == len(counter.seen)
+    assert len(counter.seen) in (3, 4) and len(set(counter.seen)) == len(counter.seen)
 
 
 def test_trades_today_are_counted_per_symbol_in_one_query(env):

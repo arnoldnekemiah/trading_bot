@@ -125,3 +125,18 @@ def test_scalping_card_and_market_watch_counts():
     cards = {c["symbol"]: c for c in tables.market_watch(demo_state(), CAPS, ENABLED)}
     assert cards["XAUUSD"]["scalping"] and (cards["XAUUSD"]["scalp_today"], cards["XAUUSD"]["scalp_day_cap"]) == (2, 10)
     assert not cards["EURUSD"]["scalping"]
+
+
+def test_strategy_monitor_shows_the_labs_verdict_beside_each_live_strategy():
+    """FR-45: holds up / failed out of sample / failed the holdout / not tested, with walk-forward trades and R."""
+    from dashboard.demo import ENABLED, demo_lab, demo_state
+
+    lab = {(r["strategy"], r["symbol"]): r for r in demo_lab()}
+    mon = tables.strategy_monitor(demo_state(), ENABLED, lab)
+    assert list(mon.columns) == ["strategy", "pair", "switch", "lab", "last candle", "decision", "signal"]
+    cell = {(r["strategy"], r["pair"]): r["lab"] for _, r in mon.iterrows()}
+    assert cell[("Session breakout", "XAUUSD")] == "✅ holds up · 109 trades +5.8R"
+    assert cell[("Order blocks", "USDJPY")] == "❌ failed out of sample · 34 trades -3.4R"
+    assert cell[("Volume profile", "EURUSD")] == "❌ failed the holdout · 37 trades +4.6R"
+    assert cell[("Supply & demand", "USDJPY")] == "not tested"
+    assert set(tables.strategy_monitor(demo_state(), ENABLED)["lab"]) == {"not tested"}

@@ -77,8 +77,15 @@ GRIDS: dict[str, list[list[dict]]] = {
     ],
 }
 
+GRIDS["trend_pullback"] = [  # FR-48: how long a pullback, how close a touch, the target, the fast EMA
+    [{"pullback_bars": 2}, {"pullback_bars": 3}],
+    [{"buffer_atr": 0.1}, {"buffer_atr": 0.3}],
+    [{"exit.rr": v} for v in (1.5, 2.0, 3.0)],
+    [{"ema_fast": 20}, {"ema_fast": 34}],
+]
+
 TIMEFRAMES = {"order_block": "M15", "supply_demand": "M15", "session_breakout": "M15", "quiet_range": "M5",
-              "volume_profile": "M15", "scalp_reversion": "M5"}
+              "volume_profile": "M15", "scalp_reversion": "M5", "trend_pullback": "H1"}
 
 
 def combos(strategy: str, extra: list[list[dict]] | None = None) -> list[dict]:

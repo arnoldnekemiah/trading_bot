@@ -16,7 +16,7 @@ import pandas as pd
 
 from bot.config import SessionBreakoutParams, StrategyConfig
 from bot.domain import Side, Signal, Timeframe
-from bot.indicators import atr
+from bot.indicators import atr, atr_percentile
 from bot.strategies.base import Decision, MarketData
 from bot.strategies.structure import clock_minutes, ema, htf_bars, htf_block, htf_trend, minutes
 
@@ -42,7 +42,8 @@ class SessionBreakout:
         p = self.params(config, symbol)
         per_day = 86400 // Timeframe(config.timeframe).seconds
         warm = 3 * p.ema_period if p.trend_filter == "ema" else 5 * p.atr_period
-        return 2 * per_day + max(warm, htf_bars(p.htf_trend, self._tf(config)))
+        band = p.vol_band.lookback_bars if p.vol_band else 0
+        return 2 * per_day + max(warm, band, htf_bars(p.htf_trend, self._tf(config)))
 
     def _entry_mask(self, close_mod: np.ndarray | int, p: SessionBreakoutParams):
         """Closed bars ending in (range_end, entry_end]: the bar ending exactly at range_end is part of the range."""
@@ -65,6 +66,7 @@ class SessionBreakout:
         f["atr"] = atr(bars, p.atr_period)
         f["ema"] = ema(bars["close"], p.ema_period)
         f["htf"] = htf_trend(bars, p.htf_trend, self._tf(config))
+        f["atr_pct"] = atr_percentile(f["atr"], p.vol_band.lookback_bars) if p.vol_band else np.nan
         return f
 
     def generate_signal(self, data: MarketData, config: StrategyConfig) -> Signal | None:
@@ -123,7 +125,9 @@ class SessionBreakout:
         return {"index": bars.index, "h": bars["high"].to_numpy(float), "l": bars["low"].to_numpy(float),
                 "c": bars["close"].to_numpy(float), "atr": features["atr"].to_numpy(float),
                 "ema": features["ema"].to_numpy(float),
-                "htf": features["htf"].to_numpy(float) if "htf" in features else np.zeros(len(bars))}
+                "htf": features["htf"].to_numpy(float) if "htf" in features else np.zeros(len(bars)),
+                "atr_pct": (features["atr_pct"].to_numpy(float) if "atr_pct" in features
+                            else np.full(len(bars), np.nan))}
 
     def evaluate(self, data: MarketData, config: StrategyConfig) -> Decision:
         """Live path: decide on the last closed bar of `data.bars`."""
@@ -159,6 +163,12 @@ class SessionBreakout:
         av = float(x["atr"][i])
         if not av > 0:
             return Decision(None, "ATR unavailable")
+        if p.vol_band is not None:  # FR-48
+            pct = x["atr_pct"][i]
+            if np.isnan(pct):
+                return Decision(None, "volatility rank warming up")
+            if not p.vol_band.min_percentile <= pct <= p.vol_band.max_percentile:
+                return Decision(None, f"volatility outside band (p{pct:.0f})")
         if p.max_range_atr is not None and (rh - rl) > p.max_range_atr * av:
             return Decision(None, f"range too wide ({(rh - rl) / av:.1f} ATR)")
         buf = p.buffer_atr * av
@@ -189,6 +199,14 @@ class SessionBreakout:
             entry = tick.bid
             sl = {"range_mid": mid, "range_opposite": rh, "atr": entry + p.sl_atr_mult * av}[p.sl]
             tp = entry - p.rr * (sl - entry)
+        target_note = f"{p.rr}R"
+        if p.tp == "prev_day":  # FR-48: the previous day's extreme when it is far enough away
+            d0, d1 = idx.searchsorted(pd.Timestamp(day.astimezone(UTC) - timedelta(days=1))), a0
+            if d1 > d0:
+                level = float(h[d0:d1].max()) if side is Side.BUY else float(lo_[d0:d1].min())
+                if abs(level - entry) >= p.min_target_r * abs(entry - sl) and (level - entry) * side.sign > 0:
+                    tp = level
+                    target_note = f"previous day's {'high' if side is Side.BUY else 'low'} {spec.round_price(level)}"
         expires = (day + timedelta(minutes=minutes(p.exit_utc))).astimezone(UTC)
         if expires <= close_t:
             return Decision(None, "after the time exit")
@@ -196,7 +214,7 @@ class SessionBreakout:
             strategy=self.name, symbol=symbol, side=side, entry=spec.round_price(entry),
             sl=spec.round_price(sl), tp=spec.round_price(tp),
             reason=(f"breakout {side.value} of Asian range {spec.round_price(rl)}-{spec.round_price(rh)} "
-                    f"({(rh - rl) / av:.1f} ATR), SL {p.sl}, {p.rr}R"),
+                    f"({(rh - rl) / av:.1f} ATR), SL {p.sl}, {target_note}"),
             bar_time=bar_open, expires_at=expires, config_version=config.version, timeframe=config.timeframe,
             created_at=tick.time,
         )

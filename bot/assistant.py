@@ -52,6 +52,8 @@ STRATEGY_INFO = {
     "quiet_range": "quiet-hours range fade (M5)",
     "scalp_reversion": "scalping on Gold: fade of a Bollinger-band extreme for a small target, closes within about "
                        "90 minutes (M5); its own trades per day; switched on by the owner (Strategies page)",
+    "trend_pullback": "trend pullback (H1): with the trend of the 50/200 EMAs, buys or sells the candle that closes "
+                      "back across the 20 EMA after a pullback; holds up to three days",
 }
 
 

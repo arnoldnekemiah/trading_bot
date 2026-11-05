@@ -13,6 +13,9 @@ from bot.domain import Side, SymbolSpec
 class CostModel:
     commission_per_lot_side: float = 0.0  # account currency per lot per side (Raw/Zero accounts)
     slippage_points: float = 0.0  # adverse slippage on market fills (entry, SL, time exit)
+    # adverse slippage on take-profit fills: 0 by default (a TP is a limit at the broker); the lab sets it from the
+    # live bot's measured exit slippage when it has enough trades (FR-47)
+    tp_slippage_points: float = 0.0
     spread_multiplier: float = 1.0  # stress: scale every spread
     rollover_spread_multiplier: float = 1.0  # stress: extra scale during the rollover hour
     rollover_utc: str = "21:00"

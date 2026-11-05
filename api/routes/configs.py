@@ -100,23 +100,39 @@ def save(name: str, body: ConfigIn, request: Request, p: Principal = Depends(req
 # ------------------------------------------------------------------ scalping on Gold (FR-43)
 
 SCALP, SCALP_SYMBOL = "scalp_reversion", "XAUUSD"
-SCALP_LAB = "scalp"  # the lab run's tag: config/lab/scalp.json (research/run_research.py --tag scalp)
 
 
 class ScalpingIn(BaseModel):
     enabled: bool
 
 
+def lab_results(config_dir) -> dict[tuple[str, str], dict]:
+    """Every lab run's verdicts per (strategy, symbol) (FR-45): config/lab/main.json for the main lab and
+    <tag>.json for a separate run, each result with its run's data end and report. A later run wins."""
+    runs = []
+    for path in (Path(config_dir) / "lab").glob("*.json"):
+        try:
+            runs.append(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            continue
+    out: dict[tuple[str, str], dict] = {}
+    for lab in sorted(runs, key=lambda lab: str(lab.get("generated") or "")):
+        run = {k: lab.get(k) for k in ("generated", "data_end", "holdout_start", "report")}
+        for r in lab.get("results") or []:
+            out[(r.get("strategy"), r.get("symbol"))] = {**r, **run}
+    return out
+
+
 def scalp_lab(config_dir) -> dict | None:
-    """The lab's result for the scalping strategy on Gold (written by research/run_research.py --tag scalp), or
-    None when the lab has not run."""
-    try:
-        lab = json.loads((Path(config_dir) / "lab" / f"{SCALP_LAB}.json").read_text())
-    except (FileNotFoundError, ValueError):
-        return None
-    hit = next((r for r in lab.get("results") or [] if r.get("strategy") == SCALP and r.get("symbol") == SCALP_SYMBOL),
-               None)
-    return {**hit, **{k: lab.get(k) for k in ("generated", "data_end", "holdout_start", "report")}} if hit else None
+    """The lab's result for the scalping strategy on Gold (research/run_research.py --tag scalp), or None when the
+    lab has not run."""
+    return lab_results(config_dir).get((SCALP, SCALP_SYMBOL))
+
+
+@router.get("/lab")
+def get_lab(request: Request) -> list[dict]:
+    """The lab's verdict on each strategy and pair it tested, for the Strategies page (FR-45)."""
+    return [r for _, r in sorted(lab_results(request.app.state.settings.config_dir).items())]
 
 
 def _scalp_status(request: Request) -> dict:

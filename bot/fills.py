@@ -91,6 +91,33 @@ def managed_sl(side: Side, entry: float, initial_sl: float, current_sl: float, p
     return best if improves else None
 
 
+def profit_r(side: Side, entry: float, initial_sl: float, price: float) -> float:
+    """Where the trade stands in R at `price` (the closing price: bid for a buy, ask for a sell)."""
+    risk = abs(entry - initial_sl)
+    return (price - entry) * side.sign / risk if risk > 0 else 0.0
+
+
+def partial_level(side: Side, entry: float, initial_sl: float, partial_tp_r: float) -> float:
+    """The price at which partial_tp_r R of profit is reached (FR-48 partial take-profit)."""
+    return entry + side.sign * partial_tp_r * abs(entry - initial_sl)
+
+
+def partial_hit(side: Side, level: float, high_bid: float, low_bid: float, spread: float) -> bool:
+    """Did the bar reach the partial take-profit level (a buy on the bid high, a sell on the ask low)."""
+    return high_bid >= level if side is Side.BUY else low_bid + spread <= level
+
+
+def blended_exit(partial_price: float | None, fraction: float, exit_price: float) -> float:
+    """One exit price for a trade closed in two parts: `fraction` at `partial_price`, the rest at `exit_price`
+    (None = no partial). Profit, R and the journal then stay single-leg (FR-48)."""
+    return exit_price if partial_price is None else fraction * partial_price + (1 - fraction) * exit_price
+
+
+def stale(side: Side, entry: float, initial_sl: float, price: float, min_r: float) -> bool:
+    """FR-48 stale exit: after the waiting time, a trade still under `min_r` R in profit is closed."""
+    return profit_r(side, entry, initial_sl, price) < min_r
+
+
 def exit_label(side: Side, entry: float, initial_sl: float, sl: float) -> str:
     """Why a stop-out happened: the original stop ("sl"), the stop moved to the entry ("be") or a trailed stop."""
     if sl == initial_sl:

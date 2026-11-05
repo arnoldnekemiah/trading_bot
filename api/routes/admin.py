@@ -288,7 +288,11 @@ def _instrument_table(request: Request) -> dict:
     version = r.active_config(CLIENT_INSTRUMENTS)
     return {"version": version[0] if version else None, "risk_version": risk.version, "offered": offered,
             "ai": risk.ai.model_dump(), "rule_trades_per_day": risk.max_trades_per_symbol_per_day,
+            "rule_trades_scope": risk.trades_per_day_scope,
             "scalp_trades_per_day": risk.scalp_trades_per_symbol_per_day, "limits": risk.limits.model_dump(),
+            "brakes": {"max_weekly_loss_pct": risk.max_weekly_loss_pct, "max_open_risk_pct": risk.max_open_risk_pct,
+                       "max_same_currency_direction": risk.max_same_currency_direction,
+                       "strategy_pause": risk.strategy_pause.model_dump(), "drift_auto_pause": risk.drift_auto_pause},
             "instruments": [{"symbol": s, "watched": s in watch, "max_spread_points": risk.symbol(s).max_spread_points,
                              "strategies": sorted(strategies.get(s, [])), "ai_auto": s in risk.ai.auto_symbols,
                              "offered": s in offered} for s in known]}

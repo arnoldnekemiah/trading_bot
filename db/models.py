@@ -199,8 +199,15 @@ class TradeRow(Base):
     tp: Mapped[float]
     initial_sl: Mapped[float]
     expires_at: Mapped[datetime | None]
-    spread_at_entry: Mapped[float | None]  # points
-    slippage_points: Mapped[float | None]
+    spread_at_entry: Mapped[float | None]  # points, read just before the order was sent
+    slippage_points: Mapped[float | None]  # entry: fill minus requested, in points (positive = worse)
+    # execution quality (FR-46): exit fill vs the price asked (or the SL/TP level), send-to-fill time, order
+    # attempts, and how far the trade went for (MFE) and against (MAE) the entry in R, from M1 bars
+    exit_slippage_points: Mapped[float | None]
+    latency_ms: Mapped[int | None]
+    attempts: Mapped[int | None]
+    mfe_r: Mapped[float | None]
+    mae_r: Mapped[float | None]
     status: Mapped[str] = mapped_column(sa.String(6), index=True, default="open")  # open | closed
     close_time: Mapped[datetime | None]
     close_price: Mapped[float | None]

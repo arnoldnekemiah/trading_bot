@@ -336,16 +336,21 @@ class MockAdapter:
                 reason = DealReason.SL if hit.reason == "sl" else DealReason.TP
                 self._close(pos, round(hit.price, p.digits), when, reason)
 
-    def _close(self, pos: _Pos, price: float, when: datetime, reason: DealReason) -> Deal:
-        profit = round(self._profit(pos.symbol, pos.side, pos.volume, pos.price_open, price), 2)
-        commission = -round(self.commission_per_lot_side * pos.volume, 2)
+    def _close(self, pos: _Pos, price: float, when: datetime, reason: DealReason, volume: float | None = None) -> Deal:
+        """Close the position, or `volume` lots of it (a partial close leaves the rest open, as MT5 does)."""
+        lots = pos.volume if volume is None or volume >= pos.volume - 1e-9 else volume
+        profit = round(self._profit(pos.symbol, pos.side, lots, pos.price_open, price), 2)
+        commission = -round(self.commission_per_lot_side * lots, 2)
         deal = Deal(ticket=next(self._tickets), order=next(self._tickets), position_id=pos.ticket,
-                    symbol=pos.symbol, side=pos.side.opposite, entry=DealEntry.OUT, volume=pos.volume, price=price,
+                    symbol=pos.symbol, side=pos.side.opposite, entry=DealEntry.OUT, volume=lots, price=price,
                     time=when, magic=pos.magic, comment=pos.comment, profit=profit, commission=commission, swap=0.0,
                     fee=0.0, reason=reason)
         self._deals.append(deal)
         self.balance += profit + commission
-        del self._positions[pos.ticket]
+        if lots < pos.volume - 1e-9:
+            pos.volume = round(pos.volume - lots, 6)
+        else:
+            del self._positions[pos.ticket]
         return deal
 
     def positions(self) -> list[Position]:
@@ -442,8 +447,8 @@ class MockAdapter:
         if request.action is OrderAction.CLOSE:
             pos = self._positions[request.position]
             price = round(t.price_for(pos.side, closing=True), p.digits)
-            deal = self._close(pos, price, now, DealReason.EXPERT)
-            return OrderResult(rc.DONE, "Request executed", order=deal.order, deal=deal.ticket, volume=pos.volume,
+            deal = self._close(pos, price, now, DealReason.EXPERT, volume=request.volume)
+            return OrderResult(rc.DONE, "Request executed", order=deal.order, deal=deal.ticket, volume=deal.volume,
                                price=price, bid=t.bid, ask=t.ask)
         pos = self._positions[request.position]
         pos.sl, pos.tp = request.sl, request.tp

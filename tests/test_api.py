@@ -340,3 +340,36 @@ def test_scalping_on_gold_is_switched_by_the_administrator_only_with_the_lab_res
     assert eng.modes.mode is mode and bus.switches() == switches  # never the mode or the switches
     off = client.post("/scalping", json={"enabled": False}, headers=h).json()
     assert off["enabled"] is False and repo.active_config("scalp_reversion")[1]["symbols"] == []
+
+
+def test_lab_verdicts_merge_every_lab_run_for_the_strategies_page(stack, tmp_path):
+    """FR-45: GET /lab lists each strategy and pair the lab tested, from config/lab/*.json (main.json and a tagged
+    run's file), with its run's data end and report; /scalping still finds the scalping result."""
+    import json
+    import shutil
+
+    from tests.conftest import FIXTURE_CONFIG
+
+    client, eng, repo, bus, settings = stack
+    cfg_dir = tmp_path / "config"
+    shutil.copytree(FIXTURE_CONFIG, cfg_dir)
+    client.app.state.settings = settings.model_copy(update={"config_dir": cfg_dir})
+    h = headers(client)
+    assert client.get("/lab", headers=h).json() == []
+    (cfg_dir / "lab").mkdir()
+    (cfg_dir / "lab" / "main.json").write_text(json.dumps({
+        "generated": "2026-11-05T07:00:00+00:00", "data_end": "2026-10-16T20:58:00+00:00",
+        "report": "docs/research-report.md",
+        "results": [{"strategy": "session_breakout", "symbol": "XAUUSD", "verdict": "holds up", "oos_trades": 109},
+                    {"strategy": "order_block", "symbol": "USDJPY", "verdict": "FAILED out of sample"}]}))
+    (cfg_dir / "lab" / "scalp.json").write_text(json.dumps({
+        "generated": "2026-11-02T20:52:09+00:00", "data_end": "2026-10-16T20:57:00+00:00",
+        "report": "docs/research-report-scalp.md",
+        "results": [{"strategy": "scalp_reversion", "symbol": "XAUUSD", "verdict": "FAILED out of sample"}]}))
+    (cfg_dir / "lab" / "broken.json").write_text("{not json")
+    lab = client.get("/lab", headers=h).json()
+    assert [(r["strategy"], r["symbol"], r["verdict"]) for r in lab] == [
+        ("order_block", "USDJPY", "FAILED out of sample"), ("scalp_reversion", "XAUUSD", "FAILED out of sample"),
+        ("session_breakout", "XAUUSD", "holds up")]
+    assert lab[2]["report"] == "docs/research-report.md" and lab[1]["report"] == "docs/research-report-scalp.md"
+    assert client.get("/scalping", headers=h).json()["lab"]["verdict"] == "FAILED out of sample"

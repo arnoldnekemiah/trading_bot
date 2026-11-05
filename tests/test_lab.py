@@ -15,6 +15,7 @@ from research.grids import GRIDS, TIMEFRAMES, combos
 from research.run_research import (
     bump_holdout_looks,
     final_config,
+    lab_result_name,
     load_meta,
     load_results,
     nested,
@@ -204,12 +205,18 @@ def test_results_cache_round_trip(tmp_path):
 
 
 def test_holdout_looks_counter(tmp_path):
+    """FR-47: every analysis of a holdout window counts (cached re-runs too), a data end moved by days is the same
+    window, and older date-keyed entries of the month are counted in."""
     path = tmp_path / "holdout_looks.json"
-    assert bump_holdout_looks(path, DH, fresh=True) == (1, {})
-    assert bump_holdout_looks(path, DH, fresh=True) == (2, {})
-    assert bump_holdout_looks(path, DH, fresh=False) == (2, {})  # a --from-results re-run is not a new look
-    assert bump_holdout_looks(path, DH + timedelta(days=30), fresh=True) == (1, {"2025-10-19": 2})
-    assert json.loads(path.read_text()) == {"2025-10-19": 2, "2025-11-18": 1}
+    path.write_text(json.dumps({"2025-10-16": 1, "2025-10-16:scalp": 1}))  # entries of the older date-keyed form
+    assert bump_holdout_looks(path, DH, counted=True) == (2, {"2025-10:scalp": 1})
+    assert bump_holdout_looks(path, DH, counted=True) == (3, {"2025-10:scalp": 1})
+    assert bump_holdout_looks(path, DH, counted=False) == (3, {"2025-10:scalp": 1})  # --quick / --grid-only
+    assert bump_holdout_looks(path, DH - timedelta(days=3), counted=True) == (4, {"2025-10:scalp": 1})
+    assert bump_holdout_looks(path, DH + timedelta(days=30), counted=True) == (1, {"2025-10": 4, "2025-10:scalp": 1})
+    assert bump_holdout_looks(path, DH, counted=True, tag="scalp") == (2, {"2025-10": 4, "2025-11": 1})
+    assert json.loads(path.read_text()) == {"2025-10": 3, "2025-10-16": 1, "2025-10-16:scalp": 1, "2025-10:scalp": 1,
+                                            "2025-11": 1}
 
 
 def test_markdown_states_risk_used(tmp_path):
@@ -280,9 +287,9 @@ def test_lab_data_cut_keeps_bars_up_to_the_end_time():
 
 def test_a_tagged_run_counts_its_own_holdout_looks(tmp_path):
     path = tmp_path / "holdout_looks.json"
-    bump_holdout_looks(path, DH, fresh=True)
-    assert bump_holdout_looks(path, DH, fresh=True, tag="scalp") == (1, {"2025-10-19": 1})
-    assert json.loads(path.read_text()) == {"2025-10-19": 1, "2025-10-19:scalp": 1}
+    bump_holdout_looks(path, DH, counted=True)
+    assert bump_holdout_looks(path, DH, counted=True, tag="scalp") == (1, {"2025-10": 1})
+    assert json.loads(path.read_text()) == {"2025-10": 1, "2025-10:scalp": 1}
     assert tag_name("scalp") == "scalp"
     with pytest.raises(Exception, match="lower-case"):
         tag_name("../Scalp")
@@ -310,3 +317,29 @@ def test_the_tagged_lab_result_feeds_the_dashboard(tmp_path):
     shown = scalp_lab(tmp_path)
     assert shown["verdict"] == "FAILED the holdout" and shown["report"] == "docs/research-report-scalp.md"
     assert scalp_lab(tmp_path / "nowhere") is None
+
+
+# --------------------------------------------------------------------------- lab verdicts for the dashboard (FR-45)
+
+
+def test_the_main_labs_summary_becomes_the_dashboards_verdicts(tmp_path):
+    from research.lab_verdicts import summary_results
+
+    csv_path = tmp_path / "lab_summary.csv"
+    csv_path.write_text(
+        "strategy,symbol,combos,oos_trades,oos_win_rate,oos_pf_r,oos_avg_r,oos_sum_r,holdout_trades,holdout_win_rate,"
+        "holdout_pf_r,holdout_avg_r,holdout_sum_r,chosen,params\n"
+        'session_breakout,XAUUSD,288,109,0.41,1.095,0.053,5.75,12,0.5,2.1,0.87,10.44,True,"{""rr"": 1.5}"\n'
+        'order_block,USDJPY,432,34,0.3,0.835,-0.098,-3.35,15,0.27,0.7,-0.27,-4.1,False,"{}"\n'
+        'volume_profile,EURUSD,192,37,0.4,1.226,0.124,4.58,20,0.35,0.9,-0.09,-1.83,True,""\n')
+    doc = summary_results(csv_path, {"data_end": "2026-10-16T20:58:00+00:00",
+                                     "holdout_start": "2025-10-16T20:58:00+00:00"})
+    by = {(r["strategy"], r["symbol"]): r for r in doc["results"]}
+    assert by[("session_breakout", "XAUUSD")]["verdict"] == "holds up"
+    assert by[("order_block", "USDJPY")]["verdict"] == "FAILED out of sample"
+    assert by[("volume_profile", "EURUSD")]["verdict"] == "FAILED the holdout"
+    sb = by[("session_breakout", "XAUUSD")]
+    assert (sb["oos_trades"], sb["oos_sum_r"], sb["holdout_trades"], sb["params"]) == (109, 5.75, 12, {"rr": 1.5})
+    assert sb["trades_per_week"] == 0.2 and by[("volume_profile", "EURUSD")]["params"] == {}
+    assert doc["data_end"].startswith("2026-10-16") and doc["report"] == "docs/research-report.md"
+    assert lab_result_name(None) == "main.json" and lab_result_name("scalp") == "scalp.json"
