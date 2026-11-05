@@ -168,10 +168,10 @@ scripts/status.sh
    so `min_lot_max_risk_pct: 100` lets the bot trade the minimum lot anyway (the decision then says "minimum lot: x%
    of equity at risk"); one gold trade at 0.01 lot loses about 1 USD per 1 USD the price moves (roughly 8-15 USD on
    a strategy stop, more on an AI idea). The daily loss and drawdown limits are set to 100% (only `/stop` stops it),
-   and `drawdown_peak_since` counts the bot's losses from the balance change on. Set them back on the Settings page.
+   and `drawdown_peak_since` counts the bot's losses from the balance change on. Set them back on Risk & limits.
 
 7. **When "nothing trades"**, read the dashboard **Signals** page (every signal with its status and reason: paper,
-   blocked, pending, expired, failed, unknown, filled), **Errors & modes** (every fall-back to Off with its reason) or
+   blocked, pending, expired, failed, unknown, filled), **Audit log → Mode changes** (every fall-back to Off with its reason) or
    `scripts/status.sh` (last signal, last error, last mode change). The usual reasons: outside the engine's session,
    no signal yet (the XAUUSD engine produced about one trade a month in the holdout), spread above the cap, already
    traded that symbol today, news blackout, weekend rule, Algo Trading off, a risk setting missing.
@@ -227,19 +227,28 @@ scripts/start.sh
 - A lost MT5 link keeps your mode for `connection_grace_seconds` (risk config, 60 s) before falling back to Off;
   the supervisor restarts a bot whose heartbeat is older than 3 minutes (`bot/liveness.py`).
 - Dashboard (**Neketrader**, http://127.0.0.1:8501): light and dark themes that follow your computer (menu ⋮ >
-  Settings > Theme switches by hand). Pages in three groups:
-  - **Trading:** Live (status badges, KPI cards, risk budget, next high-impact news, approvals with Yes/No, and the
-    tabs Positions, Market watch, Strategy monitor, AI scanner and Calendar; Mode, Emergency stop and the
-    strategy/pair switches below), Signals (status pills with counts), Journal (styled table; pick a trade for its
-    chart and facts).
-  - **Performance:** Analytics (KPIs, equity, result by pair/session/weekday/year, costs, PDF), Backtest vs live.
-  - **System:** Errors & modes, Settings (YAML editor, validate, diff, save as a new version).
+  Settings > Theme switches by hand). The administrator's pages, grouped by job (FR-51, `dashboard/nav.py`):
+  - **Overview:** every account at a glance and a **Needs attention** list (accounts to activate, bots offline,
+    Yes/No waiting, pairs paused for spread, missed candles, pairs a brake switched off, risk settings missing,
+    invites running out, locked logins), each with an Open button to the page that fixes it.
+  - **Trading** (per account, with the sidebar's account picker): Live (approvals first, KPIs, a fidelity strip,
+    the risk budget with every limit and brake that is set, next news; tabs Positions, Market watch, Calendar; Mode
+    and Emergency stop below), Signals, Journal (pick a trade for its chart, execution and excursions), Analytics
+    (KPIs, equity, result by pair, strategy, exit, session, weekday and year; costs and execution; PDF).
+  - **Strategies:** Strategies (Monitor: each strategy's last decision, the lab verdict and the switches, with the
+    pairs a brake paused; Strategies & pairs: every strategy, on or off, with its lab verdicts, its exits in plain
+    words and an *Edit in the config editor* button; Scalping on Gold) and Lab & drift (the lab's evidence behind
+    each verdict, live against the backtest with significance, Backtest vs live).
+  - **Risk:** Risk & limits (every risk setting in tabs: Limits, Trade frequency, Brakes, Execution, News &
+    weekend; one review of the changes, then one save as a new version) and Instruments (per pair: spread cap,
+    order deviation, offered to clients).
+  - **People:** Users and Accounts (below). **System:** Audit log (every action by group, account and person;
+    mode changes, refusals, errors) and the Config editor (any config as YAML, validate, diff, save).
+  - **Account → My account:** your Telegram and security.
 
-  Strategy monitor: why each strategy/pair did or did not trade on its last candle, plus the active profile.
-  AI scanner: Turn on/off (demo or live account), last scan per pair, AI trades today. The look lives in
-  `.streamlit/config.toml` (theme) and `dashboard/ui.py`. To look at it without the bot or a login:
+  The look lives in `.streamlit/config.toml` (theme) and `dashboard/ui.py`. To look at it without the bot or a login:
   `.venv/bin/streamlit run dashboard/demo_app.py --server.port 8502` (canned data; add `?login=1` for the login
-  page).
+  page, `?role=client` for a client's view).
 - Telegram (@neketrader_bot, only your chat is obeyed):
   - `/stop` - stop trading now (mode Off; open trades keep their broker-side SL/TP); `/stop close` - stop and close
     every bot position;
@@ -255,13 +264,10 @@ scripts/start.sh
     entries pause); a warning arrives ~30 minutes before each high-impact event on an enabled instrument;
   - `/ai` - says AI trading is retired (FR-44); `/ai off` still switches off a scanner left on by a bot that has not
     restarted since;
-  - **how often the bot trades** is yours to set on Administration → Instruments ("How often the bot trades", FR-41):
-    trades per pair per day (the rule strategies and the AI each have their own count), open trades per pair and in
-    total, AI ideas per scan, AI trades open at once, the grades and pairs ("By itself") the AI trades by itself, and
-    its scan hours. The AI may also give an **entry plan** (buy or sell when price reaches a level within 1-4 h); the
-    bot watches it every loop and trades it with the normal checks, so one AI call can trade later. Plans are dropped
-    at a restart, by `/ai off` and outside Auto. More trades also put more at risk at once: your daily loss and
-    drawdown limits are what stop a losing run;
+  - **how often the bot trades** is yours to set on Risk & limits → Trade frequency (FR-41, FR-46): trades per pair
+    per day, whose turn that count is (shared per pair, or each rule strategy its own), scalps per day; open trades
+    per pair and in total are under Limits. More trades also put more at risk at once: your daily loss and
+    drawdown limits and the brakes are what stop a losing run;
   - after a restart (the bot always boots in Off) a **Resume** button offers your last own choice of mode (and the
     AI scanner, if it was on); it works for 12 hours, and nothing resumes without your tap;
   - the daily summary also lists strategy/pairs whose results drift from their backtest (20+ trades, last 90 days)
@@ -298,9 +304,9 @@ scripts/start.sh
   the position by the signal id in its order comment and **adopts** it into the journal (Telegram: "Trade adopted").
   Only positions it cannot match still switch the bot to Off. A failed `order_send` is never retried blindly.
 - **One faulty strategy** raising an error on a candle costs only that strategy/pair: after 3 in a row it is
-  switched off (Telegram tells you; switch it back on from the Live page), the other pairs keep trading.
+  switched off (Telegram tells you; switch it back on on Strategies → Monitor), the other pairs keep trading.
 - **Redis or Postgres outages** switch the bot to Off at once, as before, unless you set `infra_grace_seconds` in
-  the risk config (Settings page; 0 by default, at most 600): then the mode is kept that long with no new entries,
+  the risk config (Risk & limits → Execution; 0 by default, at most 600): then the mode is kept that long with no new entries,
   then Off. Trade-off: while Redis is down neither the dashboard nor Telegram can send `/stop` (open trades keep their
   broker-side SL/TP).
 - **News calendar.** A failing feed no longer empties the calendar after a restart (the archived week is read
@@ -319,12 +325,12 @@ scripts/start.sh
   `CANDLE_CATCH_UP_S` (120 s) old; older ones count as **missed candles** on the Live state. Each trade records its
   send-to-fill time, order attempts, exit slippage and how far it went for and against the entry (MFE/MAE, in R):
   Analytics → "Costs and execution", and `scripts/export_execution.py` writes them to
-  `research/data/live_execution.csv` for the lab's slippage model. Settings you may change in the risk config
-  (Settings page, all default to today's behaviour): `symbols.<PAIR>.deviation_points` (null = half the spread cap,
+  `research/data/live_execution.csv` for the lab's slippage model. Settings you may change (Risk & limits and
+  Instruments, all default to today's behaviour): `symbols.<PAIR>.deviation_points` (null = half the spread cap,
   at least 10), `rollover_utc: auto` (the time exits follow the broker's server midnight, daylight saving included),
   `trading_day: broker` (the daily loss limit and the trades-per-day counts run from rollover to rollover), and
   `trades_per_day_scope: strategy_pair` (every rule strategy gets its own trades per pair per day, as its backtest
-  assumed; also on Administration → Instruments).
+  assumed).
 
 ## Performance reports (PDF)
 
@@ -396,27 +402,31 @@ Done (phase B, 2026-10-30, tested on the mock adapter):
 - **Logins with 2FA** (`api/routes/session.py`, `api/mfa.py`): password, then a code from an authenticator app;
   the first login sets it up (QR code) and shows 10 one-time recovery codes. 5 wrong tries lock a login for 15 min.
   Lost phone: a recovery code, the admin's "Reset 2FA", or for the owner `.venv/bin/python -m api.auth reset-2fa`.
-- **Users** (Admin → Users): invite by email (a one-time link to send yourself, 7 days), access end date, suspend
-  (their bots go Off), new invite link (also resets a forgotten password), reset 2FA.
-- **Accounts** (Administration → Accounts): clients connect their Exness MT5 account on **Settings → MT5 account**;
-  it waits as pending
-  until you activate it. Risk % per account, never above yours. **Allow live trading** per account (off by default,
-  confirmed each way; its executor also needs `ALLOW_LIVE=true` in its own environment). The sidebar's account picker
-  shows any account's Live, Journal and Analytics. To run one client account on this Mac's single terminal by hand:
-  [docs/mac-client-account.md](docs/mac-client-account.md).
+- **Users** (People → Users, FR-51): KPIs, an invite form (an administrator invite needs a confirmation; the link
+  is one-time, 7 days, to send yourself), the users table, and one person's panel: their badges and accounts (each
+  with Manage), then tabs *Access* (name, access end date: ending it today asks first), *Login & security* (new
+  invite link, which also resets a forgotten password; reset 2FA; clear a login locked by 5 wrong attempts; unlink
+  Telegram), *Role* (client or administrator, confirmed, never your own), *Activity* (their logins, failed logins,
+  2FA, invites, Telegram and account changes) and *Suspend / withdraw* (suspend, never yourself; activate, with
+  their accounts if you want; restore a never-accepted invitee with a fresh link; withdraw an invite nobody
+  accepted). The invite page shows the login it sets up; a link whose access already ended stays unused.
+- **Accounts** (People → Accounts): clients connect their Exness MT5 account on **My account → MT5 account**; it
+  waits as pending until you activate it (the client hears it on Telegram). Edit opens an account: *Status & risk*
+  (activate, suspend, risk % never above yours), *Live trading* (off by default, confirmed each way; its executor
+  also needs `ALLOW_LIVE=true` in its own environment) and *MT5* (rename, replace a client's MT5 password, open
+  its user). The sidebar's account picker shows any account's Live, Signals, Journal and Analytics. To run one
+  client account on this Mac's single terminal by hand: [docs/mac-client-account.md](docs/mac-client-account.md).
 - **MT5 passwords** are sealed to the trading node's key (`bot/sealed.py`); the API can seal, never read them back.
-- **Telegram per user** (`bot/telegram_clients.py`): a client links their chat with a code from Settings → Telegram and
+- **Telegram per user** (`bot/telegram_clients.py`): a client links their chat with a code from My account → Telegram and
   gets their accounts' events and Yes/No approvals; your chat is unchanged.
-- **Dashboard areas (FR-40)**: you are the **Administrator** (never "owner" in what users read). Overview (every
-  account at a glance, View opens it), Trading (Live, Signals, Journal, Analytics per account: the only pages with
-  the account picker, with a banner while you view a client's account), Strategies (your bot: strategy monitor and
-  switches, backtest vs live, settings) and Administration (Users, Accounts, Instruments, Errors & audit). Clients
-  get Live, Signals, Journal, Analytics and Settings (Trading, MT5 account, Telegram, Security).
-- **Instruments for clients (FR-39)**: Administration → Instruments lists every pair with its spread cap (editable,
-  saved as a new risk version), strategies and AI policy, and the pairs offered to client accounts (a versioned
-  list; nothing until you save one). A client account trades only offered pairs, rule signals and AI alike, and
-  picks its AI pairs among them in Settings → Trading. Set a pair's spread cap there first, or every order on it
-  is blocked.
+- **Dashboard areas (FR-40, FR-51)**: you are the **Administrator** (never "owner" in what users read): Overview,
+  Trading, Strategies, Risk, People, System and My account (above). Clients get Live, Signals, Journal, Analytics and
+  My account (Trading, MT5 account, Telegram, Security); a new client sees only My account until they connect an
+  account. Logging out forgets everything the browser tab held.
+- **Instruments for clients (FR-39)**: Risk → Instruments lists every pair with its spread cap and order deviation
+  (saved as a new risk version), its strategies, and the pairs offered to client accounts (a versioned list; nothing
+  until you save one). A client account trades only offered pairs. Set a pair's spread cap there first, or every
+  order on it is blocked.
 - **No crypto (FR-42)**: the bot does not trade BTCUSD, ETHUSD, LTCUSD, XRPUSD or any other crypto pair, on any
   account. They are left out of every pair list (even when `WATCHLIST` or an older strategy version names them) and
   every order path refuses them. A crypto trade still open closes at its SL, TP or time exit.
@@ -538,7 +548,7 @@ Engines compared by the lab (all share the live bot's sizing, risk guards and ex
   variant only by the refine lab's rule; `docs/exit-report.md`, `--write` applies the adopted exits to the
   profiles. A new H1 trend family, `trend_pullback`, is off until its lab run passes a symbol:
   `--strategies trend_pullback --tag trend`.
-- **Brakes (FR-49)**, Administration → Instruments → Brakes, all off until you set them: a weekly loss limit, a cap
+- **Brakes (FR-49)**, Risk & limits → Brakes, all off until you set them: a weekly loss limit, a cap
   on the risk open at once, the currency cap, pauses per strategy and pair (N losses in a row, R lost today) and
   the drift auto-pause (a live pair significantly below its backtest switches itself off). The Live page's
   "Fidelity" line (FR-50) shows missed candles, MT5 disconnects today and pairs paused for spread.

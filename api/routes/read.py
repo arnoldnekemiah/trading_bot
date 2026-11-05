@@ -118,9 +118,13 @@ def _admin_view(request: Request, p: Principal, account: int | None):
 
 
 @router.get("/audit")
-def get_audit(request: Request, limit: int = 200, action: str | None = None, account: int | None = None,
+def get_audit(request: Request, limit: int = Query(200, ge=1, le=2000), action: str | None = None,
+              account: int | None = None, actor: str | None = None,
               p: Principal = Depends(require_admin)) -> list[dict]:
-    return [row_to_dict(r) for r in _admin_view(request, p, account).audit_log(limit, action)]
+    """Audit rows newest first. `action`: one action or a comma-separated list (FR-51 audit page groups);
+    `actor`: one actor."""
+    actions = [a.strip() for a in action.split(",") if a.strip()] if action and "," in action else action
+    return [row_to_dict(r) for r in _admin_view(request, p, account).audit_log(limit, actions, actor)]
 
 
 @router.get("/errors")

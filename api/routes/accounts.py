@@ -95,6 +95,10 @@ def account_dict(request: Request, acct, with_secret: set[int]) -> dict:
             "ai_auto": bool(state.get("ai_auto")), "pnl_today": today.get("pnl"), "pnl_pct": today.get("pnl_pct"),
             "open_trades": (state.get("risk_budget") or {}).get("open_trades"),
             "pending_approvals": state.get("pending_approvals") or 0,
+            # execution fidelity and limits (FR-46, FR-51): the Overview's "Needs attention" list reads these
+            "spread_paused": sorted(state.get("spread_paused") or {}), "missed_candles": state.get("missed_candles"),
+            "disconnects_today": state.get("disconnects_today"), "risk_missing": state.get("risk_missing") or [],
+            "risk_budget": state.get("risk_budget") or {},
             "ai_symbols": acct.ai_symbols, "offered": offered, "default_risk_pct": default_risk(request, acct),
             "ai_pairs": ai_pairs(acct.ai_symbols, offered) if client else None}
 
@@ -209,7 +213,7 @@ def telegram_code(request: Request, p: Principal = Depends(current_user)) -> dic
     if p.user_id is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "the administrator's chat is TELEGRAM_CHAT_ID in .env")
     code, expires = "t_" + secrets.token_urlsafe(12), utcnow() + TELEGRAM_CODE_TTL
-    repo(request).update_user(p.user_id, link_code=code, link_expires_at=expires)
+    repo(request).update_user(p.user_id, telegram_code=code, telegram_code_expires_at=expires)  # invite link kept
     audit(request, p.name, "telegram_code", None)
     bot = telegram_bot_name(request)
     link = f"https://t.me/{bot}?start={code}" if bot else None

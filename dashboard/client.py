@@ -64,7 +64,9 @@ class Api:
             if not self.token:  # a login step itself
                 raise ApiError(detail)
             msg = "session expired - log in again" if detail in GENERIC_401 else detail
-            st.session_state.pop("token", None)
+            from dashboard.common import clear_session  # the whole tab forgets the session, not only the token
+
+            clear_session(demo=bool(st.session_state.get("demo")))
             st.session_state["login_error"] = msg  # shown on the login page (e.g. "your access is suspended")
             raise ApiError(msg)
         if r.status_code >= 400:
@@ -92,6 +94,9 @@ class Api:
     def patch(self, path: str, json: dict | None = None) -> Any:
         return self._req("PATCH", path, json=json or {})
 
+    def delete(self, path: str) -> Any:
+        return self._req("DELETE", path)
+
     # login steps (FR-28): password, then the authenticator code (or the first-time 2FA set-up)
 
     def login(self, username: str, password: str) -> dict:
@@ -109,3 +114,7 @@ class Api:
 
     def accept_invite(self, code: str, password: str) -> dict:
         return self._req("POST", "/auth/accept-invite", json={"code": code, "password": password})
+
+    def invite_info(self, code: str) -> dict:
+        """Who an invite link is for (email, name, expiry), shown on the invite page before the password."""
+        return self._req("GET", f"/auth/invite/{code}")

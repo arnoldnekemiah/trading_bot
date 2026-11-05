@@ -7,6 +7,7 @@ each executor also checks its own access every minute (bot/engine.py), so nothin
 
 from __future__ import annotations
 
+import contextlib
 import re
 import secrets
 from datetime import UTC, datetime, timedelta
@@ -17,9 +18,10 @@ from pydantic import BaseModel, Field, field_validator
 
 from api.access import scope_for
 from api.auth import Principal, require_admin
-from api.deps import audit, repo, send_command
+from api.deps import audit, bus, repo, send_command
 from api.routes.accounts import account_dict, check_ai_symbols, check_risk
-from bot.bus import OWNER_ACCOUNT, CommandType
+from api.routes.session import LOCK_AFTER, fail_key
+from bot.bus import OWNER_ACCOUNT, CommandType, EventType
 from bot.config import RiskConfig, load_risk_config
 from bot.domain import utcnow
 from bot.instruments import CLIENT_INSTRUMENTS, NO_CRYPTO, client_symbols, is_crypto, normalise
@@ -56,6 +58,11 @@ class InviteIn(BaseModel):
 class UserIn(BaseModel):
     name: str | None = Field(None, max_length=80)
     access_until: datetime | None = None  # sent as null: no end date
+    role: Literal["client", "admin"] | None = None  # FR-51: never your own
+
+
+class ActivateIn(BaseModel):
+    accounts: bool = False  # also re-activate the user's suspended accounts that can run (FR-51)
 
 
 class AccountAdminIn(BaseModel):
@@ -91,7 +98,7 @@ def _iso(d: datetime | None) -> str | None:
     return d.isoformat() if d else None
 
 
-def user_dict(u, factors: dict, n_accounts: int) -> dict:
+def user_dict(u, factors: dict, n_accounts: int, lock: dict | None = None) -> dict:
     f = factors.get(f"u:{u.id}")
     invite = bool(u.link_code and u.link_code.startswith("i_"))
     iso = _iso
@@ -99,12 +106,28 @@ def user_dict(u, factors: dict, n_accounts: int) -> dict:
             "access_until": iso(u.access_until), "created_at": iso(u.created_at), "last_login_at": iso(u.last_login_at),
             "telegram_linked": u.telegram_chat_id is not None, "mfa": f is not None and f.enabled_at is not None,
             "invite_pending": invite, "invite_expires_at": iso(u.link_expires_at) if invite else None,
-            "accounts": n_accounts}
+            "accepted": u.password_hash is not None, "accounts": n_accounts,
+            "locked": bool((lock or {}).get("locked")), "lock_seconds": (lock or {}).get("seconds")}
+
+
+def _lock(request: Request, email: str) -> dict:
+    """Is this login locked by failed attempts (FR-28 lockout), and for how many more seconds."""
+    r, key = bus(request).r, fail_key(email)
+    n = r.get(key)
+    locked = n is not None and int(n) >= LOCK_AFTER
+    ttl = r.ttl(key) if locked else None
+    return {"locked": locked, "seconds": ttl if ttl and ttl > 0 else None}
 
 
 def _one_user(request: Request, user_id: int) -> dict:
     r = repo(request)
-    return user_dict(r.get_user(user_id), r.auth_factors(), len(r.accounts(user_id=user_id)))
+    u = r.get_user(user_id)
+    return user_dict(u, r.auth_factors(), len(r.accounts(user_id=user_id)), _lock(request, u.email))
+
+
+def _not_yourself(p: Principal, user_id: int, what: str) -> None:
+    if p.user_id is not None and p.user_id == user_id:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"you cannot {what} yourself: ask another administrator")
 
 
 def _invite(request: Request, user_id: int) -> dict:
@@ -135,7 +158,7 @@ def list_users(request: Request, p: Principal = Depends(require_admin)) -> list[
     factors, counts = r.auth_factors(), {}
     for a in r.accounts():
         counts[a.user_id] = counts.get(a.user_id, 0) + 1
-    return [user_dict(u, factors, counts.get(u.id, 0)) for u in r.users()]
+    return [user_dict(u, factors, counts.get(u.id, 0), _lock(request, u.email)) for u in r.users()]
 
 
 @router.post("/users")
@@ -164,20 +187,36 @@ def reinvite(user_id: int, request: Request, p: Principal = Depends(require_admi
 
 
 @router.post("/users/{user_id}/activate")
-def activate_user(user_id: int, request: Request, p: Principal = Depends(require_admin)) -> dict:
-    """Lift a suspension. Their accounts stay suspended until activated one by one."""
+def activate_user(user_id: int, request: Request, body: ActivateIn | None = None,
+                  p: Principal = Depends(require_admin)) -> dict:
+    """Lift a suspension. A user who never accepted their invite goes back to "invited" with a fresh invite link (a
+    suspended invitee could otherwise never be restored, FR-51). With `accounts`, their suspended accounts that can
+    run (MT5 login, server and password on file) are activated too; otherwise they stay suspended."""
     u = _user(request, user_id)
+    r = repo(request)
     if not u.password_hash:
-        raise HTTPException(status.HTTP_409_CONFLICT, "the invite was not accepted yet: send a new invite link")
-    repo(request).update_user(user_id, status="active")
-    audit(request, p.name, "user_activated", {"user_id": user_id, "email": u.email})
-    return _one_user(request, user_id)
+        r.update_user(user_id, status="invited")
+        audit(request, p.name, "user_activated", {"user_id": user_id, "email": u.email, "invite": "new link"})
+        return _invite(request, user_id)
+    r.update_user(user_id, status="active")
+    restarted = []
+    if body is not None and body.accounts:
+        with_secret = r.accounts_with_secret()
+        for a in r.accounts(user_id=user_id):
+            if a.status == "suspended" and a.mt5_login and a.mt5_server and a.id in with_secret:
+                r.update_account(a.id, status="active")
+                audit(request, p.name, "account_activated", {"label": a.label, "with_user": True}, r.for_account(a.id))
+                _account_alert(request, a.id, a.label)
+                restarted.append(a.id)
+    audit(request, p.name, "user_activated", {"user_id": user_id, "email": u.email, "accounts": restarted})
+    return {**_one_user(request, user_id), "accounts_activated": restarted}
 
 
 @router.post("/users/{user_id}/suspend")
 def suspend_user(user_id: int, request: Request, p: Principal = Depends(require_admin)) -> dict:
     """Suspend: no login, no Telegram, every account suspended and its bot switched Off (positions keep SL/TP)."""
     u = _user(request, user_id)
+    _not_yourself(p, user_id, "suspend")
     r = repo(request)
     r.update_user(user_id, status="suspended", link_code=None, link_expires_at=None)
     stopped = {}
@@ -200,15 +239,80 @@ def reset_2fa(user_id: int, request: Request, p: Principal = Depends(require_adm
 
 @router.patch("/users/{user_id}")
 def update_user(user_id: int, body: UserIn, request: Request, p: Principal = Depends(require_admin)) -> dict:
+    """Rename, change the access end date or (never on yourself) the role."""
     u = _user(request, user_id)
     fields = body.model_dump(include=body.model_fields_set)
     if "access_until" in fields:
         fields["access_until"] = _aware(fields["access_until"])
+    if fields.get("role") is None:
+        fields.pop("role", None)
+    elif fields["role"] != u.role:
+        _not_yourself(p, user_id, "change the role of")
+        audit(request, p.name, "user_role_changed", {"user_id": user_id, "email": u.email, "from": u.role,
+                                                     "to": fields["role"]})
+    else:
+        fields.pop("role")
     if fields:
         repo(request).update_user(user_id, **fields)
         audit(request, p.name, "user_updated", {"user_id": user_id, "email": u.email,
                                                 **{k: str(v) if v is not None else None for k, v in fields.items()}})
     return _one_user(request, user_id)
+
+
+@router.delete("/users/{user_id}")
+def withdraw_invite(user_id: int, request: Request, p: Principal = Depends(require_admin)) -> dict:
+    """Withdraw an invite: only for a user who never set a password and has no account (FR-51). Anyone who has
+    logged in is suspended instead, so their history stays."""
+    u = _user(request, user_id)
+    r = repo(request)
+    if u.password_hash:
+        raise HTTPException(status.HTTP_409_CONFLICT, "they accepted the invite: suspend them instead")
+    if r.accounts(user_id=user_id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "they have an MT5 account: suspend them instead")
+    r.delete_auth_factor(f"u:{user_id}")
+    r.delete_user(user_id)
+    audit(request, p.name, "user_invite_withdrawn", {"user_id": user_id, "email": u.email})
+    return {"ok": True, "id": user_id, "email": u.email}
+
+
+@router.post("/users/{user_id}/unlock")
+def unlock(user_id: int, request: Request, p: Principal = Depends(require_admin)) -> dict:
+    """Clear the failed-login lock (5 failures in 15 minutes) of this user's login."""
+    u = _user(request, user_id)
+    cleared = bool(bus(request).r.delete(fail_key(u.email)))
+    audit(request, p.name, "user_unlocked", {"user_id": user_id, "email": u.email, "was_locked": cleared})
+    return _one_user(request, user_id)
+
+
+@router.post("/users/{user_id}/telegram-unlink")
+def admin_telegram_unlink(user_id: int, request: Request, p: Principal = Depends(require_admin)) -> dict:
+    """Unlink the user's Telegram chat (a lost phone, a shared chat): they link again from My account."""
+    u = _user(request, user_id)
+    repo(request).update_user(user_id, telegram_chat_id=None, telegram_code=None, telegram_code_expires_at=None)
+    audit(request, p.name, "telegram_unlinked", {"user_id": user_id, "email": u.email, "by": "administrator"})
+    return _one_user(request, user_id)
+
+
+ACTIVITY_SCAN = 3000  # newest audit rows searched for one user's activity
+
+
+@router.get("/users/{user_id}/activity")
+def user_activity(user_id: int, request: Request, limit: int = 100, p: Principal = Depends(require_admin)) -> list:
+    """What this user did and what was done to them (FR-51): logins and failed logins, 2FA, invites, Telegram,
+    their accounts, newest first. Rows where they are the actor, or whose details name them."""
+    u = _user(request, user_id)
+    r = repo(request)
+    accounts = {a.id for a in r.accounts(user_id=user_id)}
+    out = []
+    for row in r.for_account(None).audit_log(ACTIVITY_SCAN):
+        d = row.details if isinstance(row.details, dict) else {}
+        if (row.actor == u.email or d.get("user_id") == user_id or d.get("email") == u.email
+                or (row.account_id in accounts)):
+            out.append({"id": row.id, "time": _iso(row.time), "account_id": row.account_id, "actor": row.actor,
+                        "source": row.source, "action": row.action, "details": d})
+            if len(out) >= limit:
+                break
+    return out
 
 
 # ------------------------------------------------------------------ accounts
@@ -235,7 +339,17 @@ def activate_account(account_id: int, request: Request, p: Principal = Depends(r
             raise HTTPException(status.HTTP_409_CONFLICT, "its user is not active")
     r.update_account(account_id, status="active")
     audit(request, p.name, "account_activated", {"label": a.label}, r.for_account(account_id))
+    if a.user_id is not None:
+        _account_alert(request, account_id, a.label)
     return {**account_dict(request, r.get_account(account_id), r.accounts_with_secret())}
+
+
+def _account_alert(request: Request, account_id: int, label: str) -> None:
+    """Tell the account's client (their Telegram follows the account's events) that it may run now."""
+    with contextlib.suppress(Exception):  # an alert must never undo the activation
+        bus(request).for_account(account_id).publish_event(EventType.ALERT, {
+            "title": f"Account #{account_id} {label} is active",
+            "message": "Your bot may start now. It starts in Off: choose Watch, Approve or Auto on the Live page."})
 
 
 @router.post("/accounts/{account_id}/suspend")
@@ -294,6 +408,7 @@ def _instrument_table(request: Request) -> dict:
                        "max_same_currency_direction": risk.max_same_currency_direction,
                        "strategy_pause": risk.strategy_pause.model_dump(), "drift_auto_pause": risk.drift_auto_pause},
             "instruments": [{"symbol": s, "watched": s in watch, "max_spread_points": risk.symbol(s).max_spread_points,
+                             "deviation_points": risk.symbol(s).deviation_points,
                              "strategies": sorted(strategies.get(s, [])), "ai_auto": s in risk.ai.auto_symbols,
                              "offered": s in offered} for s in known]}
 

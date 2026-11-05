@@ -14,7 +14,10 @@ import streamlit as st
 from dashboard import client
 from dashboard.demo import DemoApi
 
-role = "client" if st.query_params.get("role") == "client" else "admin"
+# ?role=client is read once: switching pages drops the query string, the demo keeps its role for the session
+if "demo_role" not in st.session_state:
+    st.session_state["demo_role"] = "client" if st.query_params.get("role") == "client" else "admin"
+role = st.session_state["demo_role"]
 client.Api.from_session = classmethod(lambda cls: DemoApi(role=role))  # every page reads the canned data
 st.session_state["demo"] = True
 st.session_state["me"] = DemoApi(role=role).me()

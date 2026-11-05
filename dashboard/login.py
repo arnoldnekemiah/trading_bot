@@ -125,24 +125,37 @@ def recovery_codes_step() -> None:
 
 
 def invite_step(code: str) -> None:
-    with _frame("Welcome · choose your password"), st.container(border=True), st.form("invite_form", border=False):
-        pw = st.text_input("Password (at least 10 characters)", type="password")
-        again = st.text_input("Repeat it", type="password")
-        if st.form_submit_button("Set password", type="primary", icon=":material/key:", width="stretch"):
-            if pw != again:
-                st.error("The two passwords differ.", icon=":material/error:")
-            elif len(pw) < 10:
-                st.error("Use at least 10 characters.", icon=":material/error:")
-            else:
-                try:
-                    r = Api.from_session().accept_invite(code, pw)
-                except ApiError as e:
-                    st.error(str(e), icon=":material/error:")
+    """The invite page: whose login it sets up (FR-51), then the password. A used, expired or ended link says so
+    before anything is typed."""
+    try:
+        info = Api.from_session().invite_info(code)
+    except ApiError as e:
+        with _frame("Invite link"), st.container(border=True):
+            st.error(str(e), icon=":material/link_off:")
+            st.caption("Ask the administrator for a new invite link.")
+        return
+    who = info.get("name") or info.get("email", "")
+    with _frame(f"Welcome {who} · choose your password"), st.container(border=True):
+        st.markdown(f"Login: **{info.get('email', '')}**")
+        st.caption(f"This link works once, until {str(info.get('expires_at') or '')[:10]}.")
+        with st.form("invite_form", border=False):
+            pw = st.text_input("Password (at least 10 characters)", type="password")
+            again = st.text_input("Repeat it", type="password")
+            if st.form_submit_button("Set password", type="primary", icon=":material/key:", width="stretch"):
+                if pw != again:
+                    st.error("The two passwords differ.", icon=":material/error:")
+                elif len(pw) < 10:
+                    st.error("Use at least 10 characters.", icon=":material/error:")
                 else:
-                    st.session_state["mfa"] = {"token": r["mfa_token"], "enroll": bool(r["enroll_required"]),
-                                               "name": r.get("email", "")}
-                    st.query_params.clear()
-                    st.rerun()
+                    try:
+                        r = Api.from_session().accept_invite(code, pw)
+                    except ApiError as e:
+                        st.error(str(e), icon=":material/error:")
+                    else:
+                        st.session_state["mfa"] = {"token": r["mfa_token"], "enroll": bool(r["enroll_required"]),
+                                                   "name": r.get("email", "")}
+                        st.query_params.clear()
+                        st.rerun()
     st.caption("Next you set up two-step verification with an authenticator app on your phone.")
 
 

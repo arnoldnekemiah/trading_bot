@@ -1,0 +1,375 @@
+"""The administrator's strategy pages (FR-22, FR-23, FR-43, FR-45, FR-47 to FR-49, FR-51):
+
+- Strategies: what each strategy of the administrator's bot did on its last candle and its switches (Monitor), and
+  every strategy, enabled or not, with its pairs, the lab's verdict on each and its exits in plain words (Strategies
+  & pairs; edited in the Config editor). Scalping on Gold's On/Off button lives here.
+- Lab & drift: the lab's evidence behind each verdict, live results against the backtest, and Backtest vs live.
+- Config editor: every config as YAML, validated and saved as a new version (the advanced way to change anything).
+
+All of them read the administrator's own bot (account 1): strategies are global, client accounts trade the signals
+it publishes."""
+
+from __future__ import annotations
+
+import difflib
+from datetime import UTC, date, datetime, time, timedelta
+
+import pandas as pd
+import streamlit as st
+import yaml
+
+from bot.config import deep_merge
+from dashboard import fmt, reads, tables, ui
+from dashboard.client import Api
+from dashboard.common import call, go_to, is_admin, last_result, owner_api, report
+
+# --------------------------------------------------------------------------- Strategies
+
+
+def _strategy_monitor(a: Api, state: dict) -> None:
+    prof = reads.profile(a)
+    ui.badges([(f"Profile: {prof[0]}", "violet", ":material/tune:"), (f"applied {prof[1]}", "gray")] if prof else
+              [("Profile: custom", "gray", ":material/tune:")])
+    df = tables.strategy_monitor(state, reads.enabled(a), reads.lab(a))
+    if df.empty:
+        ui.empty("No strategy has a pair enabled (Config editor, or scripts/set_profile.py).", ":material/rule:")
+        return
+    sty = df.style.map(lambda v: ui.tone_css("green") if v else "", subset=["signal"]) \
+        .map(lambda v: ui.tone_css("orange") if v == "paused" else "", subset=["switch"]) \
+        .map(lambda v: ui.tone_css(tables.lab_tone(v)), subset=["lab"])
+    st.dataframe(sty, hide_index=True,
+                 column_config={"decision": st.column_config.TextColumn(width="large"),
+                                "lab": st.column_config.TextColumn(
+                                    help="The lab's verdict on this strategy and pair (Lab & drift has the evidence): "
+                                         "walk-forward trades and R out of sample, the t-stat of the average R. It "
+                                         "tested the lab's own settings; the live ones may differ (the profile)."),
+                                "last candle": st.column_config.TextColumn(help="Kampala time of the last closed "
+                                                                                 "candle the strategy checked")})
+    st.caption("Each strategy checks its rules on every closed candle inside its entry hours; the decision says why "
+               "it did or did not trade. Lab: ✅ holds up · ⚠️ weak evidence or not better than chance · ⚪ too few "
+               "trades · ❌ failed out of sample or in the holdout year. Live results are the forward test.")
+
+
+def _switches(a: Api, state: dict) -> None:
+    with ui.card("Strategy & pair switches"):
+        st.caption("Pause a strategy, or one pair of it, without changing its settings. A brake (Risk & limits) "
+                   "switches a pair off by itself; switch it back on here once you have looked at it.")
+        switches = state.get("switches", {})
+        pauses = tables.brake_pauses(reads.brake_audit(a), datetime.now(UTC))
+
+        def toggle(key: str, strat: str, symbol: str | None) -> None:
+            report(call(a.post, "/switches", {"strategy": strat, "symbol": symbol,
+                                              "enabled": st.session_state[key]}))
+
+        for strat, symbols in reads.enabled(a).items():
+            if not symbols:
+                continue
+            row = st.columns([2, *([1] * len(symbols))], vertical_alignment="center")
+            k_all = f"sw_{strat}"
+            row[0].toggle(f"**{tables.strategy_label(strat)}**", value=switches.get(strat, True), key=k_all,
+                          on_change=toggle, args=(k_all, strat, None))
+            for col, sym in zip(row[1:], symbols, strict=True):
+                k = f"sw_{strat}_{sym}"
+                col.toggle(sym, value=switches.get(f"{strat}:{sym}", True), key=k, on_change=toggle,
+                           args=(k, strat, sym))
+        for (strat, sym), why in pauses.items():
+            st.warning(f"{tables.strategy_label(strat)} {sym} was switched off by a brake: {why}",
+                       icon=":material/front_hand:")
+
+
+def _scalping(a: Api) -> None:
+    """Scalping on Gold (FR-43): what it does, today's count, the lab's result, and the administrator's On/Off
+    button. The button asks to confirm and only adds or removes XAUUSD (a new config version): trading still
+    needs Approve or Auto, like every strategy."""
+    status = call(a.get, "/scalping")
+    if not status:
+        return
+    card = tables.scalping_card(status)
+    with ui.card("Scalping on Gold"):
+        ui.badges(card["badges"])
+        st.write(card["rule"])
+        st.caption(card["today"] + (f" · last check {card['decision']}" if card["decision"] else ""))
+        st.caption(card["lab"] or "The lab has not tested it yet: research/run_research.py --symbols XAUUSD "
+                                  "--strategies scalp_reversion --tag scalp (README).")
+        if not is_admin():
+            return
+        want = not card["on"]
+        if st.session_state.get("scalp_confirm") is None:
+            if st.button("Turn scalping on" if want else "Turn scalping off", key="scalp_switch",
+                         icon=":material/bolt:", type="primary" if want else "secondary"):
+                st.session_state["scalp_confirm"] = want
+                st.rerun()
+            return
+        target = st.session_state["scalp_confirm"]
+        lab = status.get("lab")
+        if target:
+            st.warning(f"Scalping trades XAUUSD by itself in Auto (in Approve it asks Yes/No). Lab: "
+                       f"{lab.get('verdict') if lab else 'not run'}. Up to {status.get('per_day', 1)} scalps a day "
+                       "(Risk & limits → Trade frequency).", icon=":material/warning:")
+        c1, c2 = st.columns(2)
+        if c1.button("Confirm: scalping on" if target else "Confirm: scalping off", key="scalp_confirm_yes",
+                     type="primary"):
+            st.session_state.pop("scalp_confirm", None)
+            res = call(a.post, "/scalping", {"enabled": target})
+            if res is not None:
+                reads.clear()  # the monitor and the switches show the new pair list at once
+                report({"ok": True, "message": f"scalping {'on' if res.get('enabled') else 'off'} (version "
+                                               f"{res.get('version')})"})
+            st.rerun()
+        if c2.button("Cancel", key="scalp_confirm_no"):
+            st.session_state.pop("scalp_confirm", None)
+            st.rerun()
+
+
+def _strategy_card(name: str, cfg: dict, lab: dict[tuple[str, str], dict]) -> None:
+    data = cfg.get("data") or {}
+    syms = list(data.get("symbols") or [])
+    tested = sorted(s for (n, s) in lab if n == name)
+    with ui.card(f"{tables.strategy_label(name)} · {data.get('timeframe', '')}"):
+        ui.badges([(", ".join(syms) if syms else "off: no pair enabled", "blue" if syms else "gray",
+                    ":material/currency_exchange:"), (f"config v{cfg.get('version', '?')}", "gray")])
+        verdicts = [(f"{s}: {lab[(name, s)].get('verdict')}"
+                     + (f" (t {lab[(name, s)]['oos_t_stat']:.1f})" if lab[(name, s)].get("oos_t_stat") is not None
+                        else ""), tables.VERDICT_TONE.get(lab[(name, s)].get("verdict"), "gray"),
+                     ":material/science:") for s in tested]
+        if verdicts:
+            ui.badges(verdicts)
+        else:
+            st.caption("Not tested by the lab yet.")
+        summaries: dict[str, list[str]] = {}
+        for s in syms or [None]:
+            merged = deep_merge(data.get("defaults") or {}, (data.get("overrides") or {}).get(s, {}) if s else {})
+            summaries.setdefault(" · ".join(tables.exits_summary(merged)), []).append(s or "defaults")
+        for text, who in summaries.items():
+            st.caption(f"Exits ({', '.join(who)}): {text}")
+        if st.button("Edit in the config editor", key=f"edit_{name}", icon=":material/code:", type="tertiary"):
+            go_to("config_editor", cfg=name)
+
+
+def _strategy_cards(a: Api) -> None:
+    st.caption("Every strategy the bot knows, enabled or not, with the lab's verdict on each pair it tested and its "
+               "exits. Settings are changed in the Config editor (a new version, validated first) or with a profile "
+               "(scripts/set_profile.py).")
+    lab = reads.lab(a)
+    cfgs = {n: c for n, c in reads.configs(a).items() if n != "risk"}
+    cols = st.columns(2)
+    order = sorted(cfgs, key=lambda n: (not (cfgs[n].get("data") or {}).get("symbols"), tables.strategy_label(n)))
+    for i, name in enumerate(order):
+        with cols[i % 2]:
+            _strategy_card(name, cfgs[name], lab)
+
+
+def strategies() -> None:
+    """The rule strategies of the administrator's bot: why each did or did not trade, its switches, and every
+    strategy with its pairs, lab verdicts and exits."""
+    a = owner_api()
+    s = call(a.get, "/status") or {}
+    state = s.get("state") or {}
+    ui.header("Strategies", "Your bot (account 1): each strategy's check on its last closed candle and its switches; "
+                            "every strategy with its pairs, the lab's verdict and its exits. Client accounts trade "
+                            "the signals it publishes.",
+              [("account 1 · your bot", "blue", ":material/smart_toy:")])
+    last_result()
+    tabs = st.tabs(["Monitor", "Strategies & pairs"], key="st_tabs")
+    with tabs[0]:
+        _strategy_monitor(a, state)
+        _switches(a, state)
+    with tabs[1]:
+        _scalping(a)
+        _strategy_cards(a)
+
+
+# --------------------------------------------------------------------------- Lab & drift
+
+
+def _lab_evidence(a: Api) -> None:
+    rows = reads.lab_rows(a)
+    if not rows:
+        ui.empty("No lab results yet: research/run_research.py writes them (README → Research again).",
+                 ":material/science:")
+        return
+    df = tables.lab_evidence_frame(rows)
+    counts = df["verdict"].value_counts().to_dict()
+    ui.badges([(f"{v}: {n}", tables.VERDICT_TONE.get(v, "gray")) for v, n in counts.items()])
+    sel = st.dataframe(df.style.map(lambda v: ui.tone_css(tables.VERDICT_TONE.get(v, "gray")), subset=["verdict"]),
+                       hide_index=True, on_select="rerun", selection_mode="single-row", key="lab_table",
+                       column_config={"verdict": st.column_config.TextColumn(width="medium")})
+    st.caption("t: the walk-forward average R over its standard error (below 1 noise, 1.64 the usual 5% bar). avg R "
+               "5-95%: bootstrap interval. p best-of-N: how often the best of all the settings tried, with no edge, "
+               "would look as good (large = the search explains it). spread x1.5 and with news: the walk-forward "
+               "sum R with a wider spread and with the news blackout. folds +: share of test windows the deployed "
+               "setting was positive in; plateau: share of its neighbouring settings positive.")
+    picked = sel.selection.rows if sel and sel.selection else []
+    if not picked:
+        st.caption("Select a row for its regimes and the setting deployed.")
+        return
+    r = rows[picked[0]]
+    left, right = st.columns(2)
+    with left, ui.card(f"{tables.strategy_label(r.get('strategy'))} {r.get('symbol')} · by market regime"):
+        reg = tables.regime_frame(r.get("oos_by_regime"))
+        if reg.empty:
+            st.caption("No regime split in this lab run (re-run the lab).")
+        else:
+            st.dataframe(reg, hide_index=True)
+            st.caption("Trend from the EMA(50) slope in ATR at entry; volatility from ATR against its 60-day median.")
+    with right, ui.card("Setting deployed"):
+        st_ = r.get("stability") or {}
+        st.markdown(f"**{st_.get('pick', 'in-sample best')} pick** · " + (
+            f"positive in {st_['folds_positive']:.0%} of the test windows" if st_.get("folds_positive") is not None
+            else st_.get("why", "")))
+        st.json(r.get("params") or {}, expanded=False)
+        hold = r.get("insample_best_holdout") or {}
+        if r.get("insample_best_params"):
+            st.caption(f"The in-sample best would have made {hold.get('sum_r', '-')}R in the holdout year "
+                       f"({hold.get('trades', 0)} trades). Report: {r.get('report', '-')}.")
+
+
+def _drift(a: Api) -> None:
+    rows = call(a.get, "/scorecards/drift") or []
+    risk = (reads.configs(a).get("risk") or {}).get("data") or {}
+    auto = bool(risk.get("drift_auto_pause"))
+    left, right = st.columns([4, 1.4], vertical_alignment="center")
+    with left:
+        ui.badges([("drift auto-pause ON" if auto else "drift auto-pause off", "orange" if auto else "gray",
+                    ":material/front_hand:")])
+        st.caption("Live and paper trades of the last 90 days against the newest backtest of each strategy and pair. "
+                   "z: how many standard errors the live average R sits below the backtest's; 2 or more is "
+                   "significantly below. With the auto-pause on, such a live pair is switched off once a trading "
+                   "day; otherwise the daily Telegram message offers a switch-off button.")
+    if right.button("Brakes", key="drift_go_risk", icon=":material/shield:", width="stretch"):
+        go_to("risk_limits")
+    if not rows:
+        ui.empty("No closed live or paper trades in the last 90 days.", ":material/compare_arrows:")
+        return
+    df = tables.drift_frame(rows)
+    st.dataframe(df.style.map(lambda v: ui.tone_css(tables.DRIFT_TONE.get(v, "gray")), subset=["status"]),
+                 hide_index=True)
+
+
+def _backtest_vs_live(a: Api) -> None:
+    runs = call(a.get, "/backtests") or []
+    if not runs:
+        ui.empty("No backtest runs saved yet. Run `python -m research.run_backtest ... --save NAME`.",
+                 ":material/science:")
+        return
+    labels = {r["id"]: f"#{r['id']} {r['name']} ({r['strategy']} v{r['config_version']}, "
+                       f"{str(r['start'])[:10]} → {str(r['end'])[:10]})" for r in runs}
+    with st.container(border=True):
+        run_id = st.selectbox("Backtest run", list(labels), format_func=labels.get, key="bt_run")
+        c = st.columns(3, vertical_alignment="bottom")
+        kind = c[0].segmented_control("Compare with", ["live", "paper"], default="live", key="bt_kind") or "live"
+        since = c[1].date_input("Live trades since", date.today() - timedelta(days=90), key="bt_since")
+        only_version = c[2].checkbox("Only trades from this config version", key="bt_only")
+    run = next(r for r in runs if r["id"] == run_id)
+    cmp = call(a.get, f"/backtests/{run_id}/compare", kind=kind,
+               since=datetime.combine(since, time.min, UTC).isoformat(),
+               config_version=run["config_version"] if only_version else None)
+    if not cmp:
+        return
+    rows = []
+    for d in cmp["drift"]:
+        status = ("not enough trades" if d.get("note") else "DRIFT" if d["drift"] else "within tolerance")
+        rows.append({"metric": d["metric"], "backtest": d["backtest"], kind: d["live"], "difference": d["diff"],
+                     "tolerance (±)": d["tolerance"], "status": status})
+    if any(d["drift"] for d in cmp["drift"]):
+        st.warning("Live results have drifted from the backtest beyond the agreed tolerance.",
+                   icon=":material/warning:")
+    tone = {"DRIFT": "red", "within tolerance": "green", "not enough trades": "gray"}
+    with ui.card("Drift check"):
+        df = ui.display(pd.DataFrame(rows), {c: "{:.3f}" for c in ("backtest", kind, "difference", "tolerance (±)")})
+        st.dataframe(df.style.map(lambda v: ui.tone_css(tone.get(v, "gray")), subset=["status"]), hide_index=True)
+    left, right = st.columns(2)
+    with left, ui.card("Headline metrics"):
+        st.dataframe(pd.DataFrame({"backtest": cmp["backtest"], kind: cmp["live"]}))
+    with right, ui.card("By symbol"):
+        bs = pd.DataFrame(cmp.get("backtest_by_symbol", {})).T.add_prefix("bt_")
+        ls = pd.DataFrame(cmp.get("live_by_symbol", {})).T.add_prefix(f"{kind}_")
+        st.dataframe(bs.join(ls, how="outer"))
+
+
+def lab_drift() -> None:
+    a = owner_api()
+    ui.header("Lab & drift", "How much of each strategy's test result could be luck, and whether live results still "
+                             "look like the backtest.")
+    tabs = st.tabs(["Lab evidence", "Drift", "Backtest vs live"], key="ld_tabs")
+    with tabs[0]:
+        _lab_evidence(a)
+    with tabs[1]:
+        _drift(a)
+    with tabs[2]:
+        _backtest_vs_live(a)
+
+
+# --------------------------------------------------------------------------- Config editor (FR-22)
+
+
+def _config_label(n: str) -> str:
+    return "Risk limits" if n == "risk" else tables.strategy_label(n)
+
+
+def config_editor() -> None:
+    a = owner_api()
+    ui.header("Config editor", "Every config as YAML, the advanced way to change anything. Validate shows the "
+                               "change; each save is a new version, and each trade records the version that made it. "
+                               "Risk limits have their own form on Risk & limits.")
+    names = call(a.get, "/configs") or ["risk"]
+    names = ["risk", *[n for n in names if n != "risk"]]
+    if st.session_state.get("cfg_pick") not in names:
+        st.session_state["cfg_pick"] = "risk"
+    name = st.pills("Config", names, key="cfg_pick", format_func=_config_label) or "risk"
+    cur = call(a.get, f"/configs/{name}")
+    if not cur:
+        return
+    left, right = st.columns([3, 2])
+    with left, ui.card(f"{_config_label(name)} · YAML"):
+        current_yaml = yaml.safe_dump(cur["data"], sort_keys=False)
+        text = st.text_area("YAML", current_yaml, height=560, key=f"yaml_{name}_{cur['version']}",
+                            label_visibility="collapsed")
+    with right:
+        with ui.card("Save a new version"):
+            ui.badges([(f"active v{cur['version']}", "primary", ":material/verified:"),
+                       (f"saving creates v{cur['version'] + 1}", "gray")])
+            comment = st.text_input("What changed and why", key=f"cmt_{name}")
+            try:
+                data = yaml.safe_load(text) or {}
+            except yaml.YAMLError as e:
+                st.error(f"YAML error: {e}")
+                return
+            c1, c2 = st.columns(2)
+            validated = None
+            if c1.button("Validate", icon=":material/fact_check:", width="stretch", key="cfg_validate"):
+                validated = call(a.post, f"/configs/{name}/validate", {"data": data})
+                st.session_state[f"valid_{name}"] = validated
+            validated = validated or st.session_state.get(f"valid_{name}")
+            if validated and validated.get("ok"):
+                def canon(d: dict) -> list[str]:
+                    return yaml.safe_dump({k: v for k, v in d.items() if k != "version"},
+                                          sort_keys=True).splitlines(True)
+
+                diff = "".join(difflib.unified_diff(canon(cur["data"]), canon(validated["normalized"]),
+                                                    f"v{cur['version']}", "new"))
+                if diff:
+                    st.code(diff, language="diff")
+                    if c2.button(f"Save v{cur['version'] + 1}", type="primary", icon=":material/save:",
+                                 width="stretch", key="cfg_save"):
+                        res = call(a.post, f"/configs/{name}", {"data": data, "comment": comment or None})
+                        if res:
+                            reads.clear()
+                            st.success(f"Saved v{res['version']}.")
+                            if res.get("reload"):
+                                report(res["reload"])
+                            else:
+                                st.info("Bot offline: it will load the new version when it starts.")
+                            st.session_state.pop(f"valid_{name}", None)
+                else:
+                    st.info("No changes.", icon=":material/info:")
+            elif validated:
+                st.error("Validation failed")
+                st.dataframe(pd.DataFrame(validated["errors"]), hide_index=True)
+        with ui.card("Version history"):
+            vers = call(a.get, f"/configs/{name}/versions") or []
+            if vers:
+                df = pd.DataFrame(vers)
+                df["created_at"] = df["created_at"].map(fmt.short)
+                st.dataframe(df[["version", "created_at", "created_by", "comment"]], hide_index=True,
+                             column_config={"comment": st.column_config.TextColumn(width="large")})

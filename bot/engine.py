@@ -1580,6 +1580,15 @@ class Engine(AnalysisMixin, AiMixin):
                                                         if lim.max_daily_loss_pct else None),
                                     "drawdown_used": (round(st.drawdown_pct / lim.max_drawdown_pct, 3)
                                                       if lim.max_drawdown_pct else None),
+                                    # FR-49 brakes, published when the owner set them (FR-51 Live risk budget)
+                                    "weekly_loss_used": (round(st.weekly_loss_pct / self.risk_cfg.max_weekly_loss_pct,
+                                                               3) if self.risk_cfg.max_weekly_loss_pct else None),
+                                    "weekly_loss_pct": (round(st.weekly_loss_pct, 3)
+                                                        if self.risk_cfg.max_weekly_loss_pct else None),
+                                    "open_risk_used": (round(st.open_risk_pct / self.risk_cfg.max_open_risk_pct, 3)
+                                                       if self.risk_cfg.max_open_risk_pct else None),
+                                    "open_risk_pct": (st.open_risk_pct if self.risk_cfg.max_open_risk_pct
+                                                      else None),
                                     "open_trades": st.open_total, "max_open_trades": lim.max_open_trades_total},
                     "quotes": self._quotes(),
                 })

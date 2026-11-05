@@ -131,6 +131,8 @@ def summarize(trades: pd.DataFrame, starting_equity: float | None = None) -> dic
     out["by_session"] = by(t["open_time"].dt.hour.map(session_of))
     out["by_weekday"] = by(t["open_time"].dt.weekday.map(lambda d: WEEKDAYS[d]))
     out["by_year"] = by(t["open_time"].dt.year)
+    if "close_reason" in t:  # tp / sl / be / trail / time / stale ... (FR-48 exits, FR-51 Analytics "Exit" tab)
+        out["by_close_reason"] = by(t["close_reason"].fillna("open").astype(str))
     out["first_trade"] = t["open_time"].min().isoformat()
     out["last_trade"] = t["close_time"].max().isoformat()
     return out

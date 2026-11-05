@@ -322,14 +322,12 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   Trading, `PATCH /accounts/{id}`). Client executors re-read the list, their AI pairs, a new risk version and their
   risk % every minute (no restart); the AI scan skips a client's other pairs before any model call. The
   administrator's own account is not limited. The one-trade-a-day count covers every pair traded today.
-- FR-40 Administrator and client areas (owner decision 2026-10-31, "Administrator", never "owner", in what users read).
-  Administrator: Overview of every account (bot, mode, AI, demo/LIVE, equity, today's bot result, waiting Yes/No,
-  View); Trading pages per account (the only place with the account picker; a banner while viewing a client's
-  account); Strategies (their own bot: strategy monitor, switches, backtest vs live, settings); Administration
-  (users, accounts with live switch and AI pairs, instruments with spread caps, errors & audit across accounts).
-  Client: Live (approvals first, Positions, Market watch from their bot's own state, their AI scanner, Calendar),
-  Signals, Journal, Analytics, and Settings (Trading: risk %, AI scanner and AI pairs; MT5 account; Telegram with
-  QR; Security). The administrator's login shows as "Administrator" in chats and lists.
+- FR-40 Administrator and client areas (owner decision 2026-10-31, "Administrator", never "owner", in what users read;
+  pages regrouped by FR-51). Administrator: Overview of every account with what needs attention; Trading pages per
+  account (the only place with the account picker; a banner while viewing a client's account); Strategies; Risk;
+  People; System; My account. Client: Live (approvals first, Positions, Market watch from their bot's own state,
+  Calendar), Signals, Journal, Analytics, and My account (Trading: risk %; MT5 account; Telegram with QR; Security).
+  The administrator's login shows as "Administrator" in chats and lists.
 - FR-41 Trade frequency and AI entry plans (the AI parts retired by FR-44) (owner decisions 2026-11-01: "the bot should trade more often, several
   trades on one pair or on different pairs, with less AI usage"). (a) The fixed limits become the administrator's
   settings in the risk config, edited on Administration → Instruments ("How often the bot trades"; one risk config
@@ -480,6 +478,37 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
 - FR-50 Uptime (2026-11-05): the Live page's "Fidelity" line shows missed candles, MT5 disconnects today, pairs
   paused for spread and the rollover the time exits follow (`disconnects_today` in the state). Auto-start stays
   `ops/launchd/install.sh` (owner-run, README).
+
+- FR-51 Dashboard organisation and user workflows (owner request 2026-11-05: "more organised", the FR-46 to FR-50
+  changes surfaced, "proper workflows and user management"; owner choices: pages grouped by job, the retired AI
+  controls removed from the dashboard, strategy parameters read-only with a link into the config editor).
+  (a) Navigation (`dashboard/nav.py`): Overview · Trading (Live, Signals, Journal, Analytics) · Strategies
+  (Strategies, Lab & drift) · Risk (Risk & limits, Instruments) · People (Users, Accounts) · System (Audit log,
+  Config editor) · Account (My account); clients Trading and My account. Shared helpers in `dashboard/common.py`
+  (one feedback pattern, account badges, page jumps by key), cached reads in `dashboard/reads.py`.
+  (b) Risk & limits: every risk setting in tabs (Limits, Trade frequency, Brakes, Execution, News & weekend) on one
+  copy of the active config, a field-by-field review (`tables.risk_diff`), validation, then one save as one new
+  version; before, five places on four pages each saved their own version. Instruments keeps the per-pair settings
+  (spread cap, deviation, offered to clients).
+  (c) The FR-46 to FR-49 state is shown: Overview "Needs attention" (`tables.attention_items`), Live's fidelity strip
+  and the weekly-loss and open-risk bars (the engine publishes `weekly_loss_used` / `open_risk_used`), paused pairs
+  on Market watch, the daily-count scope, the six verdict tones and t-stats on Strategies, the lab evidence, drift
+  with its significance and Backtest vs live on Lab & drift, every strategy's exits in plain words, the exit-reason
+  breakdown and the excursions on Analytics.
+  (d) Users: an invite form (an administrator invite is confirmed), a person's panel with their accounts and tabs
+  Access (name; ending access today is confirmed), Login & security (new invite link, reset 2FA, clear a login
+  lock, unlink Telegram), Role (client or administrator, confirmed), Activity, Suspend / withdraw. API:
+  `PATCH /admin/users/{id}` takes `role` (never on yourself), suspending yourself is refused, `activate` restores a
+  never-accepted invitee with a fresh link (the old dead end) and optionally re-activates their accounts,
+  `DELETE /admin/users/{id}` withdraws an invite nobody accepted (no account), `/unlock`, `/telegram-unlink`,
+  `GET /admin/users/{id}/activity`; `GET /audit` takes several actions and an actor; `GET /auth/invite/{code}`
+  names the login an invite sets up, and an invite whose access already ended is refused before it is used.
+  (e) Invite and Telegram codes have their own columns (migration 0007): one no longer cancels the other.
+  Accounts: rename, replace a client's MT5 password, open its user; activation tells the client on Telegram.
+  Audit log: every audit row by group (logins & security, users, accounts, config, mode, brakes & pauses,
+  commands), account and person. My account for administrators too (Telegram, Security).
+  (f) Logging out, or a refused session, clears the whole browser-tab session, so the next person in the tab sees
+  none of the previous one's codes or links. No page sends anything on a rerun (a test reruns every page).
 
 ## Non-functional requirements
 

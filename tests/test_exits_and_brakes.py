@@ -19,7 +19,7 @@ from bot.paper import PaperTracker
 from bot.risk import AccountState, Verdict, check_entry, open_risk
 from bot.strategies import OrderBlock, QuietRange, SessionBreakout, TrendPullback
 from bot.strategies.base import MarketData
-from dashboard.views import fidelity_text
+from dashboard.tables import fidelity_text
 from research.backtest.costs import CostModel
 from research.backtest.engine import Backtester, SymbolData, research_risk_config
 from tests import test_engine

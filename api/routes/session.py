@@ -73,8 +73,12 @@ def _enc_key(settings) -> str:
     return key
 
 
-def _fail_key(name: str) -> str:
+def fail_key(name: str) -> str:
+    """Redis key counting a login name's failed attempts (the admin's Users page shows and clears it, FR-51)."""
     return f"auth:fail:{name.strip().lower()[:200]}"
+
+
+_fail_key = fail_key
 
 
 def _check_lock(request: Request, name: str) -> None:
@@ -198,18 +202,38 @@ def enroll_confirm(body: CodeIn, request: Request) -> dict:
     return {**_issue(request, p, secret), "recovery_codes": codes}
 
 
+INVITE_INVALID = "this invite link is invalid or has expired: ask for a new one"
+
+
+def _invited(request: Request, code: str):
+    """The user a live invite link belongs to; 400 when it is unknown, used, expired or suspended, 403 when their
+    access already ended (the link is then left unused, FR-51)."""
+    code = code.strip()
+    user = repo(request).user_by_link_code(code) if code.startswith("i_") else None
+    if (user is None or user.status == "suspended" or user.link_expires_at is None
+            or user.link_expires_at <= utcnow()):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, INVITE_INVALID)
+    if user.access_until is not None and user.access_until <= utcnow():
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "your access has ended: ask the administrator to extend it")
+    return user
+
+
+@router.get("/auth/invite/{code}")
+def invite_info(code: str, request: Request) -> dict:
+    """Who an invite link is for, so its page shows the login being set up (no password needed: the link itself
+    is the secret)."""
+    user = _invited(request, code)
+    return {"email": user.email, "name": user.name, "expires_at": user.link_expires_at.isoformat(),
+            "first_time": user.password_hash is None}
+
+
 @router.post("/auth/accept-invite")
 def accept_invite(body: InviteIn, request: Request) -> dict:
     settings = request.app.state.settings
     secret = _jwt_secret(settings)
     _enc_key(settings)
     r = repo(request)
-    code = body.code.strip()
-    user = r.user_by_link_code(code) if code.startswith("i_") else None
-    if (user is None or user.status == "suspended" or user.link_expires_at is None
-            or user.link_expires_at <= utcnow()):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "this invite link is invalid or has expired: ask for a "
-                            "new one")
+    user = _invited(request, body.code)
     r.update_user(user.id, password_hash=hash_password(body.password), status="active", link_code=None,
                   link_expires_at=None)
     audit(request, user.email, "invite_accepted", None)

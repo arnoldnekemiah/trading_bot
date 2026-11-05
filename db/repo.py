@@ -351,10 +351,16 @@ class Repo:
         with self.session() as s:
             s.add(AuditRow(account_id=self.account_id, actor=actor, source=source, action=action, details=details))
 
-    def audit_log(self, limit: int = 200, action: str | None = None) -> list[AuditRow]:
+    def audit_log(self, limit: int = 200, action: str | list[str] | None = None,
+                  actor: str | None = None) -> list[AuditRow]:
+        """Newest first. `action`: one action or a list of them; `actor`: exactly that actor (FR-51 audit page)."""
         q = self._scope(sa.select(AuditRow).order_by(AuditRow.id.desc()).limit(limit), AuditRow)
-        if action:
+        if isinstance(action, list | tuple):
+            q = q.where(AuditRow.action.in_(list(action)))
+        elif action:
             q = q.where(AuditRow.action == action)
+        if actor:
+            q = q.where(AuditRow.actor == actor)
         with self.session() as s:
             return list(s.scalars(q))
 
@@ -488,6 +494,19 @@ class Repo:
     def user_by_link_code(self, code: str) -> UserRow | None:
         with self.session() as s:
             return s.scalar(sa.select(UserRow).where(UserRow.link_code == code))
+
+    def user_by_telegram_code(self, code: str) -> UserRow | None:
+        with self.session() as s:
+            return s.scalar(sa.select(UserRow).where(UserRow.telegram_code == code))
+
+    def delete_user(self, user_id: int) -> bool:
+        """Remove a user row (an invite withdrawn before it was accepted; the API checks that it has no accounts)."""
+        with self.session() as s:
+            row = s.get(UserRow, user_id)
+            if row is None:
+                return False
+            s.delete(row)
+            return True
 
     def user_by_chat(self, chat_id: int) -> UserRow | None:
         with self.session() as s:

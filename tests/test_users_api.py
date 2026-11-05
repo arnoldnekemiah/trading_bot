@@ -317,12 +317,12 @@ def test_reset_2fa_and_telegram_code(api):
     uid = repo.user_by_email("ann@example.com").id
     code = client.post("/me/telegram-code", headers=h).json()
     assert code["code"].startswith("t_") and code["link"] is None and code["qr_svg"] is None
-    assert repo.get_user(uid).link_code == code["code"]
+    assert repo.get_user(uid).telegram_code == code["code"]
     # the Telegram service published its name at start (no TELEGRAM_BOT_USERNAME): a t.me link and its QR code
     bus.write_telegram_bot("neketrader_bot")
     code = client.post("/me/telegram-code", headers=h).json()
     assert code["link"] == f"https://t.me/neketrader_bot?start={code['code']}" and code["bot"] == "neketrader_bot"
-    assert code["qr_svg"].startswith("<svg") and repo.get_user(uid).link_code == code["code"]
+    assert code["qr_svg"].startswith("<svg") and repo.get_user(uid).telegram_code == code["code"]
     assert client.get("/me", headers=h).json()["telegram_bot"] == "neketrader_bot"
     assert client.post("/me/telegram-code", headers=client.owner).status_code == 400
     assert client.post(f"/admin/users/{uid}/reset-2fa", headers=client.owner).json()["mfa"] is False

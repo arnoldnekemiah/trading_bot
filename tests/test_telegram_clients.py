@@ -38,9 +38,11 @@ def svc(settings):
 
 
 def user(repo, email, chat=None, code=None, **kw) -> int:
-    uid = repo.add_user(email, status="active", password_hash="x", telegram_chat_id=chat, link_code=code,
-                        link_expires_at=datetime.now(UTC) + timedelta(minutes=30) if code else None, **kw)
-    return uid
+    """A user with a waiting code: a Telegram code (t_) in its own column, an invite code (i_) in link_code."""
+    expires = datetime.now(UTC) + timedelta(minutes=30) if code else None
+    codes = ({"telegram_code": code, "telegram_code_expires_at": expires} if code and code.startswith("t_")
+             else {"link_code": code, "link_expires_at": expires})
+    return repo.add_user(email, status="active", password_hash="x", telegram_chat_id=chat, **codes, **kw)
 
 
 def run(coro):
@@ -53,10 +55,11 @@ def test_linking_a_chat_with_a_one_time_code(svc):
     assert run(svc.client_reply(ANN_CHAT, "/status")) == (NOT_LINKED, None)
     text, _ = run(svc.client_reply(ANN_CHAT, "/start t_abc"))
     assert text.startswith("✅ Linked to ann@example.com") and repo.get_user(uid).telegram_chat_id == ANN_CHAT
-    assert repo.get_user(uid).link_code is None and repo.audit_log(action="telegram_linked")
+    assert repo.get_user(uid).telegram_code is None and repo.audit_log(action="telegram_linked")
     assert "invalid or has expired" in run(svc.client_reply(BOB_CHAT, "/start t_abc"))[0]  # once only
     user(repo, "old@example.com", code="t_old")
-    repo.update_user(repo.user_by_email("old@example.com").id, link_expires_at=datetime.now(UTC) - timedelta(1))
+    repo.update_user(repo.user_by_email("old@example.com").id,
+                     telegram_code_expires_at=datetime.now(UTC) - timedelta(1))
     assert "invalid or has expired" in run(svc.client_reply(BOB_CHAT, "/start t_old"))[0]
     user(repo, "inv@example.com", code="i_invite")  # an invite code is not a Telegram code
     assert "invalid" in run(svc.client_reply(BOB_CHAT, "/start i_invite"))[0]

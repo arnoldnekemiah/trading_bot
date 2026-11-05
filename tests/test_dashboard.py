@@ -86,7 +86,7 @@ def test_journal_frame_and_summary_show_open_trades_with_dashes():
     assert s == {"trades": 5, "open": 1, "closed": 4, "win_rate": 0.75, "net": 182.0, "net_r": 4.02}
 
 
-def test_market_watch_strategy_monitor_ai_scan_and_profile():
+def test_market_watch_strategy_monitor_and_profile():
     from dashboard.demo import CAPS, ENABLED, demo_state
 
     state = demo_state()
@@ -101,9 +101,6 @@ def test_market_watch_strategy_monitor_ai_scan_and_profile():
     assert row["signal"] == "✅ signal" and row["last candle"] == "2026-10-28 15:15:00"
     paused = mon[(mon["strategy"] == "Volume profile") & (mon["pair"] == "EURUSD")].iloc[0]
     assert paused["switch"] == "paused" and paused["decision"] == "waiting for the next closed candle"
-    assert tables.ai_result_tone("traded: order sent") == "green"
-    assert tables.ai_result_tone("skipped: news") == "gray" and tables.ai_result_tone("not traded: x") == "red"
-    assert tables.ai_scan_frame(None).empty
     assert tables.active_profile([{"action": "config_profile", "time": "2026-10-28T10:15:00+00:00",
                                    "details": {"profile": "active"}}]) == ("active", "2026-10-28 13:15:00")
     assert tables.active_profile([]) is None
@@ -128,15 +125,118 @@ def test_scalping_card_and_market_watch_counts():
 
 
 def test_strategy_monitor_shows_the_labs_verdict_beside_each_live_strategy():
-    """FR-45: holds up / failed out of sample / failed the holdout / not tested, with walk-forward trades and R."""
+    """FR-45 / FR-47: the graded verdict, walk-forward trades and R and the t-stat; "not tested" without a result."""
     from dashboard.demo import ENABLED, demo_lab, demo_state
 
     lab = {(r["strategy"], r["symbol"]): r for r in demo_lab()}
     mon = tables.strategy_monitor(demo_state(), ENABLED, lab)
     assert list(mon.columns) == ["strategy", "pair", "switch", "lab", "last candle", "decision", "signal"]
     cell = {(r["strategy"], r["pair"]): r["lab"] for _, r in mon.iterrows()}
-    assert cell[("Session breakout", "XAUUSD")] == "✅ holds up · 109 trades +5.8R"
-    assert cell[("Order blocks", "USDJPY")] == "❌ failed out of sample · 34 trades -3.4R"
-    assert cell[("Volume profile", "EURUSD")] == "❌ failed the holdout · 37 trades +4.6R"
+    assert cell[("Session breakout", "XAUUSD")] == "⚠️ not better than chance · 109 trades +5.8R · t 0.5"
+    assert cell[("Order blocks", "USDJPY")] == "❌ failed out of sample · 34 trades -3.4R · t -0.4"
+    assert cell[("Volume profile", "EURUSD")] == "❌ failed the holdout · 37 trades +4.6R · t 0.5"
+    assert cell[("Session breakout", "USDJPY")].startswith("✅ holds up")
     assert cell[("Supply & demand", "USDJPY")] == "not tested"
     assert set(tables.strategy_monitor(demo_state(), ENABLED)["lab"]) == {"not tested"}
+    tones = {v: tables.lab_tone(v) for v in mon["lab"]}
+    assert tones[cell[("Session breakout", "XAUUSD")]] == "orange" and tones[cell[("Order blocks", "USDJPY")]] == "red"
+    assert tones[cell[("Session breakout", "USDJPY")]] == "green" and tables.lab_tone("not tested") == "gray"
+    assert tables.lab_tone("⚪ too few trades · 18 trades +4.0R") == "gray"
+
+
+# --------------------------------------------------------------------------- FR-51
+
+
+def test_navigation_per_role():
+    from dashboard import nav
+
+    admin = nav.pages_for("admin", True)
+    assert list(admin) == ["", "Trading", "Strategies", "Risk", "People", "System", "Account"]
+    assert nav.keys(admin) == ["overview", "live", "signals", "journal", "analytics", "strategies", "lab_drift",
+                               "risk_limits", "instruments", "users", "accounts", "audit", "config_editor",
+                               "my_account"]
+    assert nav.per_account_keys(admin) == {"live", "signals", "journal", "analytics"}
+    client = nav.pages_for("client", True)
+    assert nav.keys(client) == ["live", "signals", "journal", "analytics", "my_account"]
+    assert [s.key for g in client.values() for s in g if s.default] == ["live"]
+    new = nav.pages_for("client", False)
+    assert nav.keys(new) == ["my_account"] and new["Account"][0].default
+    assert len({s.title for g in admin.values() for s in g}) == len(nav.keys(admin))  # titles are unique
+    for spec in (s for g in admin.values() for s in g):
+        assert callable(spec.function()), spec.target
+
+
+def test_risk_diff_lists_only_what_changed():
+    old = {"version": 10, "limits": {"risk_per_trade_pct": 0.5, "max_daily_loss_pct": 2.0},
+           "max_weekly_loss_pct": None, "symbols": {"XAUUSD": {"max_spread_points": 300}},
+           "drift_tolerance": {"win_rate": 0.1}}
+    new = {"limits": {"risk_per_trade_pct": 0.5, "max_daily_loss_pct": 1.5}, "max_weekly_loss_pct": 4.0,
+           "symbols": {"XAUUSD": {"max_spread_points": 300}}, "drift_tolerance": {"win_rate": 0.2}}
+    rows = tables.risk_diff(old, new)
+    assert rows == [{"setting": "drift_tolerance", "now": "{'win_rate': 0.1}", "new": "{'win_rate': 0.2}"},
+                    {"setting": "limits.max_daily_loss_pct", "now": "2.0", "new": "1.5"},
+                    {"setting": "max_weekly_loss_pct", "now": "-", "new": "4.0"}]
+    assert tables.risk_diff(old, {**old, "version": 11}) == []
+
+
+def test_attention_items_put_the_urgent_first_and_link_their_page():
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 11, 5, 12, tzinfo=UTC)
+    accounts = [{"id": 1, "label": "owner", "status": "active", "online": False, "pending_approvals": 0},
+                {"id": 2, "label": "Ann", "status": "active", "online": True, "pending_approvals": 2,
+                 "spread_paused": ["XAUUSD"], "missed_candles": 1, "disconnects_today": 0, "risk_missing": []},
+                {"id": 3, "label": "Bob", "status": "pending", "online": False}]
+    users = [{"id": 3, "email": "cy@example.com", "invite_pending": True,
+              "invite_expires_at": (now + timedelta(hours=20)).isoformat()},
+             {"id": 2, "email": "bob@example.com", "locked": True}]
+    audit = [{"action": "strategy_paused_losses", "time": (now - timedelta(hours=2)).isoformat(),
+              "details": {"strategy": "order_block", "symbol": "GBPUSD", "reason": "4 losing trades in a row"}},
+             {"action": "strategy_paused_drift", "time": (now - timedelta(days=3)).isoformat(), "details": {}}]
+    items = tables.attention_items(accounts, users, audit, now)
+    assert items[0]["tone"] == "red" and items[0]["page"] == "live" and items[0]["state"] == {"account": None}
+    pages = [(i["page"], i["state"]) for i in items]
+    assert ("accounts", {"manage": 3}) in pages and ("live", {"account": 2}) in pages
+    assert ("users", {"user": 3}) in pages and ("users", {"user": 2}) in pages
+    texts = " | ".join(i["text"] for i in items)
+    assert "Order blocks GBPUSD switched off by a brake" in texts and texts.count("brake") == 1  # 3 days old: out
+    assert "#3 Bob: bot offline" not in texts  # pending accounts are not expected online
+    assert tables.brake_pauses(audit, now) == {("order_block", "GBPUSD"): "4 losing trades in a row"}
+
+
+def test_lab_drift_exits_users_and_audit_frames():
+    from dashboard.demo import demo_activity, demo_drift, demo_lab, demo_users
+
+    lab = tables.lab_evidence_frame(demo_lab())
+    assert list(lab.columns) == tables.LAB_COLUMNS
+    row = lab[(lab["strategy"] == "Session breakout") & (lab["pair"] == "XAUUSD")].iloc[0]
+    assert (row["t"], row["p best-of-N"], row["folds +"], row["plateau"]) == ("+0.45", "1.00", "83%", "100%")
+    assert tables.lab_evidence_frame([{"strategy": "x", "symbol": "Y", "verdict": "holds up"}]).iloc[0]["t"] == "-"
+    reg = tables.regime_frame(demo_lab()[0]["oos_by_regime"])
+    assert list(reg["regime"]) == ["trend · up", "trend · range", "vol · mid"]
+    drift = tables.drift_frame(demo_drift())
+    assert list(drift["status"]) == ["significantly below", "too few trades", "no backtest"]
+    assert tables.exits_summary({"exit": {"rr": 2.0, "tp": "structure", "max_hold_minutes": 480},
+                                 "management": {"partial_tp_r": 1.0, "stale_after_bars": 8},
+                                 "vol_band": {"min_percentile": 10, "max_percentile": 90}}) == [
+        "next opposing level (else 2R)", "time exit after 8 h", "take 50% at 1R",
+        "close if under 0.3R after 8 bars", "volatility band p10-p90"]
+    assert tables.exits_summary({"rr": 1.5, "tp": "prev_day", "exit_utc": "16:00"}) == [
+        "previous day's extreme (else 1.5R)", "time exit 16:00"]
+    users = tables.users_frame(demo_users())
+    assert list(users["login"]) == ["", "locked", ""] and users.iloc[2]["invite"].startswith("pending until")
+    audit = tables.audit_frame(demo_activity(1))
+    assert set(audit["group"]) >= {"Logins & security", "Users", "Accounts"}
+    assert tables.audit_group("api:set_mode") == "Commands" and tables.audit_group("weird") == "Other"
+
+
+def test_market_watch_follows_the_daily_count_scope_and_flags_a_paused_pair():
+    from dashboard.demo import CAPS, ENABLED, demo_state
+
+    state = demo_state()
+    cards = {c["symbol"]: c for c in tables.market_watch(state, CAPS, ENABLED)}
+    assert cards["GBPUSD"]["day_text"] == "1/1 today" and cards["XAUUSD"]["paused"]
+    state["ai_limits"]["rule_trades_scope"] = "strategy_pair"
+    cards = {c["symbol"]: c for c in tables.market_watch(state, CAPS, ENABLED)}
+    assert cards["GBPUSD"]["day_text"] == "1 today · max 1 per strategy"
+    assert tables.fidelity_items({})[0][0] == "0 missed candle(s)"

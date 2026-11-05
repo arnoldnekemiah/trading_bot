@@ -66,15 +66,16 @@ class ClientsMixin:
         return self.repo.accounts(user_id=user.id, status="active")
 
     def link_chat(self, code: str, chat_id: int) -> str:
-        user = self.repo.user_by_link_code(code) if code.startswith("t_") else None
-        if not _usable(user) or user.link_expires_at is None or user.link_expires_at <= utcnow():
+        user = self.repo.user_by_telegram_code(code) if code.startswith("t_") else None
+        if (not _usable(user) or user.telegram_code_expires_at is None
+                or user.telegram_code_expires_at <= utcnow()):
             return "That code is invalid or has expired: get a new one on the dashboard's My account page."
         if chat_id == self.chat_id:
             return "This is the administrator's chat: link a client from their own Telegram."
         previous = self.repo.user_by_chat(chat_id)
         if previous is not None and previous.id != user.id:  # one user per chat
             self.repo.update_user(previous.id, telegram_chat_id=None)
-        self.repo.update_user(user.id, telegram_chat_id=chat_id, link_code=None, link_expires_at=None)
+        self.repo.update_user(user.id, telegram_chat_id=chat_id, telegram_code=None, telegram_code_expires_at=None)
         self.repo.audit(user.email, "telegram", "telegram_linked", {"chat_id": chat_id})
         return (f"✅ Linked to {user.email}. /status shows your accounts; trade ideas in Approve arrive here with "
                 f"Yes/No buttons.")

@@ -54,8 +54,11 @@ class UserRow(Base):
     status: Mapped[str] = mapped_column(sa.String(10), default="invited", index=True)  # invited | active | suspended
     access_until: Mapped[datetime | None]  # access ends at this time (None = no end date)
     telegram_chat_id: Mapped[int | None] = mapped_column(sa.BigInteger, unique=True)
-    link_code: Mapped[str | None] = mapped_column(sa.String(40), unique=True)  # one-time invite (i_) or Telegram (t_)
+    link_code: Mapped[str | None] = mapped_column(sa.String(40), unique=True)  # one-time invite link code (i_)
     link_expires_at: Mapped[datetime | None]  # the link_code is refused after this time
+    # one-time Telegram link code (t_, 30 min), apart from the invite so neither cancels the other (FR-51)
+    telegram_code: Mapped[str | None] = mapped_column(sa.String(40), unique=True)
+    telegram_code_expires_at: Mapped[datetime | None]
     last_login_at: Mapped[datetime | None]
 
 
