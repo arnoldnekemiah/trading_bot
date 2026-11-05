@@ -1,0 +1,437 @@
+{
+  "generated": "2026-11-05T13:10:03+00:00",
+  "data_end": "2026-10-16T20:57:00+00:00",
+  "holdout_start": "2025-10-16T20:57:00+00:00",
+  "report": "docs/research-report-trend.md",
+  "meets_criteria": false,
+  "criteria": {
+    "profit factor >= 1.3 (holdout, after costs)": false,
+    "max drawdown <= 15% (holdout)": false,
+    "Monte Carlo 95th pct drawdown <= 15%": false,
+    "every out-of-sample year profitable": false
+  },
+  "results": [
+    {
+      "strategy": "trend_pullback",
+      "symbol": "XAUUSD",
+      "verdict": "FAILED out of sample",
+      "oos_trades": 261,
+      "oos_win_rate": 0.326,
+      "oos_pf_r": 0.891,
+      "oos_avg_r": -0.073,
+      "oos_sum_r": -19.17,
+      "holdout_trades": 168,
+      "holdout_win_rate": 0.345,
+      "holdout_pf_r": 1.286,
+      "holdout_avg_r": 0.186,
+      "holdout_sum_r": 31.17,
+      "trades_per_week": 3.2,
+      "params": {
+        "buffer_atr": 0.3,
+        "ema_fast": 20,
+        "exit.rr": 3.0,
+        "pullback_bars": 2
+      },
+      "oos_t_stat": -0.85,
+      "oos_avg_r_p05": -0.206,
+      "oos_avg_r_p95": 0.069,
+      "oos_pf_r_p05": 0.711,
+      "oos_pf_r_p95": 1.11,
+      "oos_stressed_sum_r": -21.83,
+      "pick": "stability",
+      "pick_t_stat": 0.16,
+      "pick_p_best_of_n": 1.0,
+      "pick_oos": {
+        "trades": 266,
+        "win_rate": 0.289,
+        "pf_r": 1.023,
+        "avg_r": 0.017,
+        "sum_r": 4.42
+      },
+      "stability": {
+        "pick": "stability",
+        "folds_positive": 0.67,
+        "median_fold_avg_r": 0.108,
+        "oos_trades": 266,
+        "oos_sum_r": 4.41,
+        "neighbours": 5,
+        "plateau_share": 0.2,
+        "plateau": false,
+        "why": "no stable setting had a plateau of positive neighbours"
+      },
+      "insample_best_params": "{\"buffer_atr\": 0.1, \"ema_fast\": 34, \"exit.rr\": 3.0, \"pullback_bars\": 3}",
+      "insample_best_holdout": {
+        "trades": 140,
+        "win_rate": 0.329,
+        "pf_r": 1.142,
+        "avg_r": 0.092,
+        "sum_r": 12.9
+      },
+      "oos_by_regime": {
+        "trend": {
+          "up": {
+            "trades": 28,
+            "win_rate": 0.393,
+            "avg_r": 0.082,
+            "sum_r": 2.3
+          },
+          "down": {
+            "trades": 31,
+            "win_rate": 0.258,
+            "avg_r": -0.273,
+            "sum_r": -8.47
+          },
+          "range": {
+            "trades": 202,
+            "win_rate": 0.327,
+            "avg_r": -0.064,
+            "sum_r": -13.0
+          }
+        },
+        "vol": {
+          "low": {
+            "trades": 73,
+            "win_rate": 0.288,
+            "avg_r": -0.115,
+            "sum_r": -8.4
+          },
+          "mid": {
+            "trades": 107,
+            "win_rate": 0.327,
+            "avg_r": -0.038,
+            "sum_r": -4.07
+          },
+          "high": {
+            "trades": 81,
+            "win_rate": 0.358,
+            "avg_r": -0.083,
+            "sum_r": -6.7
+          }
+        }
+      },
+      "oos_news": {
+        "trades": 258,
+        "win_rate": 0.326,
+        "pf_r": 0.901,
+        "avg_r": -0.067,
+        "sum_r": -17.17
+      }
+    },
+    {
+      "strategy": "trend_pullback",
+      "symbol": "GBPUSD",
+      "verdict": "FAILED out of sample",
+      "oos_trades": 242,
+      "oos_win_rate": 0.302,
+      "oos_pf_r": 0.94,
+      "oos_avg_r": -0.042,
+      "oos_sum_r": -10.15,
+      "holdout_trades": 177,
+      "holdout_win_rate": 0.237,
+      "holdout_pf_r": 0.688,
+      "holdout_avg_r": -0.231,
+      "holdout_sum_r": -40.91,
+      "trades_per_week": 3.4,
+      "params": {
+        "buffer_atr": 0.3,
+        "ema_fast": 20,
+        "exit.rr": 3.0,
+        "pullback_bars": 3
+      },
+      "oos_t_stat": -0.41,
+      "oos_avg_r_p05": -0.205,
+      "oos_avg_r_p95": 0.136,
+      "oos_pf_r_p05": 0.719,
+      "oos_pf_r_p95": 1.206,
+      "oos_stressed_sum_r": -18.34,
+      "pick": "stability",
+      "pick_t_stat": -0.04,
+      "pick_p_best_of_n": 1.0,
+      "pick_oos": {
+        "trades": 267,
+        "win_rate": 0.311,
+        "pf_r": 0.994,
+        "avg_r": -0.004,
+        "sum_r": -1.07
+      },
+      "stability": {
+        "pick": "stability",
+        "folds_positive": 0.5,
+        "median_fold_avg_r": 0.019,
+        "oos_trades": 267,
+        "oos_sum_r": -1.07,
+        "neighbours": 5,
+        "plateau_share": 0.6,
+        "plateau": true
+      },
+      "insample_best_params": "{\"buffer_atr\": 0.3, \"ema_fast\": 34, \"exit.rr\": 3.0, \"pullback_bars\": 3}",
+      "insample_best_holdout": {
+        "trades": 155,
+        "win_rate": 0.219,
+        "pf_r": 0.624,
+        "avg_r": -0.288,
+        "sum_r": -44.58
+      },
+      "oos_by_regime": {
+        "trend": {
+          "up": {
+            "trades": 25,
+            "win_rate": 0.4,
+            "avg_r": 0.127,
+            "sum_r": 3.18
+          },
+          "down": {
+            "trades": 26,
+            "win_rate": 0.231,
+            "avg_r": -0.292,
+            "sum_r": -7.59
+          },
+          "range": {
+            "trades": 191,
+            "win_rate": 0.298,
+            "avg_r": -0.03,
+            "sum_r": -5.75
+          }
+        },
+        "vol": {
+          "low": {
+            "trades": 62,
+            "win_rate": 0.306,
+            "avg_r": 0.106,
+            "sum_r": 6.57
+          },
+          "mid": {
+            "trades": 105,
+            "win_rate": 0.257,
+            "avg_r": -0.102,
+            "sum_r": -10.67
+          },
+          "high": {
+            "trades": 75,
+            "win_rate": 0.36,
+            "avg_r": -0.081,
+            "sum_r": -6.05
+          }
+        }
+      },
+      "oos_news": {
+        "trades": 239,
+        "win_rate": 0.301,
+        "pf_r": 0.942,
+        "avg_r": -0.041,
+        "sum_r": -9.83
+      }
+    },
+    {
+      "strategy": "trend_pullback",
+      "symbol": "EURUSD",
+      "verdict": "FAILED out of sample",
+      "oos_trades": 250,
+      "oos_win_rate": 0.284,
+      "oos_pf_r": 0.838,
+      "oos_avg_r": -0.112,
+      "oos_sum_r": -28.04,
+      "holdout_trades": 166,
+      "holdout_win_rate": 0.265,
+      "holdout_pf_r": 0.901,
+      "holdout_avg_r": -0.072,
+      "holdout_sum_r": -11.9,
+      "trades_per_week": 3.2,
+      "params": {
+        "buffer_atr": 0.1,
+        "ema_fast": 20,
+        "exit.rr": 3.0,
+        "pullback_bars": 3
+      },
+      "oos_t_stat": -1.19,
+      "oos_avg_r_p05": -0.261,
+      "oos_avg_r_p95": 0.049,
+      "oos_pf_r_p05": 0.644,
+      "oos_pf_r_p95": 1.075,
+      "oos_stressed_sum_r": -36.4,
+      "pick": "stability",
+      "pick_t_stat": -0.65,
+      "pick_p_best_of_n": 1.0,
+      "pick_oos": {
+        "trades": 263,
+        "win_rate": 0.3,
+        "pf_r": 0.909,
+        "avg_r": -0.062,
+        "sum_r": -16.2
+      },
+      "stability": {
+        "pick": "stability",
+        "folds_positive": 0.5,
+        "median_fold_avg_r": -0.05,
+        "oos_trades": 263,
+        "oos_sum_r": -16.19,
+        "neighbours": 5,
+        "plateau_share": 0.0,
+        "plateau": false,
+        "why": "no stable setting had a plateau of positive neighbours"
+      },
+      "insample_best_params": "{\"buffer_atr\": 0.1, \"ema_fast\": 34, \"exit.rr\": 3.0, \"pullback_bars\": 2}",
+      "insample_best_holdout": {
+        "trades": 157,
+        "win_rate": 0.299,
+        "pf_r": 1.011,
+        "avg_r": 0.008,
+        "sum_r": 1.25
+      },
+      "oos_by_regime": {
+        "trend": {
+          "up": {
+            "trades": 21,
+            "win_rate": 0.238,
+            "avg_r": -0.356,
+            "sum_r": -7.49
+          },
+          "down": {
+            "trades": 29,
+            "win_rate": 0.345,
+            "avg_r": 0.009,
+            "sum_r": 0.26
+          },
+          "range": {
+            "trades": 200,
+            "win_rate": 0.28,
+            "avg_r": -0.104,
+            "sum_r": -20.81
+          }
+        },
+        "vol": {
+          "low": {
+            "trades": 68,
+            "win_rate": 0.309,
+            "avg_r": 0.217,
+            "sum_r": 14.77
+          },
+          "mid": {
+            "trades": 93,
+            "win_rate": 0.226,
+            "avg_r": -0.221,
+            "sum_r": -20.6
+          },
+          "high": {
+            "trades": 89,
+            "win_rate": 0.326,
+            "avg_r": -0.25,
+            "sum_r": -22.22
+          }
+        }
+      },
+      "oos_news": {
+        "trades": 245,
+        "win_rate": 0.282,
+        "pf_r": 0.846,
+        "avg_r": -0.107,
+        "sum_r": -26.2
+      }
+    },
+    {
+      "strategy": "trend_pullback",
+      "symbol": "USDJPY",
+      "verdict": "FAILED out of sample",
+      "oos_trades": 260,
+      "oos_win_rate": 0.3,
+      "oos_pf_r": 0.977,
+      "oos_avg_r": -0.016,
+      "oos_sum_r": -4.24,
+      "holdout_trades": 175,
+      "holdout_win_rate": 0.217,
+      "holdout_pf_r": 0.638,
+      "holdout_avg_r": -0.275,
+      "holdout_sum_r": -48.05,
+      "trades_per_week": 3.4,
+      "params": {
+        "buffer_atr": 0.3,
+        "ema_fast": 20,
+        "exit.rr": 3.0,
+        "pullback_bars": 2
+      },
+      "oos_t_stat": -0.16,
+      "oos_avg_r_p05": -0.18,
+      "oos_avg_r_p95": 0.147,
+      "oos_pf_r_p05": 0.756,
+      "oos_pf_r_p95": 1.226,
+      "oos_stressed_sum_r": -11.33,
+      "pick": "stability",
+      "pick_t_stat": 0.09,
+      "pick_p_best_of_n": 1.0,
+      "pick_oos": {
+        "trades": 262,
+        "win_rate": 0.309,
+        "pf_r": 1.013,
+        "avg_r": 0.009,
+        "sum_r": 2.45
+      },
+      "stability": {
+        "pick": "stability",
+        "folds_positive": 0.5,
+        "median_fold_avg_r": 0.038,
+        "oos_trades": 262,
+        "oos_sum_r": 2.45,
+        "neighbours": 5,
+        "plateau_share": 0.6,
+        "plateau": true
+      },
+      "insample_best_params": "{\"buffer_atr\": 0.3, \"ema_fast\": 20, \"exit.rr\": 3.0, \"pullback_bars\": 3}",
+      "insample_best_holdout": {
+        "trades": 170,
+        "win_rate": 0.247,
+        "pf_r": 0.692,
+        "avg_r": -0.223,
+        "sum_r": -37.91
+      },
+      "oos_by_regime": {
+        "trend": {
+          "up": {
+            "trades": 34,
+            "win_rate": 0.206,
+            "avg_r": -0.42,
+            "sum_r": -14.28
+          },
+          "down": {
+            "trades": 32,
+            "win_rate": 0.344,
+            "avg_r": 0.079,
+            "sum_r": 2.53
+          },
+          "range": {
+            "trades": 194,
+            "win_rate": 0.309,
+            "avg_r": 0.039,
+            "sum_r": 7.51
+          }
+        },
+        "vol": {
+          "low": {
+            "trades": 61,
+            "win_rate": 0.23,
+            "avg_r": -0.151,
+            "sum_r": -9.21
+          },
+          "mid": {
+            "trades": 137,
+            "win_rate": 0.336,
+            "avg_r": 0.114,
+            "sum_r": 15.6
+          },
+          "high": {
+            "trades": 62,
+            "win_rate": 0.29,
+            "avg_r": -0.171,
+            "sum_r": -10.62
+          }
+        }
+      },
+      "oos_news": {
+        "trades": 258,
+        "win_rate": 0.298,
+        "pf_r": 0.98,
+        "avg_r": -0.014,
+        "sum_r": -3.66
+      }
+    }
+  ]
+}

@@ -195,7 +195,10 @@ def trading_window(strategy: str, params) -> tuple[str, str, str | None]:
         return params.window_start_utc, f"{end // 60:02d}:{end % 60:02d}", None
     if strategy == "session_breakout":
         return params.range_end_utc, params.entry_end_utc, getattr(params, "tz", None)
-    return params.session.start_utc, params.session.end_utc, getattr(params.session, "tz", None)
+    session = getattr(params, "session", None)
+    if session is None:  # an engine that trades every bar the market produces (trend_pullback): the whole day
+        return "00:00", "23:59", None
+    return session.start_utc, session.end_utc, getattr(session, "tz", None)
 
 
 def spread_cap(m1: pd.DataFrame, start: str, end: str, tz: str | None = None) -> float | None:

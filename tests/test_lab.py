@@ -85,6 +85,9 @@ def test_trading_window_per_engine():
     assert trading_window("quiet_range", qr.params_for("EURUSD")) == ("23:30", "00:30", None)
     sb = final_config("session_breakout", "XAUUSD", {"entry_end_utc": "09:00"}, "21:00", config_dir=FIXTURE_CONFIG)
     assert trading_window("session_breakout", sb.params_for("XAUUSD")) == ("07:00", "09:00", None)
+    tp = final_config("trend_pullback", "XAUUSD", {"exit.rr": 2.0}, "21:00", config_dir=FIXTURE_CONFIG)
+    assert trading_window("trend_pullback", tp.params_for("XAUUSD")) == ("00:00", "23:59", None)  # no session
+    assert tp.params_for("XAUUSD").exit.rollover_utc == "21:00" and tp.timeframe == "H1"
 
 
 def _m1_with_night_spread(start="2026-07-13", days=3) -> pd.DataFrame:

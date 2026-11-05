@@ -93,6 +93,21 @@ def run_all(settings: dict[tuple, dict], workers: int, data_end: str | None) -> 
     return out
 
 
+def load_results(settings: dict[tuple, dict]) -> dict[tuple, pd.DataFrame]:
+    """{(setting key, variant): trades} from the study's cached exit_results.parquet (settings without trades in a
+    variant come back empty)."""
+    cached = pd.read_parquet(REPORTS / "exit_results.parquet")
+    out: dict[tuple, pd.DataFrame] = {}
+    for key, s in settings.items():
+        for name in VARIANTS:
+            if variant_params(name, s["strategy"]) is None:
+                continue
+            mask = ((cached["setting"] == f"{key[0]} {key[1]}") & (cached["params"] == key[2])
+                    & (cached["variant"] == name))
+            out[(key, name)] = cached[mask].drop(columns=["setting", "params", "variant"]).reset_index(drop=True)
+    return out
+
+
 def choose(results: dict[tuple, pd.DataFrame], settings: dict[tuple, dict]) -> tuple[dict[str, str], list[dict]]:
     """Per strategy, the passing variant with the largest R gain against today's exits, else "none"."""
     rows, chosen = [], {}
@@ -105,7 +120,7 @@ def choose(results: dict[tuple, pd.DataFrame], settings: dict[tuple, dict]) -> t
             if any((k, name) not in results for k in keys):
                 continue
             d = decide({k: results[(k, "none")] for k in keys}, {k: results[(k, name)] for k in keys}, keys)
-            rows.append({"strategy": strat, "variant": name, **d})
+            rows.append({"strategy": strat, "exit": name, **d})  # d["variant"] holds the variant's statistics
             if d["passed"] and d["delta_r"] > best_gain:
                 best, best_gain = name, d["delta_r"]
         chosen[strat] = best
@@ -113,7 +128,7 @@ def choose(results: dict[tuple, pd.DataFrame], settings: dict[tuple, dict]) -> t
 
 
 def _fmt(r: dict) -> dict:
-    return {"strategy": r["strategy"], "variant": r["variant"],
+    return {"strategy": r["strategy"], "variant": r["exit"],
             "sum R": f"{r['base']['sum_r']:+.1f} -> {r['variant']['sum_r']:+.1f}",
             "PF": f"{r['base']['pf_r']} -> {r['variant']['pf_r']}",
             "max DD R": f"{r['base']['max_dd_r']} -> {r['variant']['max_dd_r']}", "improved": f"{r['share']:.0%}",
@@ -154,10 +169,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) // 2 - 1))
     ap.add_argument("--write", action="store_true", help="rewrite config/profiles with the adopted exits")
+    ap.add_argument("--from-results", action="store_true",
+                    help="rebuild the report from research/reports/exit_results.parquet without backtesting")
     args = ap.parse_args()
     meta = json.loads((REPORTS / "lab_results.meta.json").read_text())
     settings = load_settings([p for p in (PROFILES / "active.yaml", PROFILES / "patient.yaml") if p.exists()])
-    results = run_all(settings, args.workers, meta.get("data_end"))
+    results = load_results(settings) if args.from_results else run_all(settings, args.workers, meta.get("data_end"))
     pd.DataFrame([{"strategy": k[0][0], "symbol": k[0][1], "params": k[0][2], "variant": k[1], **stats(df)}
                   for k, df in results.items()]).to_csv(REPORTS / "exit_summary.csv", index=False)
     frames = [df.assign(setting=f"{k[0][0]} {k[0][1]}", params=k[0][2], variant=k[1])
