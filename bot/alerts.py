@@ -195,6 +195,10 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         if word == "ai":
             await update.effective_message.reply_text(await self.ai_command(text, update.effective_user))
             return
+        if word == "scalp":
+            answer, buttons = await self.scalp_command(text)
+            await self.send(context.application, answer, buttons=buttons, key=f"scalp:{time.time()}")
+            return
         if word == "status":
             state = await asyncio.to_thread(self.bus.read_state)
             age = await asyncio.to_thread(self.bus.heartbeat_age)
@@ -268,6 +272,12 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
                     await q.edit_message_caption(f"{q.message.caption}\n\n{result}"[:1024])
                 else:
                     await q.edit_message_text(f"{q.message.text}\n\n{result}"[:TELEGRAM_TEXT_LIMIT])
+            return
+        if kind in ("sc", "sx"):  # Confirm/Cancel a scalping switch (FR-43/52): sc:strategy:SYMBOL:1|0
+            result = await self.scalp_confirm(sid, q.from_user) if kind == "sc" else "Cancelled: nothing changed."
+            await q.answer(result[:190])
+            with contextlib.suppress(Exception):
+                await q.edit_message_text(f"{q.message.text}\n\n{result}"[:TELEGRAM_TEXT_LIMIT])
             return
         if kind == "rs" and sid:  # resume the owner's last choice after a restart: rs:<mode|ai>:<boot time>
             cmd, why = resume_command(sid, f"telegram:{q.from_user.username or q.from_user.id}", time.time())
@@ -367,6 +377,41 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         await self.send(app, parts[-1], buttons=buttons[:2] or None, key=f"analysis:{symbol}:{time.time()}")
 
     # background tasks ------------------------------------------------------------
+
+    async def scalp_command(self, text: str) -> tuple[str, list[tuple[str, str]] | None]:
+        """/scalp: every option's state and lab verdict; /scalp gold|btc fade|btc breakout on|off: what the switch
+        will do, with Confirm/Cancel buttons (the change is saved only from the button)."""
+        from bot import scalping
+
+        targets, enabled, err = scalping.parse_request(text)
+        if err:
+            return err, None
+        rows = await asyncio.to_thread(scalping.status, self.repo, self.bus, self.settings.config_dir)
+        if enabled is None:
+            return scalping.format_status(rows), None
+        wanted = {(o["strategy"], o["symbol"]) for o in targets}
+        rows = [r for r in rows if (r["strategy"], r["symbol"]) in wanted]
+        buttons = [(f"Confirm: {r['key']} {'on' if enabled else 'off'}",
+                    f"sc:{r['strategy']}:{r['symbol']}:{int(enabled)}") for r in rows] + [("Cancel", "sx:0")]
+        return scalping.confirm_text(rows, enabled), buttons
+
+    async def scalp_confirm(self, sid: str, user) -> str:
+        """The Confirm button: save the new config version, then ask the bot to reload it."""
+        from bot import scalping
+        from bot.strategy_admin import ConfigChangeRefused
+
+        strategy, symbol, flag = (sid.split(":") + ["", ""])[:3]
+        actor = f"telegram:{user.username or user.id}" if user else "telegram"
+        try:
+            version, note = await asyncio.to_thread(scalping.set_scalping, self.repo, strategy, symbol, flag == "1",
+                                                    config_dir=self.settings.config_dir, actor=actor,
+                                                    source="telegram")
+        except (ValueError, ConfigChangeRefused) as e:
+            return f"❌ Not changed: {e}"
+        saved = (f"✅ {strategy} v{version} saved: {symbol} {'on' if flag == '1' else 'off'}"
+                 + (f" ({note})." if note else "."))
+        reload = Command(CommandType.RELOAD_CONFIG, {}, actor=actor, source="telegram")
+        return saved + " " + await self._command(reload, follow_up=False)
 
     async def ai_command(self, text: str, user) -> str:
         """/ai on|off: switch the AI scanner in the bot (demo or live account); /ai: status."""

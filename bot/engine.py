@@ -52,7 +52,7 @@ from bot.engine_analysis import AnalysisMixin
 from bot.feed import SignalFeed
 from bot.fills import profit_r, stale
 from bot.indicators import atr, vol_ratio
-from bot.instruments import NO_CRYPTO, ai_pairs, client_symbols, is_crypto, without_crypto
+from bot.instruments import NO_CRYPTO, ai_pairs, client_symbols, crypto_refused, is_crypto, without_crypto
 from bot.market import CandleTracker, closed_bars
 from bot.modes import ModeController
 from bot.mt5_client import MT5Client
@@ -185,9 +185,9 @@ class Engine(AnalysisMixin, AiMixin):
         self.risk_cfg = self._account_risk(validate_config("risk", risk))  # type: ignore[arg-type]
         for name in self.strategies:
             _, data = self.repo.seed_config(name, load_strategy_config(name, self.settings.config_dir).model_dump())
-            if crypto := [s for s in data.get("symbols") or [] if is_crypto(s)]:
+            if crypto := [s for s in data.get("symbols") or [] if crypto_refused(s, name)]:
                 logger.info("{}: {} left out: {}", name, ", ".join(crypto), NO_CRYPTO)
-            self.strat_cfgs[name] = validate_config(name, without_crypto(data))  # type: ignore[assignment]
+            self.strat_cfgs[name] = validate_config(name, without_crypto(data, name))  # type: ignore[assignment]
         self.reconciler.magics = {c.magic for c in self.strat_cfgs.values()} | {MANUAL_MAGIC, AI_MAGIC}
         self.reconciler.risk_version = self.risk_cfg.version
         self.apply_client_limits()
@@ -504,11 +504,11 @@ class Engine(AnalysisMixin, AiMixin):
             self.apply_client_limits()
         self._settings_key = key
 
-    def not_offered(self, symbol: str, ai: bool = False) -> str | None:
-        """Why this account may not trade `symbol` (crypto on any account; a client account outside its
-        instruments), else None."""
-        if is_crypto(symbol):
-            return f"{symbol}: {NO_CRYPTO}"
+    def not_offered(self, symbol: str, ai: bool = False, strategy: str | None = None) -> str | None:
+        """Why this account may not trade `symbol` (crypto on any account, apart from a scalping strategy on
+        BTCUSD, FR-52; a client account outside its instruments, which never hold crypto), else None."""
+        if why := crypto_refused(symbol, strategy):
+            return why
         if self.offered is not None and symbol not in self.offered:
             return f"{symbol} is not offered to this account (the administrator's client instruments)"
         if ai and self.ai_symbols is not None and symbol not in self.ai_symbols:
@@ -806,7 +806,7 @@ class Engine(AnalysisMixin, AiMixin):
                 logger.info("published signal {} {} {} skipped: switched off for this account", sig.published_id,
                             sig.strategy, sig.symbol)
                 continue
-            why = self.not_offered(sig.symbol)
+            why = self.not_offered(sig.symbol, strategy=sig.strategy)
             if why:
                 logger.info("published signal {} {} {} skipped: {}", sig.published_id, sig.strategy, sig.symbol, why)
                 continue
@@ -935,7 +935,7 @@ class Engine(AnalysisMixin, AiMixin):
             papered = self.repo.count_trades_by_strategy(self.day_start(now), ("paper",))
             n_today, used_by = daily_count(papered, signal, self.risk_cfg)
             guard = entry_guards(signal, spec, tick, self.risk_cfg, now, self.news, n_today, strict=False,
-                                 used_by=used_by)
+                                 used_by=used_by, rollover_utc=self.rollover_utc())
             if guard:
                 logger.info("signal {} {} {} {} not papered: {}", signal.id, signal.strategy, signal.symbol,
                             signal.side.value, guard)
@@ -954,7 +954,8 @@ class Engine(AnalysisMixin, AiMixin):
             self._signal_blocked(signal, event, why)
             return
         decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
-                               self._loss_per_lot(live), atr_ratio=self._vol_ratio(signal, cfg, bars))
+                               self._loss_per_lot(live), atr_ratio=self._vol_ratio(signal, cfg, bars),
+                               rollover_utc=self.rollover_utc())
         if decision.verdict is Verdict.FORCE_OFF:
             self._signal_blocked(signal, event, decision.reason)
             self.modes.force_off(decision.reason)
@@ -1082,7 +1083,7 @@ class Engine(AnalysisMixin, AiMixin):
             self._signal_blocked(signal, event, why)
             return False, f"{head}: not sent ({why})"
         decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now, signal.symbol), now,
-                               self.news, self._loss_per_lot(live))
+                               self.news, self._loss_per_lot(live), rollover_utc=self.rollover_utc())
         if not decision.allowed:
             self._charts.pop(signal.id, None)
             self._signal_blocked(signal, event, decision.reason)
@@ -1104,7 +1105,7 @@ class Engine(AnalysisMixin, AiMixin):
         if not self.modes.places_orders:
             self.repo.set_signal_status(signal.id, "blocked", f"mode is {self.modes.mode.value}")
             return False
-        if is_crypto(signal.symbol):  # the last stop before MT5, whatever a config or command asked
+        if crypto_refused(signal.symbol, signal.strategy):  # the last stop before MT5, whatever asked (FR-42/52)
             self.repo.set_signal_status(signal.id, "blocked", NO_CRYPTO)
             return False
         if signal.strategy == AI_STRATEGY and not ai_trading():  # FR-44: the last stop for an AI idea
@@ -1340,7 +1341,7 @@ class Engine(AnalysisMixin, AiMixin):
         if row is None:
             return False, "unknown signal"
         why = AI_RETIRED if row.strategy == AI_STRATEGY and not ai_trading() else \
-            self.not_offered(row.symbol, ai=row.strategy == AI_STRATEGY)
+            self.not_offered(row.symbol, ai=row.strategy == AI_STRATEGY, strategy=row.strategy)
         if why:
             self.repo.set_signal_status(signal_id, "rejected", why)
             return False, why + "; not sent"
@@ -1360,7 +1361,7 @@ class Engine(AnalysisMixin, AiMixin):
             self.repo.set_signal_status(signal_id, "rejected", why)
             return False, why + "; not sent"
         decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
-                               self._loss_per_lot(live))
+                               self._loss_per_lot(live), rollover_utc=self.rollover_utc())
         if not decision.allowed:
             self.repo.set_signal_status(signal_id, "blocked", decision.reason)
             if decision.verdict is Verdict.FORCE_OFF:

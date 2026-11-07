@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
-from bot.instruments import is_crypto
+from bot.instruments import crypto_refused
 from dashboard import fmt
 from dashboard.charts import SYMBOL_ORDER
 
@@ -69,12 +69,14 @@ def status_counts(rows: list[dict]) -> dict[str, int]:
 
 def symbol_choices(configs: list[dict]) -> list[str]:
     """The fixed symbol order plus every symbol some strategy config lists (e.g. XAUUSD), each once; never crypto
-    (the bot does not trade it)."""
+    (the bot does not trade it), apart from BTCUSD when a scalping strategy has it (FR-52)."""
     extra = set()
     for cfg in configs:
-        for s in ((cfg or {}).get("data") or {}).get("symbols") or []:
-            extra.add(str(s))
-    return [s for s in [*SYMBOL_ORDER, *sorted(extra - set(SYMBOL_ORDER))] if not is_crypto(s)]
+        data = (cfg or {}).get("data") or {}
+        for s in data.get("symbols") or []:
+            if not crypto_refused(s, data.get("name")):
+                extra.add(str(s))
+    return [s for s in [*SYMBOL_ORDER, *sorted(extra - set(SYMBOL_ORDER))] if not crypto_refused(s) or s in extra]
 
 
 # --------------------------------------------------------------------------- Neketrader pages (display frames)
@@ -82,7 +84,8 @@ def symbol_choices(configs: list[dict]) -> list[str]:
 STRATEGY_LABEL = {"ai_chart": "🤖 AI chart", "manual": "✋ Manual test", "order_block": "Order blocks",
                   "supply_demand": "Supply & demand", "session_breakout": "Session breakout",
                   "volume_profile": "Volume profile", "quiet_range": "Quiet range",
-                  "scalp_reversion": "⚡ Scalping (Gold)", "trend_pullback": "Trend pullback (H1)"}
+                  "scalp_reversion": "⚡ Scalp: band fade", "trend_pullback": "Trend pullback (H1)",
+                  "scalp_breakout": "⚡ Scalp: US-open breakout"}
 SIDE_LABEL = {"buy": "▲ Buy", "sell": "▼ Sell"}
 
 
@@ -191,9 +194,9 @@ VERDICT_TONE = {"holds up": "green", "weak evidence": "orange", "not better than
 
 
 def scalping_card(status: dict) -> dict:
-    """The Strategies page's "Scalping on Gold" card from GET /scalping: badges, the rule in plain words, today's
-    count and the lab's result (FR-43)."""
-    p, lab = status.get("params") or {}, status.get("lab")
+    """A Strategies page scalping card from one GET /scalping option: badges, the rule in plain words, today's
+    count, the lab's result and the BTC note (FR-43, FR-52)."""
+    p, lab, sym = status.get("params") or {}, status.get("lab"), status.get("symbol", "XAUUSD")
     on, switch = bool(status.get("enabled")), status.get("switch", True)
     badges = [("Scalping ON" if on else "Scalping off", "green" if on else "gray", ":material/bolt:")]
     if on and not switch:
@@ -203,15 +206,30 @@ def scalping_card(status: dict) -> dict:
         badges.append((f"lab: {verdict}", VERDICT_TONE.get(verdict, "gray"), ":material/science:"))
     else:
         badges.append(("lab not run", "gray", ":material/science:"))
-    rr = p.get("rr", 1)
-    target = "the middle band" if p.get("tp") == "mid" else f"{rr:g}R (the stop distance x {rr:g})"
-    wait = "waits for the next candle to close back inside the band" if p.get("confirm") == "reentry" else \
-        "enters on the close outside the band"
-    trend = ", only with the 200-EMA trend" if p.get("trend_filter") == "ema" else ""
-    rule = (f"Fades a {status.get('timeframe', 'M5')} Bollinger-band extreme ({p.get('bb_period', 20)}, "
-            f"{p.get('bb_std', 2):g} sd) on {status.get('symbol', 'XAUUSD')}: {wait}{trend}. Target {target}; "
-            f"closes after {p.get('max_hold_minutes', 90)} minutes at most; no entry while the spread is over "
-            f"{p.get('max_spread_stop_frac', 0.25):.0%} of the stop. Hours: {p.get('session', '-')}.")
+    if status.get("crypto"):
+        badges.append(("crypto exception · 24/7", "orange", ":material/currency_bitcoin:"))
+    tf = status.get("timeframe", "M5")
+    spread = f"no entry while the spread is over {p.get('max_spread_stop_frac', 0.25):.0%} of the stop"
+    if status.get("strategy") == "scalp_breakout":
+        stop = {"range_mid": "the middle of the range", "range_opposite": "the other side of the range"}.get(
+            p.get("sl"), "an ATR multiple")
+        narrow = f"; skips a range narrower than {p['min_range_atr']:g} ATR" if p.get("min_range_atr") else ""
+        rule = (f"Buys or sells the first {tf} close beyond the US-open range ({p.get('range', '13:30-14:00 UTC')}) "
+                f"on {sym}, entries until {p.get('entry_end', '17:00')}{narrow}. Stop at {stop}; target "
+                f"{p.get('rr', 1.5):g}R; closes at {p.get('exit', '20:00')} UTC or after {p.get('max_hold_minutes')} "
+                f"minutes; {spread}.")
+        engine = "The US-open breakout"
+    else:
+        rr = p.get("rr", 1)
+        target = "the middle band" if p.get("tp") == "mid" else f"{rr:g}R (the stop distance x {rr:g})"
+        wait = "waits for the next candle to close back inside the band" if p.get("confirm") == "reentry" else \
+            "enters on the close outside the band"
+        trend = ", only with the 200-EMA trend" if p.get("trend_filter") == "ema" else ""
+        rule = (f"Fades a {tf} Bollinger-band extreme ({p.get('bb_period', 20)}, "
+                f"{p.get('bb_std', 2):g} sd) on {sym}: {wait}{trend}. Target {target}; "
+                f"closes after {p.get('max_hold_minutes', 90)} minutes at most; {spread}. "
+                f"Hours: {p.get('session', '-')}.")
+        engine = "The band fade"
     lab_line = None
     if lab:
         lab_line = (f"Lab ({str(lab.get('data_end') or '')[:10]}): walk-forward {lab.get('oos_trades', 0)} trades, "
@@ -220,8 +238,11 @@ def scalping_card(status: dict) -> dict:
                     f"({lab.get('trades_per_week', 0):g} a week), {lab.get('holdout_sum_r', 0):+g}R. "
                     f"Report: {lab.get('report', '-')}.")
     d = status.get("decision") or {}
-    return {"badges": badges, "rule": rule, "lab": lab_line, "on": on,
-            "today": f"{status.get('today', 0)}/{status.get('per_day', 1)} scalps on {status.get('symbol')} today",
+    crypto_note = (" BTCUSD is the one crypto exception to the no-crypto rule (FR-52): it trades any hour, weekends "
+                   "included, on your account only; long positions pay swap every night; the spread is about $20, "
+                   "so stops stay wide.") if status.get("crypto") else None
+    return {"badges": badges, "rule": rule, "lab": lab_line, "on": on, "engine": engine, "crypto_note": crypto_note,
+            "today": f"{status.get('today', 0)}/{status.get('per_day', 1)} scalps on {sym} today",
             "decision": (f"{fmt.local(d.get('candle_utc'), False)}: {d.get('reason')}" if d else None)}
 
 

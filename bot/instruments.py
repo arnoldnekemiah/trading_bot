@@ -6,8 +6,11 @@ The administrator keeps one list of the pairs client accounts may trade: a versi
 client account, rule signal or AI idea, must be on it. Within it each client picks the pairs their AI scanner may
 trade (`accounts.ai_symbols`; None = all offered). The administrator's own account (1) is not limited by it.
 
-The bot does not trade crypto (the owner's decision, 2026-11-01): crypto pairs are left out of every list of pairs
-(watchlist, strategy configs, client instruments, AI pairs) and refused before any order, on every account.
+The bot does not trade crypto (the owner's decision, 2026-11-01, FR-42): crypto pairs are left out of every list
+of pairs (watchlist, strategy configs, client instruments, AI pairs) and refused before any order, on every account.
+One exception (the owner's decision, 2026-11-07, FR-52): a scalping strategy may trade BTCUSD, on the owner's
+account only, once the owner switches it on (Strategies page or Telegram /scalp). `crypto_refused` is the one
+place that knows; the lists clients and the watchlist are built from (`normalise`) still never hold crypto.
 """
 
 from __future__ import annotations
@@ -15,12 +18,29 @@ from __future__ import annotations
 CLIENT_INSTRUMENTS = "client_instruments"  # config name; not a strategy, so never in bot.config.CONFIG_MODELS
 CRYPTO_CODES = frozenset({"BTC", "ETH", "LTC", "XRP", "BCH", "SOL", "ADA", "DOGE", "DOT", "BNB"})
 NO_CRYPTO = "the bot does not trade crypto"
+# FR-52: the scalping strategies (their own daily count, bot.risk.trade_group) and the one crypto pair they may trade
+SCALP_STRATEGIES = frozenset({"scalp_reversion", "scalp_breakout"})
+CRYPTO_SCALP = frozenset({"BTCUSD"})
 
 
 def is_crypto(symbol) -> bool:
     """BTCUSD, ETHUSD, LTCUSD, XRPUSD, ...: a pair whose base is a crypto coin."""
     sym = str(symbol or "").upper().replace("/", "").strip()
     return any(sym.startswith(c) for c in CRYPTO_CODES)
+
+
+def crypto_allowed(symbol, strategy) -> bool:
+    """FR-52: the one crypto exception: a scalping strategy on BTCUSD."""
+    sym = str(symbol or "").upper().replace("/", "").strip()
+    return strategy in SCALP_STRATEGIES and sym in CRYPTO_SCALP
+
+
+def crypto_refused(symbol, strategy=None) -> str | None:
+    """Why `strategy` may not trade `symbol` (crypto, apart from the FR-52 exception), else None. Without a
+    strategy every crypto pair is refused (manual trades, setups, the assistant, client lists)."""
+    if is_crypto(symbol) and not crypto_allowed(symbol, strategy):
+        return f"{str(symbol).upper().replace('/', '')}: {NO_CRYPTO}"
+    return None
 
 
 def normalise(symbols) -> list[str]:
@@ -33,13 +53,15 @@ def normalise(symbols) -> list[str]:
     return out
 
 
-def without_crypto(data: dict) -> dict:
-    """A strategy config's data without its crypto pairs (symbols and their overrides)."""
+def without_crypto(data: dict, strategy: str | None = None) -> dict:
+    """A strategy config's data without its crypto pairs (symbols and their overrides); `strategy` (the config's
+    name) keeps the pairs the FR-52 exception allows it."""
     syms, over = data.get("symbols") or [], data.get("overrides") or {}
-    if not any(is_crypto(s) for s in [*syms, *over]):
+    drop = [s for s in [*syms, *over] if crypto_refused(s, strategy)]
+    if not drop:
         return data
-    return {**data, "symbols": [s for s in syms if not is_crypto(s)],
-            "overrides": {s: v for s, v in over.items() if not is_crypto(s)}}
+    return {**data, "symbols": [s for s in syms if not crypto_refused(s, strategy)],
+            "overrides": {s: v for s, v in over.items() if not crypto_refused(s, strategy)}}
 
 
 def client_symbols(repo) -> list[str]:

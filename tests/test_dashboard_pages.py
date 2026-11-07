@@ -174,16 +174,25 @@ def test_edit_in_the_config_editor_opens_that_config():
 
 
 def test_scalping_button_asks_to_confirm_and_posts_once():
-    """FR-43: the administrator's On/Off button posts only after Confirm, and a rerun never sends it again."""
+    """FR-43 / FR-52: one card per scalping option; the administrator's On/Off button posts only after Confirm,
+    with its strategy and pair, and a rerun never sends it again."""
     at = _run("strategy_views.strategies")
-    assert at.button(key="scalp_switch").label == "Turn scalping off"  # on in the demo
+    gold, fade, brk = "scalp_reversion_XAUUSD", "scalp_reversion_BTCUSD", "scalp_breakout_BTCUSD"
+    assert at.button(key=f"scalp_switch_{gold}").label == "Turn scalping off"  # on in the demo
+    assert at.button(key=f"scalp_switch_{fade}").label == "Turn scalping on"
+    assert at.button(key=f"scalp_switch_{brk}").label == "Turn scalping on"
     assert any("lab: FAILED the holdout" in m.value for m in at.markdown)
-    at.button(key="scalp_switch").click().run()
+    assert any("crypto exception" in m.value for m in at.markdown)
+    at.button(key=f"scalp_switch_{gold}").click().run()
     assert not _posted(at, "/scalping")  # Confirm first
-    at.button(key="scalp_confirm_yes").click().run()
-    assert _posted(at, "/scalping") == [{"enabled": False}]
+    at.button(key=f"scalp_confirm_yes_{gold}").click().run()
+    assert _posted(at, "/scalping") == [{"strategy": "scalp_reversion", "symbol": "XAUUSD", "enabled": False}]
     at.run()
     assert len(_posted(at, "/scalping")) == 1
+    at.button(key=f"scalp_switch_{brk}").click().run()
+    assert any("weekends" in w.value for w in at.warning)  # the BTC warning before Confirm
+    at.button(key=f"scalp_confirm_no_{brk}").click().run()
+    assert len(_posted(at, "/scalping")) == 1  # Cancel sends nothing
     assert "strategy_views.strategies" not in CLIENT_PAGES
 
 

@@ -111,7 +111,8 @@ def _frequency(new: dict, v: int) -> None:
                                                  format_func=SCOPES.get, key=f"rk_scope_{v}")
     new["scalp_trades_per_symbol_per_day"] = _int(c[2], "Scalping: trades per pair per day",
                                                   new.get("scalp_trades_per_symbol_per_day"), f"rk_spd_{v}",
-                                                  "Scalping on Gold's own count (switched on on Strategies).", hi=50)
+                                                  "The scalping strategies' own count per pair (Gold, BTCUSD; "
+                                                  "switched on on Strategies).", hi=50)
 
 
 def _brakes(new: dict, v: int) -> None:

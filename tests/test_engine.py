@@ -1139,6 +1139,29 @@ def test_the_bot_never_trades_crypto(env):
     assert not env.broker.positions()
 
 
+def test_scalping_on_btcusd_passes_the_crypto_stops_on_the_owners_account_only(env):
+    """FR-52: a scalp_reversion signal on BTCUSD is offered to the owner's bot and reaches the broker; the same
+    pair on any other strategy, ETHUSD on the scalper, and a client account (its instruments never hold crypto) are
+    still refused."""
+    from bot.instruments import NO_CRYPTO
+
+    env.complete_risk()
+    env.engine.handle_command(cmd("set_mode", mode="auto"))
+    eng = env.engine
+    assert eng.not_offered("BTCUSD", strategy="scalp_reversion") is None
+    assert eng.not_offered("BTCUSD", strategy="scalp_breakout") is None
+    assert eng.not_offered("BTCUSD", strategy="quiet_range") == f"BTCUSD: {NO_CRYPTO}"
+    assert eng.not_offered("ETHUSD", strategy="scalp_reversion") == f"ETHUSD: {NO_CRYPTO}"
+    t = env.client.tick("BTCUSD")
+    sig = Signal("scalp_reversion", "BTCUSD", Side.BUY, t.ask, round(t.ask - 500, 2), round(t.ask + 500, 2), "scalp",
+                 t.time, t.time + timedelta(minutes=90), 1)
+    env.repo.add_signal(sig, "auto", "new")
+    assert eng.execute(sig, 0.01, 1, "owner") is True
+    assert [p.symbol.rstrip("m") for p in env.broker.positions()] == ["BTCUSD"]  # the broker's BTCUSDm
+    eng.offered = {"XAUUSD", "EURUSD"}  # a client account: BTCUSD is never on the administrator's list
+    assert "not offered" in eng.not_offered("BTCUSD", strategy="scalp_reversion")
+
+
 def test_crypto_pairs_of_a_strategy_config_are_left_out_at_load(env):
     """The fixture's quiet_range lists BTCUSD (with overrides): the bot neither checks nor quotes it."""
     cfg = env.engine.strat_cfgs["quiet_range"]

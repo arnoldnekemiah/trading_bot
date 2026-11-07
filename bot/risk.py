@@ -16,8 +16,7 @@ from typing import Protocol
 from bot.analysis import AI_STRATEGY
 from bot.config import AdaptiveRisk, RiskConfig, WeekendGuard, parse_hhmm
 from bot.domain import Signal, SymbolSpec, Tick
-
-SCALP_STRATEGIES = frozenset({"scalp_reversion"})  # their trades have their own daily count (FR-43)
+from bot.instruments import SCALP_STRATEGIES  # their trades have their own daily count (FR-43, FR-52)
 
 
 def trade_group(strategy: str) -> str:
@@ -304,7 +303,9 @@ def max_drift_price(signal: Signal, spec: SymbolSpec, cfg: RiskConfig) -> float:
 
 def entry_guards(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, now: datetime,
                  news: NewsCalendar | None, trades_today: int, *, strict: bool,
-                 used_by: list[str] | None = None) -> str | None:
+                 used_by: list[str] | None = None, rollover_utc: str | None = None) -> str | None:
+    """`rollover_utc`: the rollover in force (the engine resolves "auto" from the broker clock, FR-46); without it a
+    fixed config value is used and with "auto" the crypto rollover guard is skipped (it cannot know the time)."""
     if signal.expires_at is not None and now >= signal.expires_at:
         return "window already closed"
     cap = cfg.max_trades_per_day(trade_group(signal.strategy))
@@ -321,8 +322,9 @@ def entry_guards(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, 
         return f"spread {spr:g} pts > max {max_spread:g}"
     if not spec.is_crypto and weekend_blocked(now, cfg.weekend):
         return "forex weekend rule"
-    if (spec.is_crypto and cfg.crypto_block_over_rollover and signal.expires_at is not None
-            and crosses_rollover(now, signal.expires_at, cfg.rollover_utc)):
+    roll = rollover_utc or (None if cfg.rollover_is_auto else cfg.rollover_utc)
+    if (spec.is_crypto and cfg.crypto_block_over_rollover and signal.expires_at is not None and roll
+            and crosses_rollover(now, signal.expires_at, roll)):
         return "crypto trade would be held over rollover (swap)"
     if news is not None and cfg.news.enabled:
         reason = news.blackout(signal.symbol, now, cfg.news.minutes_before, cfg.news.minutes_after, cfg.news.impact)
@@ -353,7 +355,7 @@ def exposure_block(symbol: str, side: str, open_positions: list[tuple[str, str]]
 
 def check_entry(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, state: AccountState, now: datetime,
                 news: NewsCalendar | None = None, loss_per_lot: float | None = None,
-                atr_ratio: float | None = None) -> RiskDecision:
+                atr_ratio: float | None = None, rollover_utc: str | None = None) -> RiskDecision:
     """Strict pre-order check (FR-10): any breached limit blocks the order; account limits force Off."""
     missing = cfg.missing([signal.symbol])
     if missing:
@@ -370,7 +372,8 @@ def check_entry(signal: Signal, spec: SymbolSpec, tick: Tick, cfg: RiskConfig, s
         n_today, used_by = daily_count(state.trade_counts, signal, cfg)
     else:
         n_today, used_by = state.today_for(trade_group(signal.strategy)).get(signal.symbol, 0), []
-    guard = entry_guards(signal, spec, tick, cfg, now, news, n_today, strict=True, used_by=used_by)
+    guard = entry_guards(signal, spec, tick, cfg, now, news, n_today, strict=True, used_by=used_by,
+                         rollover_utc=rollover_utc)
     if guard:
         return RiskDecision(Verdict.BLOCK, guard)
     exposure = exposure_block(signal.symbol, signal.side.value, state.open_positions, cfg.max_same_currency_direction)

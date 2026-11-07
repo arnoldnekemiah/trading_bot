@@ -272,19 +272,41 @@ def demo_activity(user_id: int, now: datetime = FIXED_NOW) -> list[dict]:
 
 
 def demo_scalping(enabled: bool = True) -> dict:
-    """GET /scalping (FR-43): scalping on Gold with a lab result, or switched off with none."""
-    lab = {"strategy": "scalp_reversion", "symbol": "XAUUSD", "verdict": "FAILED the holdout", "oos_trades": 1840,
-           "oos_win_rate": 0.49, "oos_pf_r": 1.04, "oos_avg_r": 0.02, "oos_sum_r": 36.8, "holdout_trades": 1310,
-           "holdout_sum_r": -21.5, "trades_per_week": 25.2, "data_end": "2026-10-16T20:58:00+00:00",
-           "report": "docs/research-report-scalp.md"} if enabled else None
-    return {"strategy": "scalp_reversion", "symbol": "XAUUSD", "enabled": enabled, "version": 2 if enabled else 1,
+    """GET /scalping (FR-43, FR-52): the three options; Gold on with a lab result, the BTC band fade off with a
+    lab result, the BTC US-open breakout off and untested (or everything off and untested when `enabled` is False)."""
+    gold_lab = {"strategy": "scalp_reversion", "symbol": "XAUUSD", "verdict": "FAILED the holdout",
+                "oos_trades": 1840, "oos_win_rate": 0.49, "oos_pf_r": 1.04, "oos_avg_r": 0.02, "oos_sum_r": 36.8,
+                "holdout_trades": 1310, "holdout_sum_r": -21.5, "trades_per_week": 25.2,
+                "data_end": "2026-10-16T20:58:00+00:00", "report": "docs/research-report-scalp.md"}
+    btc_lab = {"strategy": "scalp_reversion", "symbol": "BTCUSD", "verdict": "not better than chance",
+               "oos_trades": 610, "oos_win_rate": 0.47, "oos_pf_r": 1.01, "oos_avg_r": 0.0, "oos_sum_r": 2.1,
+               "holdout_trades": 190, "holdout_sum_r": 3.4, "trades_per_week": 3.7,
+               "data_end": "2026-10-16T20:58:00+00:00", "report": "docs/research-report-scalp_btc.md",
+               "params": {"bb_std": 2.5, "session.start_utc": "13:00", "session.end_utc": "21:00"}}
+    gold = {"strategy": "scalp_reversion", "symbol": "XAUUSD", "key": "gold", "title": "Scalping on Gold",
+            "engine": "band fade", "crypto": False, "enabled": enabled, "version": 2 if enabled else 1,
             "switch": True, "timeframe": "M5",
             "params": {"confirm": "reentry", "tp": "rr", "rr": 1.0, "bb_period": 20, "bb_std": 2.0,
                        "max_hold_minutes": 90, "max_spread_stop_frac": 0.25, "trend_filter": "none",
                        "session": "07:00-17:00 UTC"},
             "today": 2 if enabled else 0, "per_day": 10,
             "decision": {"candle_utc": "2026-10-28 12:55", "reason": "no band extreme", "signal": False}
-            if enabled else None, "lab": lab}
+            if enabled else None, "lab": gold_lab if enabled else None, "lab_tag": "scalp"}
+    fade = {"strategy": "scalp_reversion", "symbol": "BTCUSD", "key": "btc fade",
+            "title": "Scalping on BTCUSD: band fade", "engine": "band fade", "crypto": True, "enabled": False,
+            "version": 2 if enabled else 1, "switch": True, "timeframe": "M5",
+            "params": {"confirm": "reentry", "tp": "rr", "rr": 1.0, "bb_period": 20, "bb_std": 2.5,
+                       "max_hold_minutes": 90, "max_spread_stop_frac": 0.25, "trend_filter": "none",
+                       "session": "13:00-21:00 UTC"},
+            "today": 0, "per_day": 10, "decision": None, "lab": btc_lab if enabled else None, "lab_tag": "scalp_btc"}
+    breakout = {"strategy": "scalp_breakout", "symbol": "BTCUSD", "key": "btc breakout",
+                "title": "Scalping on BTCUSD: US-open breakout", "engine": "US-open breakout", "crypto": True,
+                "enabled": False, "version": 1, "switch": True, "timeframe": "M5",
+                "params": {"range": "13:30-14:00 UTC", "entry_end": "17:00", "exit": "20:00", "buffer_atr": 0.1,
+                           "min_range_atr": 0.5, "max_range_atr": None, "sl": "range_opposite", "rr": 1.5,
+                           "max_hold_minutes": 180, "max_spread_stop_frac": 0.25, "trend_filter": "none"},
+                "today": 0, "per_day": 10, "decision": None, "lab": None, "lab_tag": "scalp_btc"}
+    return {"options": [gold, fade, breakout]}
 
 
 def demo_users(now: datetime = FIXED_NOW) -> list[dict]:
@@ -507,7 +529,11 @@ class DemoApi:
         if path.startswith("/configs/"):  # a saved config: the next version
             return {"name": path.split("/")[2], "version": 11, "reload": None}
         if path == "/scalping":
-            return {**demo_scalping(enabled=bool((json or {}).get("enabled"))), "version": 3, "reload": None}
+            body = json or {}
+            options = demo_scalping()["options"]
+            asked = (body.get("strategy", "scalp_reversion"), body.get("symbol", "XAUUSD"))
+            this = next((o for o in options if (o["strategy"], o["symbol"]) == asked), options[0])
+            return {**this, "enabled": bool(body.get("enabled")), "version": 3, "options": options, "reload": None}
         if path == "/me/telegram-code":
             return {"code": "t_demo123", "expires_at": _iso(self.now + timedelta(minutes=30)), "bot": "neketrader_bot",
                     "link": "https://t.me/neketrader_bot?start=t_demo123", "qr_svg": DEMO_QR}

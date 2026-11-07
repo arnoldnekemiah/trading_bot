@@ -50,8 +50,12 @@ STRATEGY_INFO = {
     "volume_profile": "previous-session volume profile: value-area breakout with a retest, POC bounce, value-area "
                       "reversal (M15)",
     "quiet_range": "quiet-hours range fade (M5)",
-    "scalp_reversion": "scalping on Gold: fade of a Bollinger-band extreme for a small target, closes within about "
-                       "90 minutes (M5); its own trades per day; switched on by the owner (Strategies page)",
+    "scalp_reversion": "scalping (Gold, and BTCUSD as the one crypto exception): fade of a Bollinger-band extreme "
+                       "for a small target, closes within about 90 minutes (M5); its own trades per day; switched "
+                       "on per pair by the owner only (Strategies page or /scalp)",
+    "scalp_breakout": "scalping the US open on BTCUSD: the first M5 close beyond the 13:30-14:00 UTC range, 1.5R "
+                      "target, out by 20:00 UTC; the one crypto exception, switched on by the owner only (Strategies "
+                      "page or /scalp)",
     "trend_pullback": "trend pullback (H1): with the trend of the 50/200 EMAs, buys or sells the candle that closes "
                       "back across the 20 EMA after a pullback; holds up to three days",
 }
@@ -330,7 +334,8 @@ passed testing there.
 the numbers. Summarise trend per timeframe, the nearest levels, sessions, news ahead, and each strategy's verdict. \
 If a rule-based setup triggers now, offer take_setup (say whether that strategy is enabled and tested on the pair). \
 {ai_text} The bot does not trade crypto (Bitcoin, Ethereum, \
-Litecoin, XRP, ...) on any account: say so when asked about one, and offer no analysis or idea on it.
+Litecoin, XRP, ...) on any account: say so when asked about one, and offer no analysis or idea on it. The one \
+exception is scalping on BTCUSD, which only the owner switches on (Strategies page or /scalp); you cannot.
 6. News: use get_calendar for "news", "calendar", "what's on today".
 7. Reply briefly in plain text for Telegram: no Markdown, no tables. Give times in UTC and Kampala."""
 

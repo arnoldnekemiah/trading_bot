@@ -543,6 +543,12 @@ class SessionBreakoutParams(BaseModel):
     exit_utc: str = "16:00"  # time exit
     buffer_atr: float = Field(0.1, ge=0)  # close must clear the range by this many ATR
     max_range_atr: float | None = Field(None, gt=0)  # skip days whose range is wider than this many ATR
+    # FR-52 (scalp_breakout; null = off, so session_breakout is unchanged): skip days whose range is narrower than
+    # this many ATR, no entry while the spread is more than this fraction of the stop, and a time exit this many
+    # minutes after the entry when that comes before exit_utc
+    min_range_atr: float | None = Field(None, gt=0)
+    max_spread_stop_frac: float | None = Field(None, gt=0, le=1)
+    max_hold_minutes: int | None = Field(None, ge=1)
     sl: Literal["range_mid", "range_opposite", "atr"] = "range_mid"
     sl_atr_mult: float = Field(1.5, gt=0)
     rr: float = Field(1.5, gt=0)
@@ -572,6 +578,21 @@ class SessionBreakoutParams(BaseModel):
         if not t[0] < t[1] < t[2] <= t[3]:
             raise ValueError("need range_start < range_end < entry_end <= exit (same UTC day)")
         return self
+
+
+class ScalpBreakoutParams(SessionBreakoutParams):
+    """Scalping the US open on BTCUSD (FR-52): the same range-breakout rules as session_breakout with a US-open
+    range (13:30-14:00 UTC by default), a floor on the range width, the scalper's spread rule and a short hold.
+    Trades count with the scalping strategies (bot.instruments.SCALP_STRATEGIES)."""
+
+    range_start_utc: str = "13:30"
+    range_end_utc: str = "14:00"
+    entry_end_utc: str = "17:00"
+    exit_utc: str = "20:00"
+    min_range_atr: float | None = Field(0.5, gt=0)
+    max_spread_stop_frac: float | None = Field(0.25, gt=0, le=1)
+    max_hold_minutes: int | None = Field(180, ge=1)
+    sl: Literal["range_mid", "range_opposite", "atr"] = "range_opposite"
 
 
 class ScalpParams(BaseModel):
@@ -659,6 +680,7 @@ PARAMS_BY_STRATEGY: dict[str, type[BaseModel]] = {
     "volume_profile": VolumeProfileParams,
     "scalp_reversion": ScalpParams,
     "trend_pullback": TrendPullbackParams,
+    "scalp_breakout": ScalpBreakoutParams,
 }
 
 

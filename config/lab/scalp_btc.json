@@ -1,0 +1,223 @@
+{
+  "generated": "2026-11-07T12:32:38+00:00",
+  "data_end": "2026-10-16T20:58:00+00:00",
+  "holdout_start": "2025-10-16T20:58:00+00:00",
+  "report": "docs/research-report-scalp_btc.md",
+  "meets_criteria": false,
+  "criteria": {
+    "profit factor >= 1.3 (holdout, after costs)": false,
+    "max drawdown <= 15% (holdout)": false,
+    "Monte Carlo 95th pct drawdown <= 15%": false,
+    "every out-of-sample year profitable": false
+  },
+  "results": [
+    {
+      "strategy": "scalp_reversion",
+      "symbol": "BTCUSD",
+      "verdict": "FAILED out of sample",
+      "oos_trades": 191,
+      "oos_win_rate": 0.277,
+      "oos_pf_r": 0.795,
+      "oos_avg_r": -0.15,
+      "oos_sum_r": -28.7,
+      "holdout_trades": 81,
+      "holdout_win_rate": 0.296,
+      "holdout_pf_r": 0.968,
+      "holdout_avg_r": -0.023,
+      "holdout_sum_r": -1.88,
+      "trades_per_week": 1.6,
+      "params": {
+        "bb_std": 2.5,
+        "confirm": "close",
+        "session.end_utc": "17:00",
+        "session.start_utc": "12:00",
+        "tp": "mid",
+        "trend_filter": "ema"
+      },
+      "oos_t_stat": -1.33,
+      "oos_avg_r_p05": -0.332,
+      "oos_avg_r_p95": 0.029,
+      "oos_pf_r_p05": 0.576,
+      "oos_pf_r_p95": 1.043,
+      "oos_stressed_sum_r": -45.37,
+      "pick": "stability",
+      "pick_t_stat": -0.06,
+      "pick_p_best_of_n": 1.0,
+      "pick_oos": {
+        "trades": 82,
+        "win_rate": 0.293,
+        "pf_r": 0.984,
+        "avg_r": -0.011,
+        "sum_r": -0.93
+      },
+      "stability": {
+        "pick": "stability",
+        "folds_positive": 0.83,
+        "median_fold_avg_r": 0.169,
+        "oos_trades": 82,
+        "oos_sum_r": -0.93,
+        "neighbours": 4,
+        "plateau_share": 0.0,
+        "plateau": false,
+        "why": "no stable setting had a plateau of positive neighbours"
+      },
+      "insample_best_params": "{\"bb_std\": 2.5, \"confirm\": \"close\", \"session.end_utc\": \"21:00\", \"session.start_utc\": \"13:00\", \"tp\": \"mid\", \"trend_filter\": \"ema\"}",
+      "insample_best_holdout": {
+        "trades": 149,
+        "win_rate": 0.262,
+        "pf_r": 0.853,
+        "avg_r": -0.109,
+        "sum_r": -16.25
+      },
+      "oos_by_regime": {
+        "trend": {
+          "up": {
+            "trades": 134,
+            "win_rate": 0.284,
+            "avg_r": -0.136,
+            "sum_r": -18.27
+          },
+          "down": {
+            "trades": 36,
+            "win_rate": 0.278,
+            "avg_r": -0.02,
+            "sum_r": -0.71
+          },
+          "range": {
+            "trades": 21,
+            "win_rate": 0.238,
+            "avg_r": -0.463,
+            "sum_r": -9.72
+          }
+        },
+        "vol": {
+          "low": {
+            "trades": 35,
+            "win_rate": 0.314,
+            "avg_r": -0.253,
+            "sum_r": -8.85
+          },
+          "mid": {
+            "trades": 69,
+            "win_rate": 0.304,
+            "avg_r": -0.022,
+            "sum_r": -1.5
+          },
+          "high": {
+            "trades": 87,
+            "win_rate": 0.241,
+            "avg_r": -0.211,
+            "sum_r": -18.35
+          }
+        }
+      },
+      "oos_news": {
+        "trades": 190,
+        "win_rate": 0.279,
+        "pf_r": 0.801,
+        "avg_r": -0.146,
+        "sum_r": -27.68
+      }
+    },
+    {
+      "strategy": "scalp_breakout",
+      "symbol": "BTCUSD",
+      "verdict": "FAILED out of sample",
+      "oos_trades": 777,
+      "oos_win_rate": 0.416,
+      "oos_pf_r": 0.846,
+      "oos_avg_r": -0.078,
+      "oos_sum_r": -60.53,
+      "holdout_trades": 548,
+      "holdout_win_rate": 0.414,
+      "holdout_pf_r": 1.024,
+      "holdout_avg_r": 0.012,
+      "holdout_sum_r": 6.45,
+      "trades_per_week": 10.5,
+      "params": {
+        "buffer_atr": 0.0,
+        "min_range_atr": 0.5,
+        "range_end_utc": "14:00",
+        "rr": 2.0,
+        "sl": "range_opposite"
+      },
+      "oos_t_stat": -2.13,
+      "oos_avg_r_p05": -0.136,
+      "oos_avg_r_p95": -0.016,
+      "oos_pf_r_p05": 0.743,
+      "oos_pf_r_p95": 0.967,
+      "oos_stressed_sum_r": -89.92,
+      "pick": "in-sample best",
+      "pick_t_stat": -1.07,
+      "pick_p_best_of_n": 1.0,
+      "pick_oos": {
+        "trades": 770,
+        "win_rate": 0.417,
+        "pf_r": 0.914,
+        "avg_r": -0.041,
+        "sum_r": -31.77
+      },
+      "stability": {
+        "pick": "in-sample best",
+        "why": "no setting was positive in 50% of the walk-forward windows with 25+ test trades"
+      },
+      "insample_best_params": "{\"buffer_atr\": 0.0, \"min_range_atr\": 0.5, \"range_end_utc\": \"14:00\", \"rr\": 2.0, \"sl\": \"range_opposite\"}",
+      "insample_best_holdout": {
+        "trades": 548,
+        "win_rate": 0.414,
+        "pf_r": 1.024,
+        "avg_r": 0.012,
+        "sum_r": 6.45
+      },
+      "oos_by_regime": {
+        "trend": {
+          "up": {
+            "trades": 180,
+            "win_rate": 0.367,
+            "avg_r": -0.181,
+            "sum_r": -32.53
+          },
+          "down": {
+            "trades": 123,
+            "win_rate": 0.423,
+            "avg_r": -0.064,
+            "sum_r": -7.83
+          },
+          "range": {
+            "trades": 474,
+            "win_rate": 0.432,
+            "avg_r": -0.043,
+            "sum_r": -20.17
+          }
+        },
+        "vol": {
+          "low": {
+            "trades": 164,
+            "win_rate": 0.36,
+            "avg_r": -0.211,
+            "sum_r": -34.62
+          },
+          "mid": {
+            "trades": 320,
+            "win_rate": 0.431,
+            "avg_r": -0.037,
+            "sum_r": -11.81
+          },
+          "high": {
+            "trades": 293,
+            "win_rate": 0.43,
+            "avg_r": -0.048,
+            "sum_r": -14.09
+          }
+        }
+      },
+      "oos_news": {
+        "trades": 777,
+        "win_rate": 0.416,
+        "pf_r": 0.846,
+        "avg_r": -0.078,
+        "sum_r": -60.53
+      }
+    }
+  ]
+}

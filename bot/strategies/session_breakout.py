@@ -23,6 +23,7 @@ from bot.strategies.structure import clock_minutes, ema, htf_bars, htf_block, ht
 
 class SessionBreakout:
     name = "session_breakout"
+    range_name = "Asian"  # what the range is called in signals and plans (the US open for scalp_breakout, FR-52)
 
     def __init__(self) -> None:
         self._params: dict[tuple[int, str], tuple[StrategyConfig, SessionBreakoutParams]] = {}
@@ -103,11 +104,13 @@ class SessionBreakout:
         buf = p.buffer_atr * av
         up, down = rh + buf, rl - buf
         width = (rh - rl) / av if av > 0 else float("nan")
-        lines = [f"Asian range {rl:,.{d}f}-{rh:,.{d}f} ({width:.1f} ATR)"
+        lines = [f"{self.range_name} range {rl:,.{d}f}-{rh:,.{d}f} ({width:.1f} ATR)"
                  + ("" if close_t >= r1 else f", still forming until {p.range_end_utc} {clock}"),
                  f"Buy on a close above {up:,.{d}f}; sell on a close below {down:,.{d}f}", window]
         if p.max_range_atr is not None and width > p.max_range_atr:
             lines.append(f"Range wider than {p.max_range_atr:g} ATR: no trade today")
+        if p.min_range_atr is not None and close_t >= r1 and width < p.min_range_atr:
+            lines.append(f"Range narrower than {p.min_range_atr:g} ATR: no trade today")
         if p.trend_filter == "ema" and not np.isnan(x["ema"][i]):
             above = x["c"][i] > x["ema"][i]
             lines.append(f"200 EMA {x['ema'][i]:,.{d}f}: price {'above' if above else 'below'} it, so "
@@ -118,7 +121,8 @@ class SessionBreakout:
                          "comes back inside first")
         stop = {"range_mid": f"the range middle ({(rh + rl) / 2:,.{d}f})", "range_opposite": "the other side",
                 "atr": f"{p.sl_atr_mult:g} ATR (~{p.sl_atr_mult * av:,.{d}f}) from the entry"}[p.sl]
-        lines.append(f"Stop at {stop}, target {p.rr:g}R, exit at {p.exit_utc} {clock}")
+        hold = f" or {p.max_hold_minutes} min after the entry" if p.max_hold_minutes is not None else ""
+        lines.append(f"Stop at {stop}, target {p.rr:g}R, exit at {p.exit_utc} {clock}{hold}")
         return {"lines": lines, "levels": {"buy above": up, "range high": rh, "range low": rl, "sell below": down}}
 
     def context(self, bars: pd.DataFrame, features: pd.DataFrame) -> dict:
@@ -171,6 +175,8 @@ class SessionBreakout:
                 return Decision(None, f"volatility outside band (p{pct:.0f})")
         if p.max_range_atr is not None and (rh - rl) > p.max_range_atr * av:
             return Decision(None, f"range too wide ({(rh - rl) / av:.1f} ATR)")
+        if p.min_range_atr is not None and (rh - rl) < p.min_range_atr * av:  # FR-52
+            return Decision(None, f"range too narrow ({(rh - rl) / av:.1f} ATR < {p.min_range_atr:g})")
         buf = p.buffer_atr * av
         if i - 1 >= a1:  # "first close beyond": the previous bar did not qualify by ITS OWN buffer
             prev, prev_buf = c[i - 1], p.buffer_atr * float(x["atr"][i - 1])
@@ -200,6 +206,13 @@ class SessionBreakout:
             sl = {"range_mid": mid, "range_opposite": rh, "atr": entry + p.sl_atr_mult * av}[p.sl]
             tp = entry - p.rr * (sl - entry)
         target_note = f"{p.rr}R"
+        risk = abs(entry - sl)
+        if not risk > 0:
+            return Decision(None, "price beyond the stop")
+        if p.max_spread_stop_frac is not None:  # FR-52: a small target is eaten by the spread
+            spread = tick.ask - tick.bid
+            if spread > p.max_spread_stop_frac * risk:
+                return Decision(None, f"spread {spread / risk:.0%} of the stop (max {p.max_spread_stop_frac:.0%})")
         if p.tp == "prev_day":  # FR-48: the previous day's extreme when it is far enough away
             d0, d1 = idx.searchsorted(pd.Timestamp(day.astimezone(UTC) - timedelta(days=1))), a0
             if d1 > d0:
@@ -208,12 +221,14 @@ class SessionBreakout:
                     tp = level
                     target_note = f"previous day's {'high' if side is Side.BUY else 'low'} {spec.round_price(level)}"
         expires = (day + timedelta(minutes=minutes(p.exit_utc))).astimezone(UTC)
+        if p.max_hold_minutes is not None:  # FR-52: the earlier of the day's exit and the hold
+            expires = min(expires, close_t + timedelta(minutes=p.max_hold_minutes))
         if expires <= close_t:
             return Decision(None, "after the time exit")
         sig = Signal(
             strategy=self.name, symbol=symbol, side=side, entry=spec.round_price(entry),
             sl=spec.round_price(sl), tp=spec.round_price(tp),
-            reason=(f"breakout {side.value} of Asian range {spec.round_price(rl)}-{spec.round_price(rh)} "
+            reason=(f"breakout {side.value} of {self.range_name} range {spec.round_price(rl)}-{spec.round_price(rh)} "
                     f"({(rh - rl) / av:.1f} ATR), SL {p.sl}, {target_note}"),
             bar_time=bar_open, expires_at=expires, config_version=config.version, timeframe=config.timeframe,
             created_at=tick.time,

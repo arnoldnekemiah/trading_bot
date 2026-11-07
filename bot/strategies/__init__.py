@@ -1,5 +1,6 @@
 from bot.strategies.base import Decision, MarketData, Strategy
 from bot.strategies.quiet_range import QuietRange
+from bot.strategies.scalp_breakout import ScalpBreakout
 from bot.strategies.scalp_reversion import ScalpReversion
 from bot.strategies.session_breakout import SessionBreakout
 from bot.strategies.trend_pullback import TrendPullback
@@ -14,7 +15,8 @@ STRATEGIES: dict[str, Strategy] = {
     "volume_profile": VolumeProfile(),
     "scalp_reversion": ScalpReversion(),
     "trend_pullback": TrendPullback(),
+    "scalp_breakout": ScalpBreakout(),
 }
 
-__all__ = ["STRATEGIES", "Decision", "MarketData", "OrderBlock", "QuietRange", "ScalpReversion", "SessionBreakout",
-           "Strategy", "SupplyDemand", "TrendPullback", "VolumeProfile"]
+__all__ = ["STRATEGIES", "Decision", "MarketData", "OrderBlock", "QuietRange", "ScalpBreakout", "ScalpReversion",
+           "SessionBreakout", "Strategy", "SupplyDemand", "TrendPullback", "VolumeProfile"]

@@ -237,7 +237,7 @@ scripts/start.sh
     (KPIs, equity, result by pair, strategy, exit, session, weekday and year; costs and execution; PDF).
   - **Strategies:** Strategies (Monitor: each strategy's last decision, the lab verdict and the switches, with the
     pairs a brake paused; Strategies & pairs: every strategy, on or off, with its lab verdicts, its exits in plain
-    words and an *Edit in the config editor* button; Scalping on Gold) and Lab & drift (the lab's evidence behind
+    words and an *Edit in the config editor* button; the scalping cards, Gold and BTCUSD) and Lab & drift (the lab's evidence behind
     each verdict, live against the backtest with significance, Backtest vs live).
   - **Risk:** Risk & limits (every risk setting in tabs: Limits, Trade frequency, Brakes, Execution, News &
     weekend; one review of the changes, then one save as a new version) and Instruments (per pair: spread cap,
@@ -264,6 +264,10 @@ scripts/start.sh
     entries pause); a warning arrives ~30 minutes before each high-impact event on an enabled instrument;
   - `/ai` - says AI trading is retired (FR-44); `/ai off` still switches off a scanner left on by a bot that has not
     restarted since;
+  - `/scalp` - the scalping options (Gold band fade, BTCUSD band fade, BTCUSD US-open breakout) with on/off, lab
+    verdict and today's count; `/scalp gold on|off`, `/scalp btc fade on|off`, `/scalp btc breakout on|off` answer
+    with Confirm/Cancel buttons; Confirm saves a new config version and the bot reloads it (FR-43, FR-52). The
+    Telegram container mounts `config/` for that;
   - **how often the bot trades** is yours to set on Risk & limits → Trade frequency (FR-41, FR-46): trades per pair
     per day, whose turn that count is (shared per pair, or each rule strategy its own), scalps per day; open trades
     per pair and in total are under Limits. More trades also put more at risk at once: your daily loss and
@@ -429,7 +433,8 @@ Done (phase B, 2026-10-30, tested on the mock adapter):
   order on it is blocked.
 - **No crypto (FR-42)**: the bot does not trade BTCUSD, ETHUSD, LTCUSD, XRPUSD or any other crypto pair, on any
   account. They are left out of every pair list (even when `WATCHLIST` or an older strategy version names them) and
-  every order path refuses them. A crypto trade still open closes at its SL, TP or time exit.
+  every order path refuses them. A crypto trade still open closes at its SL, TP or time exit. The one exception
+  (FR-52, your decision of 2026-11-07): a scalping strategy on BTCUSD, on your account, when you switch it on.
 - **Lab verdicts (FR-45)**: Strategies shows, beside each live strategy and pair, whether it held up in the lab (✅) or
   not (❌), with its walk-forward trades and R. Refresh it after a lab run with
   `.venv/bin/python -m research.lab_verdicts` (a new main lab run writes `config/lab/main.json` itself).
@@ -444,6 +449,22 @@ Done (phase B, 2026-10-30, tested on the mock adapter):
   ```
   .venv/bin/python -u -m research.run_research --symbols XAUUSD --strategies scalp_reversion --tag scalp \
       --trades-per-day 6 --data-end 2026-10-16T20:58:00+00:00 --results-out research/reports/lab_results_scalp.parquet
+  ```
+- **Scalping on BTCUSD (FR-52)**: the one crypto exception, off until you switch it on. Two engines, each its own
+  card on Strategies and its own `/scalp` option: the band fade ported to BTCUSD (`scalp_reversion`, all hours by
+  default, the lab's chosen settings) and a US-open range breakout (`scalp_breakout`: the first M5 close beyond the
+  13:30-14:00 UTC range, stop at the other side, 1.5R, out by 20:00 UTC or after 3 hours; it skips narrow ranges
+  and wide spreads). BTCUSD trades any hour, weekends included; long positions pay swap every night; the spread is
+  about $20, so stops stay wide (no entry while the spread is over a quarter of the stop). Both count with the
+  scalps per pair per day. Switch from Strategies (a confirm step) or Telegram: `/scalp` shows every option with its
+  lab verdict, `/scalp btc fade on`, `/scalp btc breakout on`, `/scalp gold off` ask for a Confirm button. Only
+  your account trades it: client accounts never get a crypto pair. The pair needs a spread cap in the risk config
+  (yours: `BTCUSD max_spread_points`). The lab test, whose verdicts the cards and `/scalp` show:
+
+  ```
+  .venv/bin/python -u -m research.run_research --symbols BTCUSD --strategies scalp_reversion,scalp_breakout \
+      --tag scalp_btc --trades-per-day 6 --data-end 2026-10-16T20:58:00+00:00 \
+      --results-out research/reports/lab_results_scalp_btc.parquet
   ```
 - **AI scanner for clients** (owner decision 2026-10-31; retired with all AI trading on 2026-11-03, FR-44): a client switches it for their own account with `/ai on|off`
   in their chat or the Live page's AI scanner tab (off after every restart of their bot). Your hourly scan serves

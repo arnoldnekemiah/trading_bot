@@ -193,7 +193,7 @@ def trading_window(strategy: str, params) -> tuple[str, str, str | None]:
         h, m = parse_hhmm(params.window_start_utc)
         end = (h * 60 + m + params.window_minutes) % 1440
         return params.window_start_utc, f"{end // 60:02d}:{end % 60:02d}", None
-    if strategy == "session_breakout":
+    if strategy in ("session_breakout", "scalp_breakout"):
         return params.range_end_utc, params.entry_end_utc, getattr(params, "tz", None)
     session = getattr(params, "session", None)
     if session is None:  # an engine that trades every bar the market produces (trend_pullback): the whole day

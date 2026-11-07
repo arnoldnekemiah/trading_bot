@@ -296,15 +296,22 @@ def test_crypto_is_not_an_option_in_the_config_editor_or_the_instruments(stack):
     assert client.post("/configs/quiet_range/validate", json={"data": bad}, headers=h).json()["ok"] is False
     assert client.post("/configs/quiet_range", json={"data": data}, headers=h).status_code == 200
     assert "BTCUSD" not in repo.active_config("quiet_range")[1]["symbols"]
+    # FR-52: the scalping strategies may list BTCUSD (and only BTCUSD)
+    scalp = client.get("/configs/scalp_reversion", headers=h).json()["data"]
+    ok = {**scalp, "symbols": ["BTCUSD"]}
+    assert client.post("/configs/scalp_reversion/validate", json={"data": ok}, headers=h).json()["ok"] is True
+    r = client.post("/configs/scalp_reversion/validate", json={"data": {**scalp, "symbols": ["ETHUSD"]}}, headers=h)
+    assert r.json()["ok"] is False and "ETHUSD: the bot does not trade crypto" in r.text
     inst = client.get("/admin/instruments", headers=h).json()
     assert [i["symbol"] for i in inst["instruments"]] and not [i for i in inst["instruments"] if "BTC" in i["symbol"]]
     r = client.put("/admin/instruments", json={"symbols": ["EURUSD", "BTCUSD"]}, headers=h)
     assert r.status_code == 422 and "BTCUSD: the bot does not trade crypto" in r.text
 
 
-def test_scalping_on_gold_is_switched_by_the_administrator_only_with_the_lab_result_shown(stack, tmp_path):
-    """FR-43: GET /scalping shows the strategy off with no lab result; the On button saves a version with XAUUSD (the
-    lab's settings from the YAML) and audits it, never touching the mode or the switches; Off removes it."""
+def test_scalping_is_switched_per_pair_by_the_administrator_with_the_lab_result_shown(stack, tmp_path):
+    """FR-43 / FR-52: GET /scalping lists every option off with no lab result; the On button saves a version of
+    that strategy with the pair (the lab's settings from the YAML, or the lab's chosen BTC settings) and audits
+    it, never touching the mode or the switches; Off removes only that pair; a pair that is no option is 422."""
     import json
     import shutil
 
@@ -315,20 +322,36 @@ def test_scalping_on_gold_is_switched_by_the_administrator_only_with_the_lab_res
     shutil.copytree(FIXTURE_CONFIG, cfg_dir)
     client.app.state.settings = settings.model_copy(update={"config_dir": cfg_dir})
     h = headers(client)
-    st = client.get("/scalping", headers=h).json()
-    assert st["enabled"] is False and st["lab"] is None and st["symbol"] == "XAUUSD" and st["timeframe"] == "M5"
-    assert st["params"]["rr"] == 1.0 and st["params"]["confirm"] == "reentry" and st["per_day"] == 1
+    options = client.get("/scalping", headers=h).json()["options"]
+    assert [(o["strategy"], o["symbol"]) for o in options] == [("scalp_reversion", "XAUUSD"),
+                                                                ("scalp_reversion", "BTCUSD"),
+                                                                ("scalp_breakout", "BTCUSD")]
+    gold, fade, brk = options
+    assert not gold["enabled"] and gold["lab"] is None and gold["timeframe"] == "M5" and not gold["crypto"]
+    assert gold["params"]["rr"] == 1.0 and gold["params"]["confirm"] == "reentry" and gold["per_day"] == 1
+    assert fade["crypto"] and fade["params"]["session"] == "00:00-23:59 UTC"  # what it would be switched on with
+    assert brk["params"]["range"] == "13:30-14:00 UTC" and brk["params"]["max_hold_minutes"] == 180
     r = client.post("/scalping", json={"enabled": True}, headers=h)
     assert r.status_code == 409 and "no max spread for" in r.text  # the cap is the owner's value: nothing saved
     assert repo.active_config("scalp_reversion")[1]["symbols"] == []
+    r = client.post("/scalping", json={"enabled": True, "strategy": "scalp_reversion", "symbol": "ETHUSD"}, headers=h)
+    assert r.status_code == 422 and "not an option" in r.text
+    r = client.post("/scalping", json={"enabled": True, "strategy": "order_block", "symbol": "BTCUSD"}, headers=h)
+    assert r.status_code == 422
     risk = client.get("/configs/risk", headers=h).json()["data"]
     risk["symbols"]["XAUUSD"] = {"max_spread_points": 300}
+    risk["symbols"]["BTCUSD"] = {"max_spread_points": 7704}
     assert client.post("/configs/risk", json={"data": risk}, headers=h).status_code == 200
     (cfg_dir / "lab").mkdir()
     (cfg_dir / "lab" / "scalp.json").write_text(json.dumps({
         "data_end": "2026-10-16T20:58:00+00:00", "report": "docs/research-report-scalp.md",
         "results": [{"strategy": "scalp_reversion", "symbol": "XAUUSD", "verdict": "FAILED the holdout",
                      "oos_trades": 900, "holdout_trades": 300, "trades_per_week": 5.8}]}))
+    (cfg_dir / "lab" / "scalp_btc.json").write_text(json.dumps({
+        "data_end": "2026-10-16T20:58:00+00:00", "report": "docs/research-report-scalp_btc.md",
+        "results": [{"strategy": "scalp_reversion", "symbol": "BTCUSD", "verdict": "not better than chance",
+                     "oos_trades": 600, "holdout_trades": 190, "trades_per_week": 3.7,
+                     "params": {"bb_std": 2.5, "session.start_utc": "13:00", "session.end_utc": "21:00"}}]}))
     mode, switches = eng.modes.mode, bus.switches()
     on = client.post("/scalping", json={"enabled": True}, headers=h).json()
     assert on["enabled"] is True and on["lab"]["verdict"] == "FAILED the holdout" and on["lab"]["report"]
@@ -336,10 +359,24 @@ def test_scalping_on_gold_is_switched_by_the_administrator_only_with_the_lab_res
     assert data["symbols"] == ["XAUUSD"] and on["version"] == version
     assert "lab FAILED the holdout" in max(repo.config_versions("scalp_reversion"), key=lambda v: v.version).comment
     (row,) = repo.audit_log(action="scalping")
-    assert row.details["enabled"] is True
+    assert row.details["enabled"] is True and row.details["symbol"] == "XAUUSD"
     assert eng.modes.mode is mode and bus.switches() == switches  # never the mode or the switches
-    off = client.post("/scalping", json={"enabled": False}, headers=h).json()
-    assert off["enabled"] is False and repo.active_config("scalp_reversion")[1]["symbols"] == []
+    btc = client.post("/scalping", json={"enabled": True, "strategy": "scalp_reversion", "symbol": "BTCUSD"},
+                      headers=h).json()
+    assert btc["enabled"] and btc["crypto"] and btc["params"]["bb_std"] == 2.5  # the lab's BTC settings
+    assert btc["params"]["session"] == "13:00-21:00 UTC" and btc["lab"]["verdict"] == "not better than chance"
+    data = repo.active_config("scalp_reversion")[1]
+    assert data["symbols"] == ["XAUUSD", "BTCUSD"] and data["overrides"]["BTCUSD"]["bb_std"] == 2.5
+    assert "XAUUSD" not in data["overrides"]  # gold keeps the YAML settings
+    assert [o["enabled"] for o in btc["options"]] == [True, True, False]
+    off = client.post("/scalping", json={"enabled": False, "strategy": "scalp_reversion", "symbol": "BTCUSD"},
+                      headers=h).json()
+    assert off["enabled"] is False and repo.active_config("scalp_reversion")[1]["symbols"] == ["XAUUSD"]
+    brk = client.post("/scalping", json={"enabled": True, "strategy": "scalp_breakout", "symbol": "BTCUSD"},
+                      headers=h).json()
+    assert brk["enabled"] and repo.active_config("scalp_breakout")[1]["symbols"] == ["BTCUSD"]
+    assert brk["lab"] is None and "lab not run" in max(repo.config_versions("scalp_breakout"),
+                                                         key=lambda v: v.version).comment
 
 
 def test_lab_verdicts_merge_every_lab_run_for_the_strategies_page(stack, tmp_path):
@@ -372,4 +409,4 @@ def test_lab_verdicts_merge_every_lab_run_for_the_strategies_page(stack, tmp_pat
         ("order_block", "USDJPY", "FAILED out of sample"), ("scalp_reversion", "XAUUSD", "FAILED out of sample"),
         ("session_breakout", "XAUUSD", "holds up")]
     assert lab[2]["report"] == "docs/research-report.md" and lab[1]["report"] == "docs/research-report-scalp.md"
-    assert client.get("/scalping", headers=h).json()["lab"]["verdict"] == "FAILED out of sample"
+    assert client.get("/scalping", headers=h).json()["options"][0]["lab"]["verdict"] == "FAILED out of sample"

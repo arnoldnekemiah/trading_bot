@@ -249,7 +249,7 @@ def test_empty_portfolio_pieces_handle_no_trades():
 
 
 @pytest.mark.parametrize("name", ["order_block", "supply_demand", "session_breakout", "quiet_range",
-                                  "volume_profile", "scalp_reversion"])
+                                  "volume_profile", "scalp_reversion", "scalp_breakout"])
 def test_timeframes_match_the_shipped_configs(name):
     assert load_strategy_config(name, FIXTURE_CONFIG).timeframe == TIMEFRAMES[name]
 
@@ -260,7 +260,11 @@ def test_grid_sizes():
     assert len(combos("volume_profile")) == 192
     assert {tuple(p["setups"]) for p in combos("volume_profile")} >= {("va_reversal",), ("breakout",)}
     assert len(combos("quiet_range", [[{"window_start_utc": "22:00"}, {"window_start_utc": "03:00"}]])) == 32
-    assert len(combos("scalp_reversion")) == 64
+    assert len(combos("scalp_reversion")) == 128  # FR-52: US hours and all day joined the sessions
+    assert len(combos("scalp_breakout")) == 72
+    assert {p["session.end_utc"] for p in combos("scalp_reversion")} == {"17:00", "21:00", "23:59"}
+    assert all("session" not in k for p in combos("order_block") for k in p if k.startswith("session.e")) or \
+        {p["session.end_utc"] for p in combos("order_block")} == {"17:00", "12:00"}  # the zone grids unchanged
     assert any(p.get("tz") == "Europe/London" for p in combos("session_breakout"))
     assert any("exit.min_stop_atr" not in p for p in combos("order_block"))  # today's behaviour stays in the grid
 
@@ -306,7 +310,10 @@ def test_trades_per_day_is_a_research_assumption(risk_cfg_complete):
 
 
 def test_the_tagged_lab_result_feeds_the_dashboard(tmp_path):
-    from api.routes.configs import scalp_lab
+    from bot.scalping import lab_results
+
+    def scalp_lab(config_dir):
+        return lab_results(config_dir).get(("scalp_reversion", "XAUUSD"))
 
     rows = [{"strategy": "scalp_reversion", "symbol": "XAUUSD", "params": '{"bb_std": 2.5, "exit.rr": 0.8}',
              "wf_oos": {"trades": 900, "win_rate": 0.52, "pf_r": 1.08, "avg_r": 0.03, "sum_r": 27.0},

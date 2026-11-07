@@ -1,0 +1,31 @@
+# Scalping the US open on BTCUSD (M5, FR-52): the first close beyond the 13:30-14:00 UTC opening range
+# (bot/strategies/scalp_breakout.py). Its own trades per pair per day (risk: scalp_trades_per_symbol_per_day,
+# shared with scalp_reversion on the same pair). Off until the owner switches it on (Strategies -> Scalping on
+# BTCUSD, or Telegram /scalp btc breakout on), after the lab:
+# research/run_research.py --symbols BTCUSD --strategies scalp_breakout --tag scalp_btc
+name: scalp_breakout
+version: 1
+magic: 260108
+timeframe: M5
+symbols: []
+defaults:
+  atr_period: 14
+  tz: null
+  range_start_utc: "13:30"
+  range_end_utc: "14:00"
+  entry_end_utc: "17:00"
+  exit_utc: "20:00"
+  buffer_atr: 0.1
+  max_range_atr: null
+  min_range_atr: 0.5
+  max_spread_stop_frac: 0.25
+  max_hold_minutes: 180
+  sl: range_opposite
+  sl_atr_mult: 1.5
+  rr: 1.5
+  tp: rr
+  min_target_r: 1.0
+  trend_filter: none
+  ema_period: 200
+  htf_trend: none
+overrides: {}

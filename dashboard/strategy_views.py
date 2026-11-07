@@ -2,7 +2,7 @@
 
 - Strategies: what each strategy of the administrator's bot did on its last candle and its switches (Monitor), and
   every strategy, enabled or not, with its pairs, the lab's verdict on each and its exits in plain words (Strategies
-  & pairs; edited in the Config editor). Scalping on Gold's On/Off button lives here.
+  & pairs; edited in the Config editor). The scalping On/Off buttons (Gold, BTCUSD; FR-43/52) live here.
 - Lab & drift: the lab's evidence behind each verdict, live results against the backtest, and Backtest vs live.
 - Config editor: every config as YAML, validated and saved as a new version (the advanced way to change anything).
 
@@ -78,46 +78,56 @@ def _switches(a: Api, state: dict) -> None:
 
 
 def _scalping(a: Api) -> None:
-    """Scalping on Gold (FR-43): what it does, today's count, the lab's result, and the administrator's On/Off
-    button. The button asks to confirm and only adds or removes XAUUSD (a new config version): trading still
-    needs Approve or Auto, like every strategy."""
+    """Scalping per pair (FR-43 Gold, FR-52 BTCUSD): one card per option with what it does, today's count, the
+    lab's result and the administrator's On/Off button. The button asks to confirm and only adds or removes that
+    pair (a new config version): trading still needs Approve or Auto, like every strategy."""
     status = call(a.get, "/scalping")
     if not status:
         return
-    card = tables.scalping_card(status)
-    with ui.card("Scalping on Gold"):
+    options = status.get("options") or []
+    cols = st.columns(2)
+    for i, opt in enumerate(options):
+        with cols[i % 2]:
+            _scalping_card(a, opt)
+
+
+def _scalping_card(a: Api, opt: dict) -> None:
+    card = tables.scalping_card(opt)
+    key = f"{opt['strategy']}_{opt['symbol']}"
+    with ui.card(opt.get("title") or f"Scalping on {opt.get('symbol')}"):
         ui.badges(card["badges"])
         st.write(card["rule"])
         st.caption(card["today"] + (f" · last check {card['decision']}" if card["decision"] else ""))
-        st.caption(card["lab"] or "The lab has not tested it yet: research/run_research.py --symbols XAUUSD "
-                                  "--strategies scalp_reversion --tag scalp (README).")
+        st.caption(card["lab"] or f"The lab has not tested it yet: research/run_research.py --symbols {opt['symbol']} "
+                                  f"--strategies {opt['strategy']} --tag {opt.get('lab_tag', 'scalp')} (README).")
         if not is_admin():
             return
         want = not card["on"]
-        if st.session_state.get("scalp_confirm") is None:
-            if st.button("Turn scalping on" if want else "Turn scalping off", key="scalp_switch",
+        confirm_key = f"scalp_confirm_{key}"
+        if st.session_state.get(confirm_key) is None:
+            if st.button("Turn scalping on" if want else "Turn scalping off", key=f"scalp_switch_{key}",
                          icon=":material/bolt:", type="primary" if want else "secondary"):
-                st.session_state["scalp_confirm"] = want
+                st.session_state[confirm_key] = want
                 st.rerun()
             return
-        target = st.session_state["scalp_confirm"]
-        lab = status.get("lab")
+        target = st.session_state[confirm_key]
+        lab = opt.get("lab")
         if target:
-            st.warning(f"Scalping trades XAUUSD by itself in Auto (in Approve it asks Yes/No). Lab: "
-                       f"{lab.get('verdict') if lab else 'not run'}. Up to {status.get('per_day', 1)} scalps a day "
-                       "(Risk & limits → Trade frequency).", icon=":material/warning:")
+            st.warning(f"{card['engine']} trades {opt['symbol']} by itself in Auto (in Approve it asks Yes/No). Lab: "
+                       f"{lab.get('verdict') if lab else 'not run'}. Up to {opt.get('per_day', 1)} scalps a day "
+                       "(Risk & limits → Trade frequency)." + (card["crypto_note"] or ""), icon=":material/warning:")
         c1, c2 = st.columns(2)
-        if c1.button("Confirm: scalping on" if target else "Confirm: scalping off", key="scalp_confirm_yes",
+        if c1.button("Confirm: scalping on" if target else "Confirm: scalping off", key=f"scalp_confirm_yes_{key}",
                      type="primary"):
-            st.session_state.pop("scalp_confirm", None)
-            res = call(a.post, "/scalping", {"enabled": target})
+            st.session_state.pop(confirm_key, None)
+            res = call(a.post, "/scalping", {"strategy": opt["strategy"], "symbol": opt["symbol"], "enabled": target})
             if res is not None:
                 reads.clear()  # the monitor and the switches show the new pair list at once
-                report({"ok": True, "message": f"scalping {'on' if res.get('enabled') else 'off'} (version "
-                                               f"{res.get('version')})"})
+                report({"ok": True, "message": f"{opt.get('title', 'scalping')} {'on' if res.get('enabled') else 'off'}"
+                                               f" (version {res.get('version')})"})
             st.rerun()
-        if c2.button("Cancel", key="scalp_confirm_no"):
-            st.session_state.pop("scalp_confirm", None)
+        if c2.button("Cancel", key=f"scalp_confirm_no_{key}"):
+            st.session_state.pop(confirm_key, None)
             st.rerun()
 
 

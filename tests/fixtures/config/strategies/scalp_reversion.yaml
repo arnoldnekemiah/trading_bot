@@ -1,6 +1,6 @@
 # Scalping (M5, FR-43): fade a Bollinger-band extreme for a small target and a short hold
 # (bot/strategies/scalp_reversion.py). Its own trades per pair per day (risk: scalp_trades_per_symbol_per_day).
-# Off until the owner switches it on (Strategies -> Scalping on Gold), after the lab:
+# Off until the owner switches it on per pair (Strategies -> Scalping cards, or Telegram /scalp), after the lab:
 # research/run_research.py --symbols XAUUSD --strategies scalp_reversion --tag scalp
 name: scalp_reversion
 version: 1

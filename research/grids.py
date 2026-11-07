@@ -10,6 +10,11 @@ SESSIONS = {
     "london": {"session.start_utc": "07:00", "session.end_utc": "12:00"},
     "ny": {"session.start_utc": "12:00", "session.end_utc": "17:00"},
 }
+# FR-52 (BTCUSD scalping): the US hours that carry about half of BTC's daily variance, or every hour (apart from
+# SESSIONS so the zone engines' grids stay as they were)
+SCALP_SESSIONS = {**SESSIONS,
+                  "us": {"session.start_utc": "13:00", "session.end_utc": "21:00"},
+                  "all": {"session.start_utc": "00:00", "session.end_utc": "23:59"}}
 
 # Every new dimension is a hypothesis the lab must confirm; an empty fragment {} keeps today's behaviour.
 STOP_FILTER = [{}, {"exit.min_stop_atr": 1.0}]  # zones: skip stops below 1 ATR (tiny stops = noise, huge lots)
@@ -67,13 +72,23 @@ GRIDS: dict[str, list[list[dict]]] = {
         [{}, {"entry.max_edge_overshoot_atr": 0.5}],
     ],
     # scalp_reversion (FR-43): how wide the band, whether to wait for the close back inside, how small the target,
-    # whether the EMA trend must agree, and the busiest hours only (London + New York) or New York alone
+    # whether the EMA trend must agree, and the busiest hours only (London + New York), New York alone, the US
+    # hours or every hour (FR-52: BTCUSD trades all day)
     "scalp_reversion": [
         [{"bb_std": 2.0}, {"bb_std": 2.5}],
         [{"confirm": "close"}, {"confirm": "reentry"}],
         [{"tp": "rr", "exit.rr": 0.8}, {"tp": "rr", "exit.rr": 1.0}, {"tp": "rr", "exit.rr": 1.5}, {"tp": "mid"}],
         [{"trend_filter": "none"}, {"trend_filter": "ema"}],
-        [SESSIONS["london+ny"], SESSIONS["ny"]],
+        [SCALP_SESSIONS[k] for k in ("london+ny", "ny", "us", "all")],
+    ],
+    # scalp_breakout (FR-52): how long the US-open range, how far the close must clear it, how narrow a range is
+    # too narrow, where the stop goes and how far the target
+    "scalp_breakout": [
+        [{"range_end_utc": "14:00"}, {"range_end_utc": "14:30"}],
+        [{"buffer_atr": 0.0}, {"buffer_atr": 0.1}],
+        [{"min_range_atr": 0.5}, {"min_range_atr": 1.0}],
+        [{"sl": "range_mid"}, {"sl": "range_opposite"}, {"sl": "atr", "sl_atr_mult": 1.0}],
+        [{"rr": 1.0}, {"rr": 1.5}, {"rr": 2.0}],
     ],
 }
 
@@ -85,7 +100,7 @@ GRIDS["trend_pullback"] = [  # FR-48: how long a pullback, how close a touch, th
 ]
 
 TIMEFRAMES = {"order_block": "M15", "supply_demand": "M15", "session_breakout": "M15", "quiet_range": "M5",
-              "volume_profile": "M15", "scalp_reversion": "M5", "trend_pullback": "H1"}
+              "volume_profile": "M15", "scalp_reversion": "M5", "trend_pullback": "H1", "scalp_breakout": "M5"}
 
 
 def combos(strategy: str, extra: list[list[dict]] | None = None) -> list[dict]:

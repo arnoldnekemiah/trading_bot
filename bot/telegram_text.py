@@ -13,8 +13,8 @@ from bot.news import IMPACT_ICON, affected_symbols, format_calendar
 
 MODE_COMMANDS = {"off": "off", "watch": "watch", "approve": "approve", "auto": "auto"}
 # Every command HELP advertises must be registered here (tests check it): a missing entry is silently ignored.
-TELEGRAM_COMMANDS = ["status", "plan", "analyze", "analyse", "news", "briefing", "ai", "trade", "stop", "off",
-                     "watch", "approve", "auto", "closeall", "report", "new", "help", "start"]
+TELEGRAM_COMMANDS = ["status", "plan", "analyze", "analyse", "news", "briefing", "ai", "scalp", "trade", "stop",
+                     "off", "watch", "approve", "auto", "closeall", "report", "new", "help", "start"]
 MT5_DOWN_ALERT_S = 120  # bot alive but MT5 disconnected this long -> "is the MT5 app open?"
 BLOCKED_ALERT_WINDOW_S = 900  # the same symbol/reason is reported at most once per 15 minutes
 EVENT_CONSUMER = "telegram"  # this service's cursor on the bot's event stream
@@ -30,6 +30,9 @@ HELP = ("/status - mode, equity, positions\n"
         "/briefing - the morning briefing now (sessions, news, each instrument's bias, levels and setups)\n"
         "/ai - AI trading is retired: the bot trades its rule strategies only (/analyze and the chat still read the "
         "charts)\n"
+        "/scalp - scalping options and their lab verdicts; /scalp gold on|off, /scalp btc fade on|off, "
+        "/scalp btc breakout on|off switch one (a Confirm button first; BTCUSD is the one crypto pair, your "
+        "account only)\n"
         "/trade SYMBOL buy|sell [stop points] - one test trade through the bot's own pipeline (Approve: Yes/No "
         "first; Auto: sent at once; Off/Watch: refused); 1R target, closes after 30 min\n"
         "/stop - stop trading now (mode Off; open trades keep their SL/TP)\n"

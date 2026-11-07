@@ -1,6 +1,7 @@
 # Scalping (M5, FR-43): fade a Bollinger-band extreme for a small target and a short hold
 # (bot/strategies/scalp_reversion.py). Its own trades per pair per day (risk: scalp_trades_per_symbol_per_day).
-# Off until the owner switches it on (Strategies -> Scalping on Gold).
+# Off until the owner switches it on per pair (Strategies -> Scalping cards, or Telegram /scalp; BTCUSD is
+# the one crypto pair, FR-52).
 # Lab 2026-11-02 (research/run_research.py --tag scalp, data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16):
 # does NOT meet the PRD criteria - none of the 64 settings was profitable in sample after costs; walk-forward
 # 438 trades -119.3R (PF 0.64) -> FAILED out of sample. The defaults below are the lab's in-sample best on XAUUSD

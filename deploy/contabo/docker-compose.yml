@@ -94,6 +94,7 @@ services:
     build: {context: ../.., dockerfile: docker/Dockerfile}
     command: ["python", "-m", "bot.alerts"]
     environment: *app-env
+    volumes: ["../../config:/app/config:ro"]  # strategy YAML + lab verdicts for /scalp (FR-52)
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}

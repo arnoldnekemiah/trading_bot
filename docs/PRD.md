@@ -357,7 +357,8 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   the assistant's instruments and the dashboard's pair lists. Every order path refuses one on every account
   (published signals, approvals, AI ideas, entry plans and paper ideas, confirmed setups, `/trade`, and
   `Engine.execute` last). Spread caps already saved for them stay in the risk config (the owner's values); the
-  backtester and the lab still run on crypto data.
+  backtester and the lab still run on crypto data. One exception since FR-52 (owner decision 2026-11-07): a
+  scalping strategy may trade BTCUSD on the owner's account once the owner switches it on.
 - FR-43 Scalping on Gold (owner decision 2026-11-02: "small wins incrementally"). A rule strategy `scalp_reversion`
   (M5, `bot/strategies/scalp_reversion.py`, magic 260106): it fades a Bollinger-band extreme (on the close beyond the
   band, or on the next close back inside it), with an optional EMA / H1-H4 trend filter. The stop is beyond the
@@ -372,7 +373,8 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   SL/TP. Before any live use it is tested in the lab
   (`research/run_research.py --symbols XAUUSD --strategies scalp_reversion --tag scalp --trades-per-day 6`). That run
   writes `docs/research-report-scalp.md` and `config/lab/scalp.json`, which the card shows. The Live page shows a
-  read-only "Scalping ON" badge and the pair's scalp count; Analytics groups results by strategy.
+  read-only "Scalping ON" badge and the pair's scalp count; Analytics groups results by strategy. Since FR-52 the
+  switch is per pair and engine (`bot/scalping.py`), also from Telegram (`/scalp`).
 - FR-44 AI trading retired (owner decision 2026-11-03, after the first demo trading day lost $39, $23 of it on two AI
   gold trades: "retire ai option for trading, so that we have the bot trading with the strategies available"). No AI
   idea trades on any account, by itself, after a Yes or after a Confirm, and the hourly AI scanner does not run (no AI
@@ -479,6 +481,34 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   paused for spread and the rollover the time exits follow (`disconnects_today` in the state). Auto-start stays
   `ops/launchd/install.sh` (owner-run, README).
 
+- FR-52 Scalping on BTCUSD as an owner-switched option (owner request 2026-11-07: "scalping strategies on crypto,
+  specifically BTCUSD, as an option I can turn on via the web or Telegram"; owner choices: one exception only,
+  test the ported gold scalper and a US-open breakout, allowed any hour and at weekends). This is an explicit
+  exception to FR-42: `bot/instruments.py` `crypto_allowed(symbol, strategy)` is true only for a scalping strategy
+  (`SCALP_STRATEGIES`: `scalp_reversion`, `scalp_breakout`) on BTCUSD, and `crypto_refused` is the one check the
+  strategy-aware paths consult (configs at load, the config editor and `set_symbols` per strategy, published
+  signals, approvals and `Engine.execute`). Every path without a strategy still refuses crypto: the watchlist,
+  client instruments (so client executors never trade it: BTCUSD is never on the administrator's list), manual
+  trades, confirmed setups, the assistant, profiles. (a) Engines: `scalp_reversion` ported to BTCUSD (all hours by
+  default, the lab's chosen settings as the pair's overrides), and a second scalp engine `scalp_breakout`
+  (`bot/strategies/scalp_breakout.py`, magic 260108, M5): the first close beyond the 13:30-14:00 UTC US-open
+  range, entries until 17:00, stop at the other side of the range, 1.5R target, exit at 20:00 UTC or 180 minutes
+  after the entry; it skips a range narrower than `min_range_atr` and an entry whose spread exceeds
+  `max_spread_stop_frac` of the stop (the three fields are optional on `SessionBreakoutParams`, off for
+  `session_breakout`). Both count with the scalping trades (`scalp_trades_per_symbol_per_day`, per pair: the two
+  BTC engines share BTCUSD's count). (b) The switch per option (`bot/scalping.py` OPTIONS: Gold band fade, BTCUSD
+  band fade, BTCUSD US-open breakout): `GET /scalping` lists them with their settings, today's count and lab
+  verdict; `POST /scalping {strategy, symbol, enabled}` adds or removes that one pair as a new config version
+  (refused without a spread cap for the pair, 409; a pair that is no option, 422), audited (`scalping`), then the
+  bot reloads. Strategies shows one card per option with a confirm step; the BTC cards carry the crypto note (24/7,
+  weekends, nightly swap on longs, ~$20 spread). Telegram: `/scalp` (status), `/scalp gold|btc fade|btc breakout
+  on|off` answers with Confirm/Cancel buttons; Confirm saves through the same function and reloads the bot (the
+  Telegram service mounts `config/` for the YAML and lab files). Never the mode or the switches; trades only in
+  Approve / Auto on the owner's account. (c) Lab: `research/run_research.py --symbols BTCUSD --strategies
+  scalp_reversion,scalp_breakout --tag scalp_btc` (the scalp grid gained the US hours and all-day sessions; a
+  breakout grid of 72); the verdicts in `config/lab/scalp_btc.json` are shown on the cards and in `/scalp` before
+  the owner switches anything on. (d) `bot/risk.py`: the crypto rollover guard takes the rollover in force from the
+  engine (a config `rollover_utc: auto` no longer reaches `parse_hhmm`).
 - FR-51 Dashboard organisation and user workflows (owner request 2026-11-05: "more organised", the FR-46 to FR-50
   changes surfaced, "proper workflows and user management"; owner choices: pages grouped by job, the retired AI
   controls removed from the dashboard, strategy parameters read-only with a link into the config editor).

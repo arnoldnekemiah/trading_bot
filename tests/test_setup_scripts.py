@@ -395,6 +395,13 @@ def test_strategies_never_get_a_crypto_pair():
                                                           "BTCUSD": {"params": {}, "evidence": "BTC"}}}}
     apply_profile(repo, crypto)
     assert repo.active_config("order_block")[1]["symbols"] == ["XAUUSD"]
+    # FR-52: the scalping strategies may take BTCUSD (with a spread cap, the owner's), never another crypto pair
+    with pytest.raises(ConfigChangeRefused, match="no max spread for symbols.BTCUSD"):
+        set_symbols(repo, "scalp_reversion", ["BTCUSD"])
+    set_symbols(repo, "scalp_reversion", ["BTCUSD"], max_spread={"BTCUSD": 7704})
+    assert repo.active_config("scalp_reversion")[1]["symbols"] == ["BTCUSD"]
+    with pytest.raises(ConfigChangeRefused, match="ETHUSD: the bot does not trade crypto"):
+        set_symbols(repo, "scalp_breakout", ["ETHUSD"])
 
 
 def test_apply_profile_refuses_without_a_spread_cap_and_saves_nothing():

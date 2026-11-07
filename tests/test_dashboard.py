@@ -34,7 +34,8 @@ def test_symbol_choices_include_configured_symbols():
     choices = tables.symbol_choices(cfgs)
     assert choices[: len(SYMBOL_ORDER)] == SYMBOL_ORDER and "XAUUSD" in choices and len(set(choices)) == len(choices)
     assert tables.symbol_choices([{"data": {"symbols": ["XAGUSD"]}}])[-1] == "XAGUSD"
-    assert "BTCUSD" not in tables.symbol_choices([{"data": {"symbols": ["BTCUSD", "XAUUSD"]}}])  # FR-42
+    assert "BTCUSD" not in tables.symbol_choices([{"data": {"name": "order_block", "symbols": ["BTCUSD", "XAUUSD"]}}])
+    assert "BTCUSD" in tables.symbol_choices([{"data": {"name": "scalp_reversion", "symbols": ["BTCUSD"]}}])  # FR-52
     assert symbol_color("XAUUSD") != symbol_color("EURUSD")
 
 
@@ -110,15 +111,24 @@ def test_scalping_card_and_market_watch_counts():
     """FR-43: the Strategies page's card in plain words, and the scalp count on its pair's Market watch card."""
     from dashboard.demo import CAPS, ENABLED, demo_scalping, demo_state
 
-    on = tables.scalping_card(demo_scalping())
-    assert on["on"] and ("Scalping ON", "green", ":material/bolt:") in on["badges"]
+    gold, fade, brk = demo_scalping()["options"]
+    on = tables.scalping_card(gold)
+    assert on["on"] and ("Scalping ON", "green", ":material/bolt:") in on["badges"] and on["crypto_note"] is None
     assert ("lab: FAILED the holdout", "red", ":material/science:") in on["badges"]
     assert "5-minute" not in on["rule"] and "M5 Bollinger-band extreme (20, 2 sd) on XAUUSD" in on["rule"]
     assert "Target 1R" in on["rule"] and "90 minutes" in on["rule"] and "25% of the stop" in on["rule"]
     assert on["today"] == "2/10 scalps on XAUUSD today" and "25.2 a week" in on["lab"]
-    off = tables.scalping_card(demo_scalping(enabled=False))
+    off = tables.scalping_card(demo_scalping(enabled=False)["options"][0])
     assert not off["on"] and ("lab not run", "gray", ":material/science:") in off["badges"] and off["lab"] is None
-    assert tables.strategy_label("scalp_reversion") == "⚡ Scalping (Gold)"
+    # FR-52: the BTC cards say so, and the breakout card reads its own rules
+    btc = tables.scalping_card(fade)
+    assert ("crypto exception · 24/7", "orange", ":material/currency_bitcoin:") in btc["badges"]
+    assert "weekends" in btc["crypto_note"] and "on BTCUSD" in btc["rule"] and "13:00-21:00 UTC" in btc["rule"]
+    b = tables.scalping_card(brk)
+    assert "US-open range (13:30-14:00 UTC)" in b["rule"] and "other side of the range" in b["rule"]
+    assert "1.5R" in b["rule"] and "180 minutes" in b["rule"] and "narrower than 0.5 ATR" in b["rule"]
+    assert tables.strategy_label("scalp_reversion") == "⚡ Scalp: band fade"
+    assert tables.strategy_label("scalp_breakout") == "⚡ Scalp: US-open breakout"
     cards = {c["symbol"]: c for c in tables.market_watch(demo_state(), CAPS, ENABLED)}
     assert cards["XAUUSD"]["scalping"] and (cards["XAUUSD"]["scalp_today"], cards["XAUUSD"]["scalp_day_cap"]) == (2, 10)
     assert not cards["EURUSD"]["scalping"]

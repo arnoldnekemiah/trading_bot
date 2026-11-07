@@ -10,7 +10,7 @@ import copy
 from pathlib import Path
 
 from bot.config import CONFIG_MODELS, RiskConfig, load_risk_config, load_strategy_config, validate_config
-from bot.instruments import NO_CRYPTO, is_crypto
+from bot.instruments import crypto_refused, is_crypto
 
 
 class ConfigChangeRefused(ValueError):
@@ -158,17 +158,17 @@ def set_symbols(repo, name: str, symbols: list[str], *, max_spread: dict[str, fl
 
     Returns (strategy version, risk version or None). Refuses (ConfigChangeRefused), saving nothing, when a newly
     enabled symbol has no max spread in the active risk config and none is given in `max_spread`: that value is
-    the owner's decision. Refuses a crypto pair that is newly asked for (never traded); one still in the active
-    version is dropped.
+    the owner's decision. Refuses a crypto pair that is newly asked for (never traded, apart from a scalping
+    strategy on BTCUSD, FR-52); one still in the active version is dropped.
     """
     if name == "risk" or name not in CONFIG_MODELS:
         raise ConfigChangeRefused(f"unknown strategy {name!r}; choose from {strategy_names()}")
     _, data = active_or_seed(repo, name, config_dir)
     given = {k.upper(): v for k, v in (overrides or {}).items()}
     symbols = [s.upper() for s in symbols]
-    if asked := [s for s in symbols if is_crypto(s) and s not in set(data.get("symbols") or [])]:
-        raise ConfigChangeRefused(f"{', '.join(asked)}: {NO_CRYPTO}")
-    symbols = [s for s in symbols if not is_crypto(s)]
+    if asked := [why for s in symbols if s not in set(data.get("symbols") or []) and (why := crypto_refused(s, name))]:
+        raise ConfigChangeRefused("; ".join(asked))
+    symbols = [s for s in symbols if not crypto_refused(s, name)]
     new = [s for s in symbols if s not in set(data.get("symbols") or [])]
     overrides = {k: v for k, v in (data.get("overrides") or {}).items() if k in symbols}
     if from_yaml and symbols:
