@@ -12,16 +12,74 @@ from datetime import UTC, datetime, timedelta
 from loguru import logger
 
 from bot.analysis import ai_trading, forex_open
+from bot.bus import OWNER_ACCOUNT, EventType
 from bot.config import parse_hhmm
 from bot.news import pre_news_warnings
-from bot.telegram_text import briefing_text, chunks, format_daily_summary
+from bot.telegram_text import briefing_text, chunks, event_stale, format_daily_summary, format_event
+
+ADMIN_COPY_CONSUMER = "telegram_admin"  # this service's cursor on the other bots' event streams
 
 
 class ScheduleMixin:
     async def watchdog(self, app, every_s: float = 10) -> None:
+        n = 0
         while True:
             await asyncio.sleep(every_s)
             await self.watchdog_once(app)
+            n += 1
+            if n % 3 == 0:  # the other bots: twice a minute is plenty
+                try:
+                    await self.watch_others_once(app)
+                    await self.relay_admin_copies_once(app)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error("watching the other bots failed: {}", e)
+
+    def other_bots(self) -> list[tuple[str, str, object]]:
+        """(key, name, bus) of every bot other than the administrator's own: the signal engine and each active
+        client account's executor."""
+        out = [("central", "Signal engine", self.bus.central())]
+        for a in (self.repo.accounts(status="active") if self.repo is not None else []):
+            if a.id != OWNER_ACCOUNT:
+                out.append((f"acct:{a.id}", f"Account #{a.id} {a.label}", self.bus.for_account(a.id)))
+        return out
+
+    async def watch_others_once(self, app) -> None:
+        """FR-56: tell the administrator when a client's bot or the signal engine stops answering, and when it is
+        back. Only on a change, and never for a bot that was never seen (an account whose executor never ran):
+        the administrator's own bot has watchdog_once."""
+        seen = self.__dict__.setdefault("_others_alive", {})
+        for key, name, bus in await asyncio.to_thread(self.other_bots):
+            hb = await asyncio.to_thread(bus.heartbeat)
+            age = None if hb is None else time.time() - hb["ts"]
+            alive = age is not None and age <= self.settings.heartbeat_stale_s
+            was = seen.get(key)
+            if was is True and not alive:
+                await self.send(app, f"🚨 {name}: its bot stopped answering {age:.0f} s ago. Its open trades keep "
+                                     "their SL/TP at the broker; it will start in Off.", key=f"other-down:{key}")
+            elif was is False and alive:
+                mode = str((hb or {}).get("mode") or "?").upper()
+                await self.send(app, f"💚 {name}: its bot is back (mode {mode}).", key=f"other-up:{key}")
+            if age is not None:  # never seen: nothing to compare with yet
+                seen[key] = alive
+
+    async def relay_admin_copies_once(self, app) -> int:
+        """FR-56: the administrator also reads what goes wrong on the other bots: their errors and their
+        fall-backs to Off, named by account. Read with this service's own cursor on each bot's event stream (the
+        client's chat has another cursor), so nothing depends on the client having linked Telegram."""
+        n = 0
+        for key, name, bus in await asyncio.to_thread(self.other_bots):
+            for entry_id, ev in await asyncio.to_thread(bus.read_events, ADMIN_COPY_CONSUMER, 50, None):
+                if ev.get("type") in (EventType.ERROR, EventType.LIMIT_BREACH) and not event_stale(ev, time.time()):
+                    out = format_event(ev)
+                    if out:
+                        # the bot is part of the key: two bots' streams can hold the same entry id (same
+                        # millisecond), and one bot's event must never pass for a repeat of another's
+                        await self.send(app, f"[{name}] {out[0]}", key=f"copy:{key}:{entry_id}")
+                        n += 1
+                await asyncio.to_thread(bus.set_events_cursor, ADMIN_COPY_CONSUMER, entry_id)
+        return n
 
     async def watchdog_once(self, app) -> None:
         """One look at the bot from outside. Three different things, each said as what it is: Redis cannot be
@@ -146,7 +204,13 @@ class ScheduleMixin:
             window = {"status": "closed", "closed_start": start, "closed_end": at, "limit": 100_000}
             live = await asyncio.to_thread(lambda: self.own.trades_frame(kind="live", **window))
             paper = await asyncio.to_thread(lambda: self.own.trades_frame(kind="paper", **window))
-            await self.send(app, format_daily_summary(summarize(live), summarize(paper), f"{at:%Y-%m-%d}"))
+            text = format_daily_summary(summarize(live), summarize(paper), f"{at:%Y-%m-%d}")
+            usage = await asyncio.to_thread(self.bus.usage, f"{at:%Y%m%d}")
+            if usage["calls"]:  # what the conversation cost today (FR-56)
+                tokens = usage["prompt_tokens"] + usage["completion_tokens"]
+                text += (f"\nAssistant today: {usage['calls']} model answers, {tokens:,} tokens"
+                         + (f", ${usage['cost']:.2f}" if usage["cost"] else ""))
+            await self.send(app, text)
             await self.send_report(app, start, at, "Daily report", f"Daily report {at:%Y-%m-%d}", by="close")
         except Exception as e:
             logger.error("daily summary failed: {}", e)

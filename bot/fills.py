@@ -7,7 +7,9 @@ When SL and TP are both inside one bar we assume SL first (conservative).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Literal
 
 from bot.domain import Side
@@ -123,3 +125,62 @@ def exit_label(side: Side, entry: float, initial_sl: float, sl: float) -> str:
     if sl == initial_sl:
         return "sl"
     return "be" if sl == entry else "trail"
+
+
+def stop_label(side: Side, entry: float, initial_sl: float | None, sl: float | None, reason: str) -> str:
+    """The exit reason of a live trade the broker closed at its stop: "be" or "trail" when the bot had moved the
+    stop in the trade's favour (as the paper tracker and the backtester call it, FR-56), else `reason` unchanged.
+    A stop widened by hand (moved against the trade) stays "sl"."""
+    if reason != "sl" or sl is None or initial_sl is None or (sl - initial_sl) * side.sign <= 0:
+        return reason
+    return exit_label(side, entry, initial_sl, sl)
+
+
+@dataclass
+class TradeManager:
+    """The management of one open trade after each closed fine (M1) bar: the stale check, once, then break-even and
+    trailing. The one implementation of the backtester, the paper tracker and the live bot (FR-56), so the stop
+    moves at the same moments, by the same rule, in all three. The live bot used to check on every tick, 0.5 s
+    apart, which moved stops earlier than anything the lab had tested.
+
+    `m`: the strategy's Management settings; `tf`: the strategy's bar length (the stale wait is counted in those
+    bars); `sl`: the stop in force, moved in place; `round_price`: the symbol's price rounding. Partial
+    take-profits and the exits at SL / TP / time stay with the caller: they are fills, not stop moves."""
+
+    side: Side
+    entry: float
+    initial_sl: float
+    m: object
+    open_time: datetime
+    tf: timedelta
+    round_price: Callable[[float], float]
+    sl: float | None = None
+    stale_checked: bool = False
+
+    def __post_init__(self) -> None:
+        if self.sl is None:
+            self.sl = self.initial_sl
+        step_r = getattr(self.m, "min_step_r", None)
+        self.min_step = (step_r or 0.0) * abs(self.entry - self.initial_sl)
+
+    def after_bar(self, bar_end: datetime, close_px: float, atr_now: float | None) -> str | None:
+        """After a closed fine bar that hit neither SL nor TP. `close_px`: the bar's closing price on the closing
+        side (bid for a buy, ask for a sell); `atr_now`: the ATR of the strategy timeframe known at `bar_end`
+        (None or NaN: no trailing yet). Returns "stale" when the trade is to be closed at `close_px` now;
+        otherwise None, with `self.sl` moved if the rules moved it."""
+        m = self.m
+        if m.stale_after_bars and not self.stale_checked and bar_end >= self.open_time + m.stale_after_bars * self.tf:
+            self.stale_checked = True  # once: a trade in profit at the check runs on
+            if stale(self.side, self.entry, self.initial_sl, close_px, m.stale_min_r):
+                return "stale"
+        if m.breakeven_at_r is None and m.trail_atr_mult is None:
+            return None
+        ok = atr_now is not None and atr_now == atr_now
+        trail = atr_now * m.trail_atr_mult if m.trail_atr_mult is not None and ok else None
+        new = managed_sl(self.side, self.entry, self.initial_sl, self.sl, close_px, m.breakeven_at_r, trail,
+                         m.trail_after_r)
+        if new is not None:
+            new = self.round_price(new)
+            if abs(new - self.sl) >= self.min_step:
+                self.sl = new
+        return None

@@ -109,6 +109,9 @@ def test_clients_cannot_use_admin_routes(api):
         kw = {"json": {"strategy": "x", "enabled": True}} if method == "post" and path in ("/switches",
                                                                                           "/scalping") else {}
         assert getattr(client, method)(path, headers=h, **kw).status_code == 403, path
+    # FR-56: the analysis and taking a setup are the administrator's (as in Telegram)
+    assert client.post("/analyze", json={"symbol": "EURUSD"}, headers=h).status_code == 403
+    assert client.post("/setups/9f3a1c0b7d2e/take", json={"confirmed": True}, headers=h).status_code == 403
 
 
 def test_clients_see_only_their_own_accounts(api):

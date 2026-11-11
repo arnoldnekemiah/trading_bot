@@ -62,3 +62,28 @@ def percentile_rank(series: pd.Series, value: float) -> float:
     if s.empty:
         return float("nan")
     return float((s < value).mean() * 100)
+
+
+class AtrAsOf:
+    """The ATR of a strategy's own timeframe as it was known at any moment: the value of the last bar that had
+    closed by then. One lookup for the backtester, the paper tracker and the live bot (FR-56), so a trailing stop
+    is the same distance in all three: the strategy's `atr_period` on the strategy's bars (the live bot used
+    ATR(14) on 50 bars whatever the strategy said)."""
+
+    def __init__(self, bars: pd.DataFrame, tf_seconds: float, period: int = 14):
+        # both in nanoseconds: the exports mix datetime64[ms] (M1) and [us] (resampled bars)
+        self._ends = bars.index.as_unit("ns").asi8 + int(tf_seconds * 1e9) if len(bars) else np.array([], dtype="int64")
+        self._values = atr(bars, period).to_numpy(float) if len(bars) else np.array([], dtype=float)
+
+    def at_ns(self, when_ns: int) -> float:
+        """The ATR known at `when_ns` (UTC nanoseconds); NaN before the first full period."""
+        j = int(np.searchsorted(self._ends, when_ns, side="right")) - 1
+        return float(self._values[j]) if j >= 0 else float("nan")
+
+    def at(self, when) -> float:
+        return self.at_ns(int(pd.Timestamp(when).as_unit("ns").value))
+
+    @property
+    def last_end_ns(self) -> int | None:
+        """When the newest bar it knows closed (to decide when to read the bars again)."""
+        return int(self._ends[-1]) if len(self._ends) else None

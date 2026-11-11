@@ -66,6 +66,10 @@ class Settings(BaseSettings):
     openrouter_fallback_models: str = "anthropic/claude-haiku-5.5"  # comma-separated, tried in order on errors
     openrouter_app_url: str = "http://localhost:8501"  # sent as HTTP-Referer (OpenRouter app attribution)
     assistant_history_messages: int = 20  # remembered messages per chat (user + assistant)
+    # FR-56: what the conversation may cost. 0 = no cap (the owner sets one); the usage is counted either way and
+    # shown in the daily summary. Commands never depend on it
+    assistant_daily_usd_cap: float = 0.0
+    assistant_max_per_minute: int = 10  # plain messages answered per chat per minute
 
     config_dir: Path = PROJECT_ROOT / "config"
     log_dir: Path = PROJECT_ROOT / "logs"
@@ -386,6 +390,9 @@ class Management(BaseModel):
     # stale exit: close a trade that is less than stale_min_r R in profit stale_after_bars strategy bars after entry
     stale_after_bars: int | None = Field(None, ge=1)
     stale_min_r: float = Field(0.3, ge=0)
+    # a stop is only moved when the move is at least this many R (the trade's initial risk): without it every small
+    # improvement of a trailing stop is one more modify request at the broker. Null = any improvement (FR-56)
+    min_step_r: float | None = Field(None, gt=0)
 
     @property
     def enabled(self) -> bool:

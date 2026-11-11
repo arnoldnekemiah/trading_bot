@@ -198,6 +198,19 @@ def _shift_market(env, monkeypatch, shift: float):
     monkeypatch.setattr(env.broker, "tick", moved)
 
 
+def _shift_bars(env, monkeypatch, shift: float):
+    """Move the mock's M1 bars by `shift` too (stop management reads closed M1 bars, FR-56)."""
+    real = env.broker.bars_range
+
+    def moved(name, timeframe, start, end):
+        bars = real(name, timeframe, start, end)
+        for col in ("open", "high", "low", "close"):
+            bars[col] = (bars[col] + shift).round(5)
+        return bars
+
+    monkeypatch.setattr(env.broker, "bars_range", moved)
+
+
 def test_approve_revalidates_price(env, monkeypatch):
     env.complete_risk()
     env.engine.handle_command(cmd("set_mode", mode="approve"))
@@ -1048,7 +1061,11 @@ def test_live_break_even_moves_the_stop_at_the_broker(env, monkeypatch):
     (pos,) = env.client.positions()
     assert pos.sl == pytest.approx(trade.initial_sl)
     _shift_market(env, monkeypatch, 0.0015)  # the stop is 20 pips: 15 pips in profit is past 0.5R
+    _shift_bars(env, monkeypatch, 0.0015)
     _safe_tick(env, minutes=0, wall_s=1)
+    (pos,) = env.client.positions()
+    assert pos.sl == pytest.approx(trade.initial_sl)  # FR-56: not on a tick; on the close of an M1 bar, as the lab
+    _safe_tick(env, minutes=1, wall_s=1)
     (pos,) = env.client.positions()
     assert pos.sl == pytest.approx(pos.price_open) and pos.sl > trade.initial_sl
     (trade,) = env.repo.open_trades("live")

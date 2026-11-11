@@ -50,14 +50,14 @@ from bot.domain import AccountTradeMode, Mode, Position, Side, Signal, Timeframe
 from bot.engine_ai import AiEntry, AiMixin
 from bot.engine_analysis import AnalysisMixin
 from bot.feed import SignalFeed
-from bot.fills import profit_r, stale
-from bot.indicators import atr, vol_ratio
+from bot.fills import TradeManager, profit_r
+from bot.indicators import AtrAsOf, vol_ratio
 from bot.instruments import NO_CRYPTO, ai_pairs, client_symbols, crypto_refused, is_crypto, without_crypto
 from bot.market import CandleTracker, closed_bars
 from bot.modes import ModeController
 from bot.mt5_client import MT5Client
 from bot.news import event_dict, feed_text, symbol_currencies
-from bot.orders import OrderManager, managed_sl, signal_id_from_comment
+from bot.orders import OrderManager, signal_id_from_comment
 from bot.paper import PaperTracker
 from bot.reconciler import Reconciler
 from bot.reporting.charts import chart_from_bars
@@ -122,6 +122,18 @@ def http_ping(url: str) -> None:
         urllib.request.urlopen(url, timeout=10).close()  # noqa: S310
     except Exception as e:
         logger.warning("healthcheck ping failed: {}", e)
+
+
+@dataclass
+class Managed:
+    """The live management state of one position: its trade manager (bot.fills.TradeManager, the same object the
+    backtester and the paper tracker run) and the end of the last M1 bar it has seen."""
+
+    mgr: TradeManager
+    last: datetime
+
+
+ATR_REREAD_S = 30.0  # the strategy-timeframe bars behind a trailing stop's ATR are read again at most this often
 
 
 @dataclass
@@ -196,6 +208,9 @@ class Engine(AnalysisMixin, AiMixin):
         # (position ticket, "close" | "partial" | "modify") -> the action that keeps failing and when to try again
         self._retries: dict[tuple[int, str], Retry] = {}
         self._managing: dict | None = None  # the bot's open trades it manages: {positions, next_time_exit}
+        self._managed: dict[int, Managed] = {}  # position ticket -> its live management state (FR-56)
+        # (strategy, symbol) -> (wall time read, the ATR of the strategy timeframe as known at any moment)
+        self._atr_asof: dict[tuple[str, str], tuple[float, AtrAsOf | None]] = {}
         self._cfg_seen: dict[str, int] = {}  # the active config versions last looked at (refresh_configs)
         self.ai_auto = False  # AI scanner (FR-36): off at every boot, like the mode; only the owner switches it on
         # the AI scanner's entry plans waiting for their price (FR-41), id -> plan; in memory only, so a restart
@@ -1233,6 +1248,8 @@ class Engine(AnalysisMixin, AiMixin):
         open_tickets = {p.ticket for p in positions}
         for key in [k for k in self._retries if k[0] not in open_tickets]:  # the position is gone: nothing to retry
             del self._retries[key]
+        for ticket in [k for k in self._managed if k not in open_tickets]:
+            del self._managed[ticket]
         mine = [trades[p.ticket] for p in positions if p.ticket in trades]
         exits = [t.expires_at for t in mine if t.expires_at is not None]
         self._managing = {"positions": len(mine),
@@ -1273,39 +1290,70 @@ class Engine(AnalysisMixin, AiMixin):
                     else:
                         self._retry_failed((p.ticket, "partial"), f"partial close of {p.symbol} {p.ticket}", out)
                     continue
-            # FR-48 stale exit: after the waiting time, a trade still under stale_min_r R is closed
-            if mgmt.stale_after_bars is not None and now >= p.time + mgmt.stale_after_bars * tf \
-                    and stale(p.side, p.price_open, t.initial_sl, price, mgmt.stale_min_r):
-                self._try_close(p, "stale", now)
+            if mgmt.stale_after_bars is None and mgmt.breakeven_at_r is None and mgmt.trail_atr_mult is None:
                 continue
-            if mgmt.breakeven_at_r is None and mgmt.trail_atr_mult is None:
-                continue
-            trail = None
-            if mgmt.trail_atr_mult is not None:
-                bars = closed_bars(self.client, p.symbol, cfg.timeframe, 50, now)
-                trail = float(atr(bars).iloc[-1]) * mgmt.trail_atr_mult if len(bars) > 20 else None
-            new_sl = managed_sl(p.side, p.price_open, t.initial_sl, p.sl, price, mgmt.breakeven_at_r, trail,
-                                mgmt.trail_after_r)
-            if new_sl is not None and self._retry_due((p.ticket, "modify")):
-                out = self.orders.modify(p, new_sl, p.tp, t.signal_id)
+            # FR-56: the stale exit, break-even and trailing run once per CLOSED M1 bar in bot.fills.TradeManager,
+            # exactly as the backtester and the paper tracker run them. They used to run on every tick, 0.5 s
+            # apart, with ATR(14) whatever the strategy's period: stops moved earlier than anything the lab tested.
+            st = self._managed.get(p.ticket)
+            if st is None:  # first sight (a new trade, or after a restart): from the stop the broker holds now
+                st = self._managed[p.ticket] = Managed(
+                    TradeManager(p.side, p.price_open, t.initial_sl, mgmt, open_time=p.time, tf=tf,
+                                 round_price=spec.round_price, sl=p.sl or t.initial_sl),
+                    last=pd.Timestamp(now).floor("min").to_pydatetime())
+            mgr = st.mgr
+            if p.sl and (p.sl - mgr.sl) * p.side.sign > 0:  # tightened by hand at the broker: start from there
+                mgr.sl = p.sl
+            if now - st.last >= timedelta(minutes=1):
+                m1 = self.client.bars_range(p.symbol, "M1", st.last, now)
+                m1 = m1[(m1.index >= pd.Timestamp(st.last)) & (m1.index + timedelta(minutes=1) <= pd.Timestamp(now))]
+                atr_of = self._strategy_atr(self.magics.get(p.magic, ""), p.symbol, cfg, now) \
+                    if mgmt.trail_atr_mult is not None and len(m1) else None
+                is_stale = False
+                for ts, r in m1.iterrows():
+                    bar_end = ts.to_pydatetime() + timedelta(minutes=1)
+                    close_px = float(r["close"]) + (float(r["spread"]) * spec.point if p.side is Side.SELL else 0.0)
+                    if mgr.after_bar(bar_end, close_px, atr_of.at(bar_end) if atr_of is not None else None) == "stale":
+                        is_stale = True
+                        break
+                if len(m1):
+                    st.last = m1.index[-1].to_pydatetime() + timedelta(minutes=1)
+                if is_stale:
+                    self._try_close(p, "stale", now)
+                    continue
+            want = spec.round_price(mgr.sl)
+            held = spec.round_price(p.sl) if p.sl else None
+            # one modify, and only when the stop the broker holds really differs after rounding and would improve
+            if (held is None or (want - held) * p.side.sign > 0) and self._retry_due((p.ticket, "modify")):
+                out = self.orders.modify(p, want, p.tp, t.signal_id)
                 if out.ok:
                     self._retry_done((p.ticket, "modify"))
-                    self.repo.update_trade(t.id, sl=spec.round_price(new_sl))
+                    self.repo.update_trade(t.id, sl=want)
                 else:  # a stop too close to the price (our own refusal) is ordinary: wait, no error row
                     self._retry_failed((p.ticket, "modify"), f"stop move of {p.symbol} {p.ticket}", out,
                                        record=out.retcode != rc.LOCAL_REFUSED)
 
+    def _strategy_atr(self, strategy: str, symbol: str, cfg: StrategyConfig, now: datetime) -> AtrAsOf | None:
+        """The ATR of the strategy's own timeframe and `atr_period`, as known at any moment (bot.indicators
+        AtrAsOf): what a trailing stop's distance is measured in, live, in paper trades and in the backtester."""
+        key, w = (strategy, symbol), self.wall()
+        cached = self._atr_asof.get(key)
+        if cached is not None and w - cached[0] < ATR_REREAD_S:
+            return cached[1]
+        period = int(getattr(cfg.params_for(symbol), "atr_period", 14) or 14)
+        bars = closed_bars(self.client, symbol, cfg.timeframe, max(50, 20 * period), now)
+        out = AtrAsOf(bars, Timeframe(cfg.timeframe).seconds, period) if len(bars) > period else None
+        self._atr_asof[key] = (w, out)
+        return out
+
     def _management(self, strategy: str, symbol: str) -> tuple | None:
-        """(Management, ATR of the strategy timeframe, the timeframe) for paper trades of a strategy with any
-        management rule (break-even, trailing, partial take-profit, stale exit)."""
+        """(Management, the ATR of the strategy timeframe as known at any moment, the timeframe) for paper trades
+        of a strategy with any management rule (break-even, trailing, partial take-profit, stale exit)."""
         cfg = self.strat_cfgs.get(strategy)
         m = getattr(cfg.params_for(symbol), "management", None) if cfg is not None else None
         if m is None or not m.enabled:
             return None
-        a = None
-        if m.trail_atr_mult is not None:
-            bars = closed_bars(self.client, symbol, cfg.timeframe, 50, self.now())
-            a = float(atr(bars).iloc[-1]) if len(bars) > 20 else None
+        a = self._strategy_atr(strategy, symbol, cfg, self.now()) if m.trail_atr_mult is not None else None
         return m, a, timedelta(seconds=Timeframe(cfg.timeframe).seconds)
 
     def close_position(self, p: Position, reason: str) -> bool:

@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from api.access import scope_for
 from api.auth import decode_token, principal_for
 from api.deps import CommandPending
-from api.routes import accounts, admin, backtests, configs, control, read, session
+from api.routes import accounts, admin, analysis, backtests, configs, control, read, session
 from bot.bus import Bus
 from bot.config import Settings, get_settings
 from db.repo import Repo
@@ -44,6 +44,7 @@ def create_app(settings: Settings | None = None, repo: Repo | None = None, bus: 
     app.include_router(session.router)
     app.include_router(read.router)
     app.include_router(control.router)
+    app.include_router(analysis.router)
     app.include_router(configs.router)
     app.include_router(backtests.router)
     app.include_router(admin.router)

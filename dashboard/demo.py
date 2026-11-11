@@ -259,6 +259,50 @@ def demo_drift() -> list[dict]:
              "win_rate": 0.42, "run_id": None, "drift": [], "enough": True, "significant": False, "z": None}]
 
 
+DEMO_SETUP = "9f3a1c0b7d2e"  # the id of the one setup the demo analysis shows
+
+
+def demo_analysis(symbol: str = "XAUUSD", now: datetime = FIXED_NOW) -> dict:
+    """The `data` of POST /analyze (the bot's ANALYZE answer, FR-32, FR-56): the view of one pair, every
+    strategy's verdict and plan, and one rule setup that triggers now with the id it is taken by."""
+    gold = symbol == "XAUUSD"
+    px, step = (4046.8, 1.6) if gold else (1.0842, 0.0004)
+    atr = round(step * 5, 4)
+
+    def lv(mult: float) -> float:
+        return round(px + mult * atr, 5)
+
+    trend = {tf: {"bias": bias, "above_ema": bias == "up", "ema_period": 50, "ema_slope_atr": slope,
+                  "structure": structure, "break": ""}
+             for tf, bias, slope, structure in (("H4", "down", -0.42, "lower highs, lower lows"),
+                                                ("H1", "down", -0.18, "lower highs"),
+                                                ("M15", "sideways", 0.03, "inside yesterday's range"))}
+    setup = {"side": "sell", "entry": px, "sl": lv(1.4), "tp": lv(-2.8), "rr": 2.0,
+             "reason": "touched bearish block, rejection candle", "tradable": True, "setup_id": DEMO_SETUP,
+             "expires_in": 300, "candle_utc": _iso(now - timedelta(minutes=4))}
+    strategies = [
+        {"strategy": "order_block", "timeframe": "M15", "enabled": symbol in ENABLED["order_block"],
+         "decision": "touched bearish block, rejection candle", "signal": setup,
+         "plan": [f"SELL zone {lv(0.2)}-{lv(1.0)}: entry ~{px} SL {lv(1.4)} TP {lv(-2.8)} (0.2 ATR away)"]},
+        {"strategy": "session_breakout", "timeframe": "M15", "enabled": symbol in ENABLED["session_breakout"],
+         "decision": "no close beyond the Asian range yet",
+         "plan": [f"Asian range {lv(-1.6)} - {lv(1.9)}", "buys a close above it, sells a close below it"],
+         "levels": {"range high": lv(1.9), "range low": lv(-1.6)}},
+        {"strategy": "volume_profile", "timeframe": "M15", "enabled": symbol in ENABLED["volume_profile"],
+         "decision": "outside its entry hours"}]
+    return {"symbol": symbol, "time": _iso(now), "bid": px, "ask": round(px + step / 8, 5),
+            "spread_points": 212.0 if gold else 9.0, "max_spread_points": CAPS.get(symbol),
+            "spread_ok": True, "market_open": True, "is_crypto": False, "sessions": ["London", "New York"],
+            "trend": trend, "bias": "down", "atr": {"H1": atr, "M15": round(atr / 2, 5)},
+            "levels": {"prev day high": lv(3.1), "prev day low": lv(-2.4)},
+            "nearby": {"above": [{"name": "prev day high", "price": lv(3.1), "distance_atr": 3.1}],
+                       "below": [{"name": "prev day low", "price": lv(-2.4), "distance_atr": 2.4}]},
+            "events": [{"time": _iso(now + timedelta(hours=4.9)), "currency": "USD", "impact": "high",
+                        "title": "Federal Funds Rate"}],
+            "strategies": strategies, "mode": "auto",
+            "chart": {**_candles(now - timedelta(hours=30), 120, px + 6 * step, step), "timeframe": "M15"}}
+
+
 def demo_activity(user_id: int, now: datetime = FIXED_NOW) -> list[dict]:
     """GET /admin/users/{id}/activity (FR-51)."""
     email = next((u["email"] for u in demo_users(now) if u["id"] == user_id), "ann@example.com")
@@ -340,7 +384,10 @@ class DemoApi:
 
     `sim` is the little the buttons change, so a page shows what it just did (FR-54): the bot's mode, whether it
     is online, its switches, how old a stopped bot's last state is (`state_age_s`), the answer a saved config's
-    reload gets (`reload`), and `fail` ({path: message}: that POST or PUT is refused), for the page tests."""
+    reload gets (`reload`), and `fail` ({path: message}: that POST or PUT is refused), for the page tests. FR-56:
+    why the bot is Off (`off_reason`, with `managing_in_off` and `close_retrying`, published while its mode is
+    off), the `resume` the API offers, the late answers of commands (`late`: {command id: answer}), and the answer
+    a Take gets (`take`)."""
 
     base, token = "demo", "demo"
 
@@ -352,7 +399,9 @@ class DemoApi:
         self._cfg = _configs()
         # a dict on purpose: scoped() copies the object and every copy must share it
         self.sim: dict[str, Any] = {"mode": "off" if empty else "auto", "online": not empty, "switches": None,
-                                    "state_age_s": 600.0, "reload": dict(RELOADED), "fail": {}}
+                                    "state_age_s": 600.0, "reload": dict(RELOADED), "fail": {},
+                                    "off_reason": None, "managing_in_off": None, "close_retrying": [],
+                                    "resume": None, "late": {}, "take": None}
 
     def me(self) -> dict:
         accts = [] if self.empty else demo_accounts(self.now)
@@ -397,9 +446,14 @@ class DemoApi:
             if not online:  # a stopped bot: its last state stays, and gets older
                 state["ts"] = time.time() - float(sim["state_age_s"])
             age = max(0.0, time.time() - state["ts"])
+            off = sim["mode"] == "off"
+            state["off_reason"] = sim["off_reason"] if off else None
+            state["managing_in_off"] = sim["managing_in_off"] if off else None
+            state["close_retrying"] = list(sim["close_retrying"])
         beat = None if self.empty else (1.4 if online else float(sim["state_age_s"]))
+        resume = sim["resume"] if online and sim["mode"] == "off" else None  # the API's rule decides; here: given
         return {"online": online, "heartbeat_age_s": beat, "heartbeat": None, "state": state, "mode": sim["mode"],
-                "ai_scan": None, "state_age_s": age, "stale_after_s": 20.0, "stale": not online}
+                "ai_scan": None, "state_age_s": age, "stale_after_s": 20.0, "stale": not online, "resume": resume}
 
     def _approvals(self, params: dict) -> list:
         if self.empty:
@@ -532,6 +586,10 @@ class DemoApi:
         }
         if path in exact:
             return exact[path](params)
+        if path.startswith("/commands/"):  # the late answer of a command the bot had not answered (FR-55)
+            late = self.sim["late"].get(path.split("/")[2])
+            return ({"status": "done", "data": {}, **late, "command_id": path.split("/")[2]} if late else
+                    {"status": "pending", "command_id": path.split("/")[2], "online": bool(self.sim["online"])})
         for prefix, handler in (("/configs/", self._config), ("/trades/", self._trade),
                                 ("/backtests/", self._compare), ("/admin/users/", self._activity)):
             if path.startswith(prefix):
@@ -554,6 +612,8 @@ class DemoApi:
         from dashboard.client import ApiError
 
         kind = {"/mode": "set_mode", "/stop": "stop", "/close-all": "close_all"}.get(path)
+        if kind is None and path.startswith("/setups/") and path.endswith("/take"):
+            kind = "execute_setup"  # taking a setup adds risk: the same rule (FR-56, api/routes/analysis.py)
         if kind is None or body.get("confirmed") or not self.sim["online"]:
             return
         if commands.needs_confirm(kind, body, self.sim["mode"]):
@@ -580,6 +640,19 @@ class DemoApi:
         if path.startswith("/signals/"):
             done = "order sent" if path.endswith("/approve") else "rejected"
             return {"ok": True, "message": done, "data": {"mode": sim["mode"]}}
+        if path == "/analyze":  # the bot's reading of one pair (FR-56)
+            sym = str(body.get("symbol", "")).upper()
+            return {"ok": True, "message": f"{sym} analysed", "data": demo_analysis(sym, self.now)}
+        if path.startswith("/setups/") and path.endswith("/take"):
+            setup_id = path.split("/")[2]
+            if sim["take"] is not None:  # what a test wants the bot to answer
+                return {"data": {"setup_id": setup_id, "mode": sim["mode"]}, **sim["take"]}
+            if sim["mode"] not in ("approve", "auto"):
+                return {"ok": False, "message": f"mode is {sim['mode']}: switch to Approve or Auto first",
+                        "data": {"code": "mode", "setup_id": setup_id, "mode": sim["mode"]}}
+            return {"ok": True, "message": "SELL XAUUSD @ 4046.8 sl 4058.0 tp 4024.4: sent, 0.04 lots risking "
+                                           "52.20 (0.5%)",
+                    "data": {"code": "sent", "setup_id": setup_id, "signal_id": setup_id, "mode": sim["mode"]}}
         return None
 
     def post(self, path: str, json: dict | None = None) -> Any:

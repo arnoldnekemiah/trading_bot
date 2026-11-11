@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from loguru import logger
 
 from bot.domain import DealEntry, DealReason, Position, Side
-from bot.fills import r_multiple
+from bot.fills import r_multiple, stop_label
 from bot.market import chart_payload
 from bot.mt5_client import MT5Client
 from bot.orders import signal_id_from_comment
@@ -109,8 +109,12 @@ class Reconciler:
         requested = self.pending_requested.pop(trade.position_ticket, None)
         side = Side(trade.side)
         mfe, mae = self.excursions(trade, close_time)
+        # FR-56: a stop the bot had moved in the trade's favour is "be" (at the entry) or "trail", as the paper
+        # tracker and the backtester call it, so exit reasons compare across the three. A stop widened by hand
+        # stays "sl". The slippage below is still measured against the stop level the broker held ("sl").
+        label = stop_label(side, trade.open_price, trade.initial_sl, trade.sl, reason)
         info = {
-            "close_time": close_time, "close_price": round(price, 6), "close_reason": reason,
+            "close_time": close_time, "close_price": round(price, 6), "close_reason": label,
             "profit": round(sum(d.profit for d in deals), 2), "commission": round(sum(d.commission for d in deals), 2),
             "swap": round(sum(d.swap for d in deals), 2),
             "r_multiple": round(r_multiple(side, trade.open_price, price, trade.initial_sl), 3),

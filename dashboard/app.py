@@ -18,7 +18,7 @@ import streamlit as st
 
 from dashboard import login, nav, reads, ui
 from dashboard.client import Api, ApiError, ApiUnreachable
-from dashboard.common import MODE_LABEL, clear_session, is_live
+from dashboard.common import MODE_LABEL, clear_session, go_to, is_live
 
 STATIC = Path(__file__).resolve().parent / "static"
 LOGO, MARK = str(STATIC / "logo.svg"), str(STATIC / "mark.svg")
@@ -36,6 +36,34 @@ def _sidebar_status(api: Api) -> dict:
     state = s.get("state") or {}
     return {"mode": s.get("mode", "off"), "online": s.get("online"), "account": state.get("account") or {},
             "waiting": state.get("pending_approvals") or 0}
+
+
+@st.fragment(run_every="5s")
+def _sidebar_bot(on_live: bool) -> None:
+    """The viewed account's bot in the sidebar of EVERY page, re-read every 5 s (FR-56): its mode, whether it is
+    online, and trade ideas waiting for a Yes or No, with a button to the Live page where they are answered.
+    They used to show on Live only, and the sidebar stood still until the next click. Read-only: it sends
+    nothing; the button only opens a page."""
+    s = _sidebar_status(Api.from_session())
+    if not s:
+        return
+    acc = s["account"]
+    items = [(f"{MODE_LABEL.get(s['mode'], s['mode']).upper()}" if s["online"] else "OFFLINE",
+              ui.mode_tone(s["mode"]) if s["online"] else "red", ui.MODE_ICON.get(s["mode"]) if s["online"] else None),
+             ("online" if s["online"] else "bot not running", "green" if s["online"] else "red")]
+    if s["waiting"] and s["online"]:
+        items.append((f"{s['waiting']} waiting for Yes/No", "orange", ":material/pending_actions:"))
+    viewed = st.session_state.get("account_id")
+    if st.session_state.get("role") == "admin" and viewed:  # a client's account: say whose bot this is
+        row = next((x for x in (st.session_state.get("me") or {}).get("accounts") or [] if x.get("id") == viewed), {})
+        st.caption(f"Account #{viewed} {ui.account_label(row) if row else ''}".strip())
+    ui.badges(items)
+    if s["waiting"] and s["online"] and not on_live and st.button(
+            "Answer", key="sidebar_answer", type="primary", icon=":material/pending_actions:", width="stretch"):
+        go_to("live", account=st.session_state.get("account_id"))
+    if acc:
+        st.caption(f"{acc.get('login')} · {acc.get('server', '')} · {acc.get('trade_mode', '')}  \n"
+                   f"equity {acc.get('equity', 0):,.2f} {acc.get('currency', '')}")
 
 
 def _me() -> dict | None:
@@ -143,20 +171,9 @@ with st.sidebar:
                 ":material/shield_person:" if role == "admin" else ":material/person:")])
     if per_account:
         _pick_account(me)
-    api = Api.from_session()
-    s = _sidebar_status(api) if per_account and (role == "admin" or has_account) else {}
     st.divider()
-    if s:
-        acc = s["account"]
-        items = [(f"{MODE_LABEL.get(s['mode'], s['mode']).upper()}", ui.mode_tone(s["mode"]),
-                  ui.MODE_ICON.get(s["mode"])),
-                 ("online" if s["online"] else "OFFLINE", "green" if s["online"] else "red")]
-        if s["waiting"]:
-            items.append((f"{s['waiting']} waiting for Yes/No", "orange", ":material/pending_actions:"))
-        ui.badges(items)
-        if acc:
-            st.caption(f"{acc.get('login')} · {acc.get('server', '')} · {acc.get('trade_mode', '')}  \n"
-                       f"equity {acc.get('equity', 0):,.2f} {acc.get('currency', '')}")
+    if role == "admin" or has_account:  # on every page: the account the picker last chose (the administrator's
+        _sidebar_bot(navigation.title == "Live")  # own bot by default)
     if st.session_state.get("demo"):
         ui.badges([("DEMO DATA", "orange", ":material/science:")])
     left = st.session_state.get("recovery_warning")

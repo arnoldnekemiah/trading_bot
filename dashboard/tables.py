@@ -336,6 +336,12 @@ def attention_items(accounts: list[dict], users: list[dict], audit: list[dict], 
                 f"and Auto stay off", "risk_limits")
         if (a.get("status") == "active" or a.get("id") == 1) and not a.get("online"):
             add("red", "smart_toy", f"{name}: bot offline", "live", account=None if a["id"] == 1 else a["id"])
+        why = a.get("off_reason") or {}
+        if (a.get("mode") == "off" and a.get("online") and why.get("forced") and why.get("source") != "boot"):
+            # it switched itself off (a limit, a fault) and is still Off: a restart is not this, nor a person's Stop
+            add("red", "power_settings_new", f"{name}: fell back to Off {fmt.short(why.get('at'))}: "
+                f"{str(why.get('reason') or 'no reason recorded')[:160]}", "live",
+                account=None if a["id"] == 1 else a["id"])
         if a.get("status") == "pending":
             add("orange", "hourglass_top", f"{name}: waiting for activation", "accounts", manage=a["id"])
         if a.get("pending_approvals"):
@@ -364,6 +370,60 @@ def attention_items(accounts: list[dict], users: list[dict], audit: list[dict], 
             add("orange", "lock", f"{u['email']}: login locked after failed attempts", "users", user=u["id"])
     rank = {"red": 0, "orange": 1, "gray": 2}
     return sorted(out, key=lambda i: rank.get(i["tone"], 3))
+
+
+# --------------------------------------------------------------------------- FR-56: why the bot is Off
+
+
+def off_reason_lines(state: dict, now: datetime) -> tuple[str, list[str]]:
+    """(tone, lines) for the Live page's banner while the bot is Off, from its published `off_reason`: since
+    when, the reason, and who or what switched it; after a restart also what was in force before it; and what the
+    bot still does while Off. The same facts and words as Telegram's /status (bot.telegram_text.off_reason_lines),
+    in the dashboard's local time. ("gray", []) when there is nothing to say."""
+    why = state.get("off_reason")
+    if state.get("mode") != "off" or not why:
+        return "gray", []
+    at = fmt.parse(why.get("at"))
+    since = f"Off since {fmt.short(at)}" + (f" ({fmt.age((now - at).total_seconds())} ago)" if at else "")
+    reason = str(why.get("reason") or "").strip()
+    if why.get("source") == "boot":
+        tone, line = "blue", f"{since}: the bot restarted (it always starts in Off)."
+        before = why.get("before_restart")
+        if before:
+            line += (f" Before that: {str(before.get('to', '?')).upper()}"
+                     + (f", {before['reason']}" if before.get("reason") else "") + ".")
+    elif why.get("forced"):
+        tone, line = "red", f"{since}: the bot switched itself off: {reason or 'no reason recorded'}."
+    else:
+        tone = "gray"
+        line = (f"{since}: switched off by {why.get('by') or '?'} via {why.get('source', '?')}"
+                + (f" ({reason})" if reason else "") + ".")
+    lines = [line]
+    managing = state.get("managing_in_off")
+    if managing:
+        nxt = fmt.parse(managing.get("next_time_exit"))
+        lines.append(f"Still managing {managing.get('positions', 0)} open bot trade(s): time exits and stop moves"
+                     + (f"; next time exit {fmt.short(nxt)}" if nxt else "") + ". Nothing new is opened.")
+    return tone, lines
+
+
+def retry_lines(state: dict) -> list[str]:
+    """One line per close, partial close or stop move the bot keeps trying (its `close_retrying`, FR-54)."""
+    return [f"Still trying: {r.get('what')} ({r.get('attempts', 0)} failed attempt(s): {r.get('last_error')}); "
+            f"next try in {fmt.age(r.get('next_try_in_s'))}. The position keeps its SL/TP at the broker."
+            for r in state.get("close_retrying") or []]
+
+
+def drift_switch_offs(rows: list[dict], switches: dict[str, bool]) -> list[tuple[str, str]]:
+    """The (strategy, symbol) pairs of the drift table that may be switched off from it (FR-23, FR-56): live
+    results significantly below the backtest, and still switched on (the strategy and the pair)."""
+    out = []
+    for r in rows:
+        strat, sym = str(r.get("strategy")), str(r.get("symbol"))
+        on = switches.get(strat, True) and switches.get(f"{strat}:{sym}", True)
+        if r.get("kind") == "live" and r.get("significant") and on and (strat, sym) not in out:
+            out.append((strat, sym))
+    return out
 
 
 def brake_pauses(audit: list[dict], now: datetime, hours: int = 24) -> dict[tuple[str, str], str]:

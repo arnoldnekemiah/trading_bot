@@ -29,6 +29,7 @@ from dashboard.common import (
     go_to,
     is_admin,
     last_result,
+    pending_panel,
 )
 
 # --------------------------------------------------------------------------- Live (FR-19)
@@ -156,11 +157,58 @@ def _not_running_yet(acct: dict | None) -> bool:
     return True
 
 
+def _why_off(a: Api) -> None:
+    """Above the 2 s refresh (FR-56): why the bot is Off, for the administrator and for a client alike. Since
+    when and what switched it (itself, with its reason: a limit or a fault; a person; or a restart, with the mode
+    in force before it), that open trades are still managed, and any close it keeps trying. After a restart,
+    and only then, a Resume button for the last mode a person chose (bot.commands.resume_offer, the rule Telegram
+    uses; the API applies it): resuming Auto asks to Confirm like any switch to Auto. After a limit or a fault
+    there is no Resume: the reason is shown and the mode is chosen again deliberately, below."""
+    s = reads.status(a)
+    if not s or not s.get("online"):
+        return  # offline: the panel says so, and the last state is not the present
+    state = {**(s.get("state") or {}), "mode": s.get("mode", "off")}
+    for line in tables.retry_lines(state):
+        st.warning(line, icon=":material/sync_problem:")
+    tone, lines = tables.off_reason_lines(state, datetime.now(UTC))
+    if not lines:
+        return
+    resume = s.get("resume") or {}
+    left, right = st.columns([4, 1.4], vertical_alignment="center") if resume else (st.container(), None)
+    box = left.error if tone == "red" else left.info
+    box("  \n".join(lines), icon=":material/power_settings_new:")
+    if not resume:
+        if tone == "red":
+            st.caption("Nothing resumes by itself. When you have looked at the reason, choose the mode again below.")
+        return
+    mode = resume["mode"]
+    if right.button(f"Resume {MODE_LABEL.get(mode, mode)}", key="resume_mode", type="primary",
+                    icon=":material/play_arrow:", width="stretch", disabled=confirming("mode")):
+        body = {"mode": mode, "reason": "resumed after a restart"}
+        if commands.needs_confirm("set_mode", body, state["mode"]):
+            ask_confirm("mode", bot_mode=state["mode"], **body)  # the Mode card below asks, as for any Auto
+        else:
+            _send(a, "/mode", body, what=f"Resume {MODE_LABEL.get(mode, mode)}")
+    own = not (is_admin() and st.session_state.get("account_id"))
+    right.caption(("Your last choice. " if own else "The mode last chosen for this account. ")
+                  + f"Valid until {fmt.short(resume.get('valid_until'))}.")
+
+
+def _seen(account, s: dict) -> tuple:
+    """What of the bot's status the parts drawn outside the 2 s refresh depend on (the Mode card, the controls,
+    the "why it is Off" banner): when any of it changes elsewhere, the page is redrawn once."""
+    state = s.get("state") or {}
+    why = state.get("off_reason") or {}
+    return (account, s.get("mode", "off"), bool(s.get("online")), why.get("at"), (s.get("resume") or {}).get("mode"),
+            len(state.get("close_retrying") or []), bool(state.get("managing_in_off")))
+
+
 def live() -> None:
     a = api()
     if _not_running_yet(_viewed_account()):
         return
     account = getattr(a, "account", None)
+    _why_off(a)
 
     @st.fragment(run_every="2s")
     def status_panel() -> None:
@@ -175,10 +223,10 @@ def live() -> None:
         budget = state.get("risk_budget") or {}
         mode = s.get("mode", "off")
         online = bool(s.get("online"))
-        # the Mode card and the controls below are drawn outside this refresh: when the bot's mode or its being
-        # online changed elsewhere (Telegram, a fall-back to Off, a restart), redraw the page once. A read, never
-        # a send.
-        seen, now_seen = st.session_state.get("live_seen"), (account, mode, online)
+        # the Mode card, the controls and the "why it is Off" banner are drawn outside this refresh: when the
+        # bot's mode, its being online or its reason for being Off changed elsewhere (Telegram, a fall-back to
+        # Off, a restart), redraw the page once. A read, never a send.
+        seen, now_seen = st.session_state.get("live_seen"), _seen(account, s)
         st.session_state["live_seen"] = now_seen
         if seen is not None and seen[0] == account and seen != now_seen:
             st.rerun()
@@ -233,6 +281,7 @@ def live() -> None:
             _events_panel(state)
 
     status_panel()
+    pending_panel()  # a command the bot has not answered yet: its late answer, looked for every 3 s (FR-56)
     st.space("small")
     _controls(a)
 

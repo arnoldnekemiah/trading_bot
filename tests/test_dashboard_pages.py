@@ -943,3 +943,234 @@ def test_a_switch_the_bot_has_not_answered_yet_is_noted_and_said_in_the_shared_w
     assert any(f"order_block:EURUSD: {commands.TIMEOUT}" in e.value for e in at.error)
     (pending,) = at.session_state["pending_cmds"]
     assert pending["id"] == "f" * 32 and pending["what"] == "order_block:EURUSD off"
+
+
+# --------------------------------------------------------------------------- FR-56: the missing web workflows
+
+LIMIT = {"reason": "daily loss 3.2% >= limit 3%", "forced": True, "by": "system", "source": "bot", "from": "auto",
+         "to": "off", "at": "2026-11-11T14:02:00+00:00", "before_restart": None}
+RESTART = {"reason": "startup (previous mode: auto)", "forced": True, "by": "system", "source": "boot", "from": "auto",
+           "to": "off", "at": "2026-11-11T06:00:00+00:00",
+           "before_restart": {"to": "auto", "by": "Administrator", "reason": "trusting it"}}
+
+
+def _has_button(at: AppTest, key: str) -> bool:
+    return any(b.key == key for b in at.button)
+
+
+def _resume(mode: str) -> dict:
+    return {"mode": mode, "since": RESTART["at"], "valid_until": "2026-11-11T18:00:00+00:00"}
+
+
+@pytest.mark.parametrize("role", ["admin", "client"])
+def test_live_says_why_the_bot_is_off_and_offers_no_resume_after_a_limit(role):
+    """Both roles read the reason (it used to be in the administrator's Audit log only); after a limit or a fault
+    there is no Resume, only the reason."""
+    at = _run("views.live", role=role, sim={"mode": "off", "off_reason": LIMIT,
+                                            "managing_in_off": {"positions": 1, "next_time_exit": None}})
+    (banner,) = [e.value for e in at.error if "Off since" in e.value]
+    assert "the bot switched itself off: daily loss 3.2% >= limit 3%." in banner
+    assert "Still managing 1 open bot trade(s)" in banner
+    assert not _has_button(at, "resume_mode")
+    assert any("Nothing resumes by itself" in c.value for c in at.caption)
+    assert not at.session_state["api"].posted
+
+
+def test_no_banner_while_the_bot_trades_or_is_not_running():
+    at = _run("views.live", sim={"mode": "auto", "off_reason": LIMIT})
+    assert not [e for e in at.error if "Off since" in e.value]
+    at = _run("views.live", sim={"mode": "off", "online": False, "off_reason": LIMIT, "resume": _resume("auto")})
+    assert not [e for e in at.error if "Off since" in e.value] and not _has_button(at, "resume_mode")
+
+
+def test_a_close_the_bot_keeps_trying_is_shown_on_live():
+    at = _run("views.live", sim={"close_retrying": [{"what": "time exit of EURUSD 1001", "attempts": 3,
+                                                     "last_error": "NO_MONEY: x", "next_try_in_s": 15}]})
+    assert any(w.value.startswith("Still trying: time exit of EURUSD 1001 (3 failed attempt(s)") for w in at.warning)
+
+
+@pytest.mark.parametrize("role", ["admin", "client"])
+def test_resume_after_a_restart_is_one_click_for_watch(role):
+    at = _run("views.live", role=role, sim={"mode": "off", "off_reason": RESTART, "resume": _resume("watch")})
+    (banner,) = [i.value for i in at.info if "Off since" in i.value]
+    assert "the bot restarted (it always starts in Off). Before that: AUTO, trusting it." in banner
+    assert at.button(key="resume_mode").label == "Resume Watch"
+    assert any("Valid until 11-11 21:00." in c.value for c in at.caption)
+    at.button(key="resume_mode").click().run()
+    assert _posted(at, "/mode") == [{"mode": "watch", "reason": "resumed after a restart"}]
+    assert not [i for i in at.info if "Off since" in i.value]  # trading again: nothing to explain
+
+
+def test_resuming_auto_asks_to_confirm_like_any_switch_to_auto():
+    at = _run("views.live", sim={"mode": "off", "off_reason": RESTART, "resume": _resume("auto")})
+    at.button(key="resume_mode").click().run()
+    assert not _posted(at, "/mode")  # a question first
+    assert any(w.value.startswith("Switch to AUTO?") for w in at.warning)
+    at.button(key="confirm_yes_mode").click().run()
+    assert _posted(at, "/mode") == [{"mode": "auto", "reason": "resumed after a restart", "confirmed": True}]
+
+
+def test_an_offer_that_ran_out_shows_no_resume_button():
+    """The API applies the one rule (12 h after the restart); without its offer the page shows the reason only."""
+    at = _run("views.live", sim={"mode": "off", "off_reason": RESTART, "resume": None})
+    assert [i for i in at.info if "the bot restarted" in i.value] and not _has_button(at, "resume_mode")
+
+
+def test_a_late_answer_arrives_as_the_last_action_and_is_no_longer_waited_for():
+    from bot import commands
+    from dashboard.client import ApiPending
+
+    at = _run("views.live", sim={"mode": "approve"})
+    sim = at.session_state["api"].sim
+    sim["fail"]["/mode"] = ApiPending(commands.TIMEOUT, "c" * 32, "set_mode")
+    at.button_group(key="mode_pick_approve").set_value("watch").run()
+    at.button(key="mode_apply").click().run()
+    assert any("Waiting for the bot's answer to: Switch to WATCH" in i.value for i in at.info)
+    assert len(at.session_state["pending_cmds"]) == 1
+    sim["fail"].clear()
+    sim["late"]["c" * 32] = {"ok": True, "message": "mode watch"}  # the bot answered meanwhile
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any(s.value == "Last action: Late answer to Switch to WATCH: mode watch" for s in at.success)
+    assert at.session_state["pending_cmds"] == []
+    assert not [i for i in at.info if "Waiting for the bot's answer" in i.value]
+    assert [p for p, _ in at.session_state["api"].posted] == ["/mode"]  # looking for the answer sends nothing
+
+
+def test_a_command_never_answered_is_given_up_on_after_a_minute():
+    at = _run("views.live")
+    at.session_state["pending_cmds"] = [{"id": "e" * 32, "what": "Close all trades", "path": "/close-all",
+                                         "account": None, "at": 1.0}]  # long ago
+    at.run()
+    assert any(e.value == "Last action: Still no answer to Close all trades: check the Live page before repeating it."
+               for e in at.error)
+    assert at.session_state["pending_cmds"] == []
+
+
+def test_analyze_shows_the_reading_and_takes_a_setup_once_after_confirm():
+    from dashboard.demo import DEMO_SETUP
+
+    at = _run("analysis_views.analyze", sim={"mode": "auto"})
+    assert at.title[0].value == "Analyze" and not at.session_state["api"].posted
+    at.selectbox(key="an_symbol").set_value("XAUUSD")  # inside the form: sent with its button
+    at.button(key="an_go").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert _posted(at, "/analyze") == [{"symbol": "XAUUSD"}]
+    assert at.session_state["analysis"]["data"]["symbol"] == "XAUUSD"
+    assert any("Entry ~4,046.8" in m.value and "2R" in m.value for m in at.markdown)
+    take = at.button(key=f"an_take_{DEMO_SETUP}")
+    assert take.label == "Take order block SELL XAUUSD…" and not take.disabled
+    take.click().run()
+    assert not _posted(at, f"/setups/{DEMO_SETUP}/take")  # a question first
+    assert any(w.value.startswith("Take order block SELL XAUUSD? Sized by the risk limits") for w in at.warning)
+    at.button(key=f"confirm_yes_take_{DEMO_SETUP}").click().run()
+    assert _posted(at, f"/setups/{DEMO_SETUP}/take") == [{"confirmed": True, "symbol": "XAUUSD",
+                                                          "strategy": "order_block", "side": "sell"}]
+    assert any(s.value.startswith("Last action: Order sent: SELL XAUUSD") for s in at.success)
+    at.run()
+    assert len(_posted(at, f"/setups/{DEMO_SETUP}/take")) == 1  # nothing is sent again on a rerun
+
+
+def test_cancelling_a_take_sends_nothing():
+    from dashboard.demo import DEMO_SETUP
+
+    at = _run("analysis_views.analyze", sim={"mode": "approve"})
+    at.button(key="an_go").click().run()
+    at.button(key=f"an_take_{DEMO_SETUP}").click().run()
+    at.button(key=f"confirm_no_take_{DEMO_SETUP}").click().run()
+    assert not _posted(at, f"/setups/{DEMO_SETUP}/take") and _has_button(at, f"an_take_{DEMO_SETUP}")
+
+
+def test_the_bots_refusal_of_a_take_is_said_in_plain_words():
+    from dashboard.demo import DEMO_SETUP
+
+    at = _run("analysis_views.analyze", sim={"mode": "auto", "take": {
+        "ok": False, "message": "a new M15 candle closed since the analysis: analyse again",
+        "data": {"code": "stale_candle"}}})
+    at.button(key="an_go").click().run()
+    at.button(key=f"an_take_{DEMO_SETUP}").click().run()
+    at.button(key=f"confirm_yes_take_{DEMO_SETUP}").click().run()
+    assert any(e.value == "Last action: Not sent: a new M15 candle closed since the analysis: analyse again"
+               for e in at.error)
+
+
+@pytest.mark.parametrize(("sim", "why"), [
+    ({"mode": "off"}, "the mode is Off: a setup is taken in Approve or Auto"),
+    ({"mode": "watch"}, "the mode is Watch: a setup is taken in Approve or Auto"),
+])
+def test_take_is_disabled_when_it_cannot_work(sim, why):
+    from dashboard.demo import DEMO_SETUP
+
+    at = _run("analysis_views.analyze", sim=sim)
+    at.button(key="an_go").click().run()
+    assert at.button(key=f"an_take_{DEMO_SETUP}").disabled
+    assert any(c.value == f"Not available: {why}." for c in at.caption)
+
+
+def test_a_setup_that_has_expired_or_cannot_be_taken_says_so():
+    from dashboard.demo import DEMO_SETUP, demo_analysis
+
+    at = _run("analysis_views.analyze", sim={"mode": "auto"})
+    at.button(key="an_go").click().run()
+    at.session_state["analysis"] = {**at.session_state["analysis"], "at": 1.0}  # analysed long ago
+    at.run()
+    assert at.button(key=f"an_take_{DEMO_SETUP}").disabled
+    assert any("this analysis is too old: analyze again" in c.value for c in at.caption)
+    data = demo_analysis("XAUUSD")
+    data["strategies"][0]["signal"] = {**{k: v for k, v in data["strategies"][0]["signal"].items()
+                                          if k not in ("setup_id", "expires_in")},
+                                       "tradable": False, "not_tradable": "the signal engine places no orders"}
+    at.session_state["analysis"] = {"data": data, "at": at.session_state["analysis"]["at"]}
+    at.run()
+    assert not _has_button(at, f"an_take_{DEMO_SETUP}")
+    assert any(c.value == "Cannot be taken: the signal engine places no orders." for c in at.caption)
+
+
+def test_analyze_needs_the_bot_and_keeps_no_old_reading_when_it_fails():
+    from dashboard.client import ApiError
+
+    at = _run("analysis_views.analyze", sim={"online": False})
+    assert at.button(key="an_go").disabled
+    words = "Not sent: the bot is offline (last seen 40 s ago). Nothing was changed."
+    at = _run("analysis_views.analyze")
+    at.button(key="an_go").click().run()
+    assert "analysis" in at.session_state
+    at.session_state["api"].sim["fail"]["/analyze"] = ApiError(f"503: {words}", 503, words)
+    at.button(key="an_go").click().run()
+    assert "analysis" not in at.session_state and any(e.value == f"Last action: {words}" for e in at.error)
+
+
+def test_a_drifting_pair_is_switched_off_from_the_drift_tab_at_once():
+    at = _run("strategy_views.lab_drift")
+    key = "drift_off_order_block_GBPUSD"  # live, significantly below its backtest, still switched on
+    assert at.button(key=key).label == "Switch off Order blocks GBPUSD"
+    assert not _has_button(at, "drift_off_session_breakout_XAUUSD")  # too few trades: not significant
+    assert not _has_button(at, "drift_off_volume_profile_EURUSD")  # a paper row is nothing to switch
+    at.button(key=key).click().run()
+    assert _posted(at, "/switches") == [{"strategy": "order_block", "symbol": "GBPUSD", "enabled": False}]
+    assert not _has_button(at, key)  # it is off now: nothing left to switch
+    assert any(s.value == "Last action: order_block:GBPUSD off" for s in at.success)
+
+
+def test_the_drift_switch_off_needs_the_bot():
+    at = _run("strategy_views.lab_drift", sim={"online": False})
+    assert at.button(key="drift_off_order_block_GBPUSD").disabled
+
+
+def test_waiting_approvals_are_seen_from_every_page_and_one_click_from_live():
+    """The real app through the demo wrapper: the sidebar's own refresh shows the Yes/No waiting on a page that is
+    not Live, with a button that opens Live (it used to show on Live only)."""
+    import streamlit as st
+
+    st.cache_data.clear()  # the 1 s status cache is keyed by the API, not by the test: start from the demo's own
+    app = str(Path(__file__).resolve().parents[1] / "dashboard" / "demo_app.py")
+    at = AppTest.from_file(app, default_timeout=60)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.title[0].value == "Overview"
+    assert [b.label for b in at.sidebar.button if b.key == "sidebar_answer"] == ["Answer"]
+    assert not at.session_state["api"].posted  # the sidebar reads, it never sends
+    at.button(key="sidebar_answer").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.title[0].value == "Live"
+    assert not any(b.key == "sidebar_answer" for b in at.sidebar.button)  # on Live they are answered in the page

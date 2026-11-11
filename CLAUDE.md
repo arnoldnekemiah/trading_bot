@@ -39,6 +39,9 @@ Product spec and workplan: `docs/PRD.md` (FR-x / NFR-x ids). Setup state and run
 - The Telegram service reads the administrator's own data through `self.own` (`repo.for_account(1)`); the unscoped
   repo there is for users, accounts and configs only.
 - Strategy, sizing, exit resolution and metrics are shared by live and backtest: `bot/strategies/`, `bot/risk.py`, `bot/fills.py`, `bot/analytics/metrics.py`. Do not fork them in `research/`.
+  Stop management too (FR-56): `bot.fills.TradeManager` after each closed M1 bar, with `bot.indicators.AtrAsOf`,
+  in the backtester, the paper tracker and the live bot. `tests/fixtures/management_pins.json` pins the lab's
+  managed exits: a change that moves them changes lab results.
 - Timestamps are UTC (tz-aware) everywhere. Config changes create a new version; never overwrite.
 
 ## This Mac (facts that are easy to get wrong)

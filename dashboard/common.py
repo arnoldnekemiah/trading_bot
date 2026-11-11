@@ -114,7 +114,7 @@ def command(fn: Callable, path: str, body: dict | None = None, *, wait: str = "S
         with st.spinner(wait):
             res = fn(path, body) if body is not None else fn(path)
     except ApiPending as e:
-        note_pending(e, what, path)
+        note_pending(e, what, path, account=_account_of(fn))
         res = {"ok": False, "message": e.detail, "pending": True, "command_id": e.command_id}
     except ApiError as e:
         if e.status == 428:  # the API asks for the Confirm this page did not show (the bot's mode moved on)
@@ -131,12 +131,71 @@ def outcome_words(e: ApiError) -> str:
     return e.detail if e.status in (503, 504) else str(e)
 
 
-def note_pending(e: ApiPending, what: str | None = None, path: str = "") -> None:
+_VIEWED = object()  # "the account the sidebar shows"
+
+
+def _account_of(fn: Callable) -> Any:
+    """The account the Api a bound call belongs to addresses (None: the administrator's own bot)."""
+    owner = getattr(fn, "__self__", None)
+    return getattr(owner, "account", None) if owner is not None else _VIEWED
+
+
+def note_pending(e: ApiPending, what: str | None = None, path: str = "", account: Any = _VIEWED) -> None:
     """Remember a command the bot has not answered yet (FR-55): its id, what it was, when, and for which account,
-    in `pending_cmds`. It may still be carried out; its answer is asked for later (GET /commands/{id})."""
+    in `pending_cmds`. It may still be carried out; its answer is asked for later (GET /commands/{id}, on the
+    account it was sent to: `account`, by default the one the sidebar shows; pending_panel() does the asking)."""
     st.session_state.setdefault("pending_cmds", []).append({
         "id": e.command_id, "what": what or e.command.replace("_", " ") or path, "path": path,
-        "account": st.session_state.get("account_id"), "at": datetime.now(UTC).timestamp()})
+        "account": st.session_state.get("account_id") if account is _VIEWED else account,
+        "at": datetime.now(UTC).timestamp()})
+
+
+PENDING_GIVE_UP_S = 60  # a command still unanswered this long after it was sent: say so and stop asking
+
+
+def pending_answers(a: Api, pending: list[dict], now: float) -> tuple[list[dict], list[tuple[bool, str]]]:
+    """Ask for the answer of every command the bot had not answered (GET /commands/{id} on the account it went
+    to): (the ones still waiting, [(ok, what to say)] for the ones that are settled: answered late, or given up
+    on after PENDING_GIVE_UP_S)."""
+    waiting, settled = [], []
+    for c in pending:
+        try:
+            res = a.scoped(c.get("account")).get(f"/commands/{c['id']}")
+        except ApiError:
+            res = None
+        if res and res.get("status") == "done":
+            settled.append((bool(res.get("ok")), f"Late answer to {c['what']}: {res.get('message', '')}"))
+        elif now - float(c.get("at") or 0) > PENDING_GIVE_UP_S:
+            settled.append((False, f"Still no answer to {c['what']}: check the Live page before repeating it."))
+        else:
+            waiting.append(c)
+    return waiting, settled
+
+
+@st.fragment(run_every="3s")
+def _pending_fragment() -> None:
+    pending = st.session_state.get("pending_cmds") or []
+    if not pending:
+        return
+    waiting, settled = pending_answers(api(), pending, datetime.now(UTC).timestamp())
+    st.session_state["pending_cmds"] = waiting
+    if settled:
+        report({"ok": all(ok for ok, _ in settled), "message": "; ".join(msg for _, msg in settled)})
+        from dashboard import reads  # (reads imports this module)
+
+        reads.clear_status()
+        st.rerun()  # the whole page: what the late answer changed (the mode, a switch) is redrawn
+    st.info("Waiting for the bot's answer to: " + ", ".join(str(c["what"]) for c in waiting) + ". It may still be "
+            "carried out: do not repeat it yet.", icon=":material/hourglass_top:")
+
+
+def pending_panel() -> None:
+    """Late answers (FR-56). While a command the bot has not answered is noted in `pending_cmds`, look for its
+    answer every 3 s: when it comes it becomes the "Last action" line ("Late answer to ...") and the page is
+    redrawn; after a minute without one, "Still no answer ...". Nothing is drawn, and nothing is asked, while
+    nothing is pending. Read-only: it never sends a command."""
+    if st.session_state.get("pending_cmds"):
+        _pending_fragment()
 
 
 def save_config(a: Api, name: str, data: dict, comment: str | None = None, base_version: int | None = None,
@@ -162,7 +221,7 @@ def save_config(a: Api, name: str, data: dict, comment: str | None = None, base_
         reload = res.get("reload") or {}
         if reload.get("status") == "timeout" and reload.get("command_id"):  # saved; the reload is not answered yet
             note_pending(ApiPending(str(reload.get("message") or ""), reload["command_id"], "reload_config"),
-                         f"Reload after saving {name}", f"/configs/{name}")
+                         f"Reload after saving {name}", f"/configs/{name}", account=None)  # the administrator's bot
     return res
 
 

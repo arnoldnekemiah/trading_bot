@@ -120,6 +120,7 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
 
         self.assistant = build_assistant(settings, bus, self.own)  # None while OPENROUTER_API_KEY is empty
         self._proposals: dict[int, int] = {}  # chat -> the message that carries its open proposal's buttons
+        self._asked: dict[int, list[float]] = {}  # chat -> when its last plain messages were answered (rate)
         if self.assistant is not None:
             self.wire_assistant()
         self.scanner = None  # AI scanner (FR-36), built in run() once there is an app to send with
@@ -136,6 +137,37 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
                 self.spawn(self.late_answer(self.app, cmd, chat_id=chat_id), "late answer")
 
         self.assistant.on_timeout = on_timeout
+        llm = getattr(self.assistant, "llm", None)
+        if llm is not None and hasattr(llm, "on_usage"):
+            llm.on_usage = self.note_usage
+
+    def note_usage(self, usage: dict) -> None:
+        """Count one model answer of today (UTC) on the bus: calls, tokens and cost (FR-56)."""
+        self.bus.add_usage(f"{datetime.now(UTC):%Y%m%d}", usage.get("prompt_tokens") or 0,
+                           usage.get("completion_tokens") or 0, usage.get("cost") or 0.0)
+
+    def assistant_refusal(self, chat_id: int) -> str | None:
+        """Why the assistant does not answer this message, else None: the administrator's daily cost cap is used
+        up (ASSISTANT_DAILY_USD_CAP, 0 = none) or the chat writes faster than ASSISTANT_MAX_PER_MINUTE. Commands
+        are never affected."""
+        cap = float(getattr(self.settings, "assistant_daily_usd_cap", 0) or 0)
+        if cap > 0:
+            try:
+                spent = self.bus.usage(f"{datetime.now(UTC):%Y%m%d}")["cost"]
+            except Exception as e:
+                logger.error("assistant usage unreadable: {}", e)
+                spent = 0.0
+            if spent >= cap:
+                return (f"The assistant's budget for today is used up (${spent:.2f} of ${cap:.2f}). Commands still "
+                        "work: /help. It resets at 00:00 UTC.")
+        per_minute = int(getattr(self.settings, "assistant_max_per_minute", 10) or 0)
+        now = time.time()
+        recent = [t for t in self._asked.get(chat_id, []) if now - t < 60]
+        if per_minute and len(recent) >= per_minute:
+            self._asked[chat_id] = recent
+            return "Too many messages in a minute: wait a moment. Commands still work: /help."
+        self._asked[chat_id] = [*recent, now]
+        return None
 
     def _dupe(self, text: str, key: str | None = None, window_s: float | None = None) -> bool:
         """True when the same message (or the same `key`) was sent inside its window: no repeats."""
@@ -431,6 +463,9 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         if chat_id in self._assistant_busy:
             await msg.reply_text("Still answering your last message. Send this again when I have answered; "
                                  "commands like /stop work meanwhile.")
+            return
+        if refusal := self.assistant_refusal(chat_id):
+            await msg.reply_text(refusal)
             return
         from telegram.constants import ChatAction
 

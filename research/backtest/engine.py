@@ -30,19 +30,28 @@ from bot.analytics.metrics import summarize
 from bot.config import RiskConfig, StrategyConfig
 from bot.domain import Side, Signal, SymbolSpec, Tick, Timeframe
 from bot.fills import (
+    TradeManager,
     blended_exit,
     exit_label,
-    managed_sl,
     partial_hit,
     partial_level,
     r_multiple,
     resolve_bar_exit,
-    stale,
 )
-from bot.indicators import atr, vol_ratio
+from bot.indicators import AtrAsOf, vol_ratio
 from bot.risk import AccountState, NewsCalendar, Verdict, check_entry, spread_points, trade_group
+from bot.risk import day_start as risk_day_start
 from bot.strategies.base import MarketData, Strategy
 from research.backtest.costs import CostModel
+
+
+def trading_day(t: datetime, risk: RiskConfig):
+    """The day a backtest's daily trade count and daily loss run on at `t`: the live rule (bot.risk.day_start,
+    FR-56). UTC dates by default, as before; the broker's day when the risk config says so and names its rollover
+    (with rollover "auto" there is no terminal to ask: UTC dates)."""
+    if risk.trading_day == "broker" and not risk.rollover_is_auto:
+        return risk_day_start(t, "broker", risk.rollover_utc)
+    return t.date()
 
 
 @dataclass
@@ -133,21 +142,24 @@ class Backtester:
         side, entry = sig.side, sig.entry if entry is None else entry
         risk = abs(entry - sig.sl) or float("nan")
         mgmt = self._mgmt.get(sym)
-        atr_t = atr_v = seg_end = None
-        if mgmt is not None:  # ATR of the strategy timeframe, known at each bar's close (int64 ns, UTC)
-            if sym not in self._atr_cache:
-                # the same unit for both: the exports mix datetime64[ms] (M1) and [us] (resampled bars)
-                self._atr_cache[sym] = ((sd.bars.index + self.tf).as_unit("ns").asi8,
-                                        atr(sd.bars, mgmt[1]).to_numpy(float))
-            atr_t, atr_v = self._atr_cache[sym]
-            seg_end = seg.index.as_unit("ns").asi8 + int(fine_step.total_seconds() * 1e9)
-        sl, mfe, mae = sig.sl, 0.0, 0.0
         m = mgmt[0] if mgmt is not None else None
+        atr_of = seg_end = mgr = None
+        if mgmt is not None:
+            # the stop moves and the stale check: bot.fills.TradeManager, the same object the paper tracker and
+            # the live bot run after each closed M1 bar (FR-56); the ATR of the strategy timeframe as it was known
+            # at each bar's close (bot.indicators.AtrAsOf)
+            if sym not in self._atr_cache:
+                self._atr_cache[sym] = AtrAsOf(sd.bars, self.tf.total_seconds(), mgmt[1])
+            atr_of = self._atr_cache[sym]
+            seg_end = seg.index.as_unit("ns").asi8 + int(fine_step.total_seconds() * 1e9)
+            mgr = TradeManager(side, entry, sig.sl, m, open_time=open_time, tf=self.tf,
+                               round_price=spec.round_price)
+        sl, mfe, mae = sig.sl, 0.0, 0.0
+        trails = m is not None and m.trail_atr_mult is not None
         # FR-48: partial take-profit (one blended exit price) and the stale exit
         p_level = partial_level(side, entry, sig.sl, m.partial_tp_r) if m is not None and m.partial_tp_r else None
         p_frac = m.partial_fraction if m is not None else 0.0
         partial_px: float | None = None
-        stale_at = open_time + m.stale_after_bars * self.tf if m is not None and m.stale_after_bars else None
         slip_pts = costs.slippage_points * spec.point
 
         def done(when: datetime, price: float, reason: str) -> tuple[datetime, float, str, float, float]:
@@ -166,19 +178,14 @@ class Backtester:
                 reason = hit.reason if hit.reason == "tp" else exit_label(side, entry, sig.sl, sl)
                 slip = (costs.tp_slippage_points if reason == "tp" else costs.slippage_points) * spec.point
                 return done(ts.to_pydatetime() + fine_step - timedelta(seconds=1), hit.price - side.sign * slip, reason)
+            if mgr is None:
+                continue
             price = closes[k] if side is Side.BUY else closes[k] + spr
-            if stale_at is not None and ts.to_pydatetime() + fine_step >= stale_at:
-                if stale(side, entry, sig.sl, price, m.stale_min_r):
-                    return done(ts.to_pydatetime() + fine_step - timedelta(seconds=1), price - side.sign * slip_pts,
-                                "stale")
-                stale_at = None  # it was in profit at the check: it runs on
-            if mgmt is not None and (m.breakeven_at_r is not None or m.trail_atr_mult is not None):
-                j = int(np.searchsorted(atr_t, seg_end[k], side="right")) - 1
-                a = atr_v[j] if j >= 0 else float("nan")
-                trail = a * m.trail_atr_mult if m.trail_atr_mult is not None and a == a else None
-                new = managed_sl(side, entry, sig.sl, sl, price, m.breakeven_at_r, trail, m.trail_after_r)
-                if new is not None:
-                    sl = spec.round_price(new)
+            # the bar's end is only needed while the stale check is still ahead (it is made once)
+            bar_end = ts.to_pydatetime() + fine_step if m.stale_after_bars and not mgr.stale_checked else open_time
+            if mgr.after_bar(bar_end, price, atr_of.at_ns(int(seg_end[k])) if trails else None) == "stale":
+                return done(bar_end - timedelta(seconds=1), price - side.sign * slip_pts, "stale")
+            sl = mgr.sl
         if sig.expires_at is None:
             last, last_t = sd.bars.iloc[-1], sd.bars.index[-1].to_pydatetime() + self.tf
             t = self._tick(sym, float(last["close"]), float(last["spread"]), last_t)
@@ -215,6 +222,9 @@ class Backtester:
         realized = peak = self.starting_equity
         day, day_start = None, realized
         trades_today: Counter = Counter()
+
+        def trading_day_of(t: datetime):
+            return trading_day(t, self.risk)
         group = trade_group(self.strategy.name)  # one strategy per run: its own daily count (rule / scalp)
         day_cap = self.risk.max_trades_per_day(group)
         open_: dict[str, _Open] = {}
@@ -246,8 +256,9 @@ class Backtester:
         for t, sym, i in cands:
             close_t = (t + self.tf).to_pydatetime()
             realize_until(close_t)
-            if close_t.date() != day:
-                day, day_start = close_t.date(), realized
+            today = trading_day_of(close_t)
+            if today != day:
+                day, day_start = today, realized
                 trades_today.clear()
             if halted or sym in open_:
                 continue

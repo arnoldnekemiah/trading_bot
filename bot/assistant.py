@@ -78,7 +78,8 @@ class OpenRouterChat:
         self.models = [m for m in models if m]
         self._key, self.app_url, self.timeout_s, self.transport = api_key, app_url, timeout_s, transport
         self.max_tokens, self.temperature = max_tokens, temperature
-        self.usage: list[dict] = []  # OpenRouter usage per answer (tokens and, when given, the cost in USD)
+        self.usage: list[dict] = []  # the last answers' OpenRouter usage (tokens and, when given, the USD cost)
+        self.on_usage: Callable[[dict], None] | None = None  # told about every answer's usage (the daily count)
 
     async def complete(self, messages: list[dict], tools: list[dict]) -> tuple[dict, str]:
         import httpx
@@ -99,6 +100,12 @@ class OpenRouterChat:
                     msg = data["choices"][0]["message"]
                     usage = data.get("usage") or {}
                     self.usage.append(usage)
+                    del self.usage[:-200]  # it used to grow for as long as the service ran
+                    if self.on_usage is not None:
+                        try:
+                            self.on_usage(usage)
+                        except Exception as e:  # counting must never cost an answer
+                            logger.error("assistant usage not counted: {}", e)
                     logger.info("assistant: {} answered ({} in / {} out tokens)", data.get("model", model),
                                 usage.get("prompt_tokens"), usage.get("completion_tokens"))
                     return msg, data.get("model", model)

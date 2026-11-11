@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 
 import redis
@@ -250,3 +251,28 @@ def text(result: Result, *, follow_up: bool = False) -> str:
         return f'Late answer for "{what}": ❌ {result.message}'
     return (f'⚠️ Still no answer for "{what}". It may or may not have been carried out: check the status before '
             "repeating it.")
+
+
+# --------------------------------------------------------------------------- Resume after a restart (FR-56)
+
+RESUME_VALID_S = 12 * 3600  # an offer to resume the last chosen mode stands this long after the restart
+
+
+def resume_offer(state: dict | None, owner_choice: dict | None, now: float) -> dict | None:
+    """The mode a restarted bot may be resumed to, or None: {"mode", "valid_until" (ISO UTC), "since" (ISO UTC)}.
+    One rule for Telegram and the dashboard: offered only after a restart (the bot always starts in Off), only for
+    the last mode a person chose themselves (never after their own Stop, never after the bot switched itself off
+    for a limit or a fault: then the reason is shown and the mode is chosen again deliberately), and only for
+    RESUME_VALID_S. Nothing resumes by itself; resuming Auto still asks to Confirm."""
+    st, why = state or {}, (state or {}).get("off_reason") or {}
+    mode = str((owner_choice or {}).get("mode") or "")
+    if st.get("mode") != "off" or why.get("source") != "boot" or mode not in ("watch", "approve", "auto"):
+        return None
+    try:
+        at = datetime.fromisoformat(str(why.get("at")))
+    except (TypeError, ValueError):
+        return None
+    if now - at.timestamp() > RESUME_VALID_S:
+        return None
+    until = datetime.fromtimestamp(at.timestamp() + RESUME_VALID_S, UTC)
+    return {"mode": mode, "since": at.isoformat(), "valid_until": until.isoformat()}

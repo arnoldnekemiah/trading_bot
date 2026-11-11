@@ -94,3 +94,21 @@ def test_commands_that_send_or_close_orders_get_longer_to_answer():
     assert commands.timeout_for(CommandType.CLOSE_ALL) == 30.0 and commands.timeout_for("approve") == 20.0
     assert commands.timeout_for("manual_trade") == 30.0 and commands.timeout_for("execute_setup") == 30.0
     assert commands.timeout_for("nonsense") == 10.0
+
+
+def test_resume_is_offered_only_after_a_restart_for_the_last_chosen_mode_and_for_twelve_hours():
+    from datetime import UTC, datetime
+
+    at = datetime(2026, 11, 11, 6, 0, tzinfo=UTC)
+    boot = {"mode": "off", "off_reason": {"source": "boot", "forced": True, "at": at.isoformat()}}
+    now = at.timestamp() + 600
+    offer = commands.resume_offer(boot, {"mode": "auto"}, now)
+    assert offer == {"mode": "auto", "since": at.isoformat(), "valid_until": "2026-11-11T18:00:00+00:00"}
+    assert commands.resume_offer(boot, {"mode": "watch"}, now)["mode"] == "watch"
+    assert commands.resume_offer(boot, {"mode": "off"}, now) is None  # they had stopped it themselves
+    assert commands.resume_offer(boot, None, now) is None and commands.resume_offer(None, {"mode": "auto"}, now) is None
+    assert commands.resume_offer(boot, {"mode": "auto"}, at.timestamp() + commands.RESUME_VALID_S + 1) is None
+    limit = {"mode": "off", "off_reason": {"source": "bot", "forced": True, "at": at.isoformat(),
+                                           "reason": "daily loss 3.2% >= limit 3%"}}
+    assert commands.resume_offer(limit, {"mode": "auto"}, now) is None  # a limit: the reason, never a Resume
+    assert commands.resume_offer({**boot, "mode": "watch"}, {"mode": "auto"}, now) is None  # already trading again

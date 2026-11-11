@@ -16,6 +16,7 @@ from api import mfa
 from api.access import own_account
 from api.auth import Principal, current_user
 from api.deps import audit, bus, repo
+from api.routes.read import shown_off_reason
 from bot import sealed
 from bot.bus import EventType
 from bot.config import RiskConfig, load_risk_config
@@ -82,6 +83,7 @@ def account_dict(request: Request, acct, with_secret: set[int]) -> dict:
     age = b.heartbeat_age()
     state = b.read_state() or {}
     info, today = state.get("account") or {}, state.get("today") or {}
+    mode = b.read_mode().value
     client = acct.user_id is not None  # the administrator's own accounts are not limited to the client list
     offered = client_symbols(repo(request)) if client else None
     return {"id": acct.id, "label": acct.label, "user_id": acct.user_id, "broker": acct.broker,
@@ -90,7 +92,9 @@ def account_dict(request: Request, acct, with_secret: set[int]) -> dict:
             "node": acct.node, "created_at": acct.created_at.isoformat(),
             "password_on_file": acct.id in with_secret,
             "online": age is not None and age <= request.app.state.settings.heartbeat_stale_s,
-            "heartbeat_age_s": age, "mode": b.read_mode().value, "equity": info.get("equity"),
+            "heartbeat_age_s": age, "mode": mode, "equity": info.get("equity"),
+            # why it is Off (FR-56): the Overview lists an account that fell back by itself. Only while it IS Off
+            "off_reason": shown_off_reason(request, state.get("off_reason")) if mode == "off" else None,
             "currency": info.get("currency"), "trade_mode": info.get("trade_mode"),
             "ai_auto": bool(state.get("ai_auto")), "pnl_today": today.get("pnl"), "pnl_pct": today.get("pnl_pct"),
             "open_trades": (state.get("risk_budget") or {}).get("open_trades"),

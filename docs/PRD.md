@@ -620,6 +620,37 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   Clients get the Resume button their restart message promises (Resume Auto asks to Confirm).
   (g) Dashboard: one status read and one config writer; a config saved from a page that is out of date answers
   "the config changed since you opened it".
+- FR-56 Missing workflows, and live management that matches the lab (phase 3 of the owner's request of
+  2026-11-11).
+  (a) Live management matches the lab. One `bot.fills.TradeManager` runs the stale check (once), break-even and
+  trailing after each closed M1 bar in the backtester, the paper tracker and the live bot; the ATR behind a
+  trailing stop is the strategy's own timeframe and `atr_period` as known at that bar (`bot.indicators.AtrAsOf`).
+  The live bot used to check on every tick, 0.5 s apart, with ATR(14) on 50 bars: stops moved earlier than
+  anything the lab had tested. It now sends one modify per move, and only when the stop the broker holds really
+  differs after rounding; `management.min_step_r` (null by default) can hold back small moves; a stop tightened by
+  hand is where it continues from. A live stop-out after break-even or trailing is recorded as `be` or `trail`
+  (`fills.stop_label`), as in paper trades and backtests; a stop widened by hand stays `sl`. A paper trade is
+  rebuilt from its open after a restart (it replayed the M1 bars with the stop it had already reached, which
+  could close it early) and its stale check is made once. The backtester's day for the daily count follows
+  `bot.risk.day_start`. Partial take-profits and time exits stay on the tick. Lab results are unchanged: 80
+  recorded managed exits (`tests/fixtures/management_pins.json`, taken before the change) are reproduced exactly,
+  and the paper tracker reproduces the same exits. Every management setting is still off: no strategy trades
+  differently until the owner switches one on.
+  (b) Dashboard. Live says why the bot is Off (the reason, since when, who or what switched it, what was in force
+  before a restart, that open trades are still managed, closes it keeps trying), for administrators and clients.
+  Resume is one rule for the dashboard and Telegram (`bot.commands.resume_offer`): offered only after a restart,
+  for the last mode a person chose, for 12 hours; never after their own Stop, never after a limit or a fault;
+  Resume Auto asks to Confirm. Overview lists accounts that fell back to Off. An Analyze page (administrator,
+  account 1) shows the chart, the levels, each strategy's verdict and a Take button with Confirm
+  (`POST /analyze`, `POST /setups/{id}/take`). A late answer to a command that timed out appears by itself;
+  waiting approvals are visible from every page; a drifting pair has a Switch off button.
+  (c) Telegram. The administrator is told when a client's bot or the signal engine stops answering and when it is
+  back (never for a bot that was never seen), and gets a copy of their errors and fall-backs to Off, named by
+  account. The assistant's usage is counted per day (answers, tokens, cost) and shown in the daily summary;
+  `ASSISTANT_DAILY_USD_CAP` (0 = none, the owner's choice) and `ASSISTANT_MAX_PER_MINUTE` limit the conversation
+  only: commands never depend on them.
+  Left out on purpose: applying a profile, `/plan` and manual trades on the dashboard; Analyze for clients;
+  staying logged in across a browser reload.
 
 ## Non-functional requirements
 

@@ -346,6 +346,16 @@ scripts/start.sh
   for a passing reason (the network, a flood wait) stays unread and is tried again, up to five times (FR-54). A
   command answered after its timeout gets a "Late answer" message in the chat that asked, instead of a silent "no
   answer".
+- **Open-trade management matches the lab** (FR-56). When you switch a `management` rule on (break-even, trailing,
+  stale exit: all off by default), the live bot applies it once per closed M1 bar, with the strategy's own ATR
+  period, through the same code the backtester and the paper trades use. A stop-out after the stop was moved is
+  recorded as `be` or `trail`, as in the lab, so the Analytics exit breakdown compares live with backtest.
+  `management.min_step_r` (optional) keeps a trailing stop from being re-sent to the broker for every small step.
+- **The other bots are watched too** (FR-56): the administrator's chat is told when a client's bot or the signal
+  engine stops answering and when it is back, and gets a copy of their errors and fall-backs to Off.
+- **What the conversation costs** (FR-56): the daily summary shows the assistant's answers, tokens and cost for the
+  day. `ASSISTANT_DAILY_USD_CAP` (0 = no cap) and `ASSISTANT_MAX_PER_MINUTE` in `.env` limit it; commands never
+  depend on them.
 - **A close that fails is not hammered** (FR-54): a time exit that is due while the market is closed waits for the
   open; a close the broker refuses is tried again after 1, 2, 5, 15, 30 and then every 60 seconds, with one error
   row and one Telegram alert per episode. Stop-and-close and Close all are always sent at once.
@@ -515,6 +525,7 @@ New `.env` keys (`.venv/bin/python scripts/init_env.py` adds them; it generates 
 | `NODE_PUBLIC_KEY` | from `.venv/bin/python scripts/node_keys.py` (keeps the private key in `~/.trading_bot/`) |
 | `TELEGRAM_BOT_USERNAME` | optional: the Telegram service publishes the bot's name at its start; client dashboards show a t.me link and a QR code to scan |
 | `TELEGRAM_ADMIN_IDS` | optional: the Telegram user ids that may control the bot from the admin chat, comma-separated (`/whoami` shows an id). Empty: you in a private chat; in a group, that group's Telegram admins |
+| `ASSISTANT_DAILY_USD_CAP`, `ASSISTANT_MAX_PER_MINUTE` | optional: a daily cost cap for the Telegram conversation (0 = none) and how many plain messages a chat gets answered per minute (10). Commands never depend on them |
 
 The schema moved to migration 0004 (users' link codes, sealed passwords, 2FA). The API container applies it on start;
 on this Mac you can also run `.venv/bin/alembic upgrade head`. Next: the Linux node agent that starts one Wine

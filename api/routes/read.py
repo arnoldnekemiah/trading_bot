@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from api.access import Scope, scope_for, scoped
 from api.auth import Principal, require_admin
+from bot import commands
 from bot.analytics.metrics import summarize
 from bot.analytics.scorecards import ai_scorecard_from_repo
 from db.repo import row_to_dict
@@ -22,20 +23,27 @@ router = APIRouter()
 def get_status(request: Request, sc: Scope = Depends(scoped)) -> dict:
     """`state` is the bot's last published state and stays in Redis when the bot stops, so the answer says how old
     it is (`state_age_s`) and whether to trust it (`stale`: the bot is offline, or its state is older than
-    `stale_after_s`): a dashboard must not show a dead bot's quotes, positions and mode as current (FR-54)."""
+    `stale_after_s`): a dashboard must not show a dead bot's quotes, positions and mode as current (FR-54).
+    `resume` (FR-56): the mode a restarted bot may be resumed to, by the one rule Telegram also uses
+    (bot.commands.resume_offer); only while the bot runs. The actor in `state.off_reason` is shown as every other
+    actor is (the administrator's login becomes "Administrator": clients read this too)."""
     b = sc.bus
     age = b.heartbeat_age()
     stale = request.app.state.settings.heartbeat_stale_s
     online = age is not None and age <= stale
     state = b.read_state()
+    now = datetime.now(UTC).timestamp()
     try:
-        state_age = max(0.0, datetime.now(UTC).timestamp() - float(state["ts"])) if state else None
+        state_age = max(0.0, now - float(state["ts"])) if state else None
     except (KeyError, TypeError, ValueError):
         state_age = None
+    resume = commands.resume_offer(state, b.owner_choice(), now) if online else None
+    if state and state.get("off_reason"):
+        state = {**state, "off_reason": shown_off_reason(request, state["off_reason"])}
     return {"online": online, "heartbeat_age_s": age, "heartbeat": b.heartbeat(),
             "state": state, "mode": b.read_mode().value, "ai_scan": b.read_ai_scan(),
             "account_id": sc.account_id, "state_age_s": state_age, "stale_after_s": stale,
-            "stale": not online or (state_age is not None and state_age > stale)}
+            "stale": not online or (state_age is not None and state_age > stale), "resume": resume}
 
 
 @router.get("/ai-scorecard")
@@ -71,6 +79,17 @@ def _shown(request: Request, actor):
         return None
     base = actor.split(":", 1)[1] if actor.startswith("telegram:") else actor
     return "Administrator" if base in ("owner", request.app.state.settings.owner_username) else actor
+
+
+def shown_off_reason(request: Request, why: dict | None) -> dict | None:
+    """The bot's `off_reason` with its actors as the dashboard shows them (also the one before a restart)."""
+    if not why:
+        return None
+    out = {**why, "by": _shown(request, why.get("by"))}
+    before = why.get("before_restart")
+    if before:
+        out["before_restart"] = {**before, "by": _shown(request, before.get("by"))}
+    return out
 
 
 @router.get("/signals")

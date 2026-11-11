@@ -2,7 +2,8 @@
 dashboard/app.py turns it into st.navigation.
 
 Administrator, grouped by job:
-    Overview · Trading (Live, Signals, Journal, Analytics: per account) · Strategies (Strategies, Lab & drift) ·
+    Overview · Trading (Live, Signals, Journal, Analytics: per account) · Strategies (Strategies, Analyze, Lab &
+    drift) ·
     Risk (Risk & limits, Instruments) · People (Users, Accounts) · System (Audit log, Config editor) · Account
 Client: Trading (their own account) · Account (My account); before connecting an account, My account only."""
 
@@ -41,6 +42,7 @@ ADMIN_PAGES: dict[str, list[PageSpec]] = {
     "": [_p("overview", "Overview", "dashboard", "admin_views.overview", default=True)],
     "Trading": TRADING,
     "Strategies": [_p("strategies", "Strategies", "rule", "strategy_views.strategies"),
+                   _p("analyze", "Analyze", "query_stats", "analysis_views.analyze"),
                    _p("lab_drift", "Lab & drift", "science", "strategy_views.lab_drift")],
     "Risk": [_p("risk_limits", "Risk & limits", "shield", "risk_views.risk_limits"),
              _p("instruments", "Instruments", "currency_exchange", "admin_views.instruments")],

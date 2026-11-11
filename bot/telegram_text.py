@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 from bot.analysis import AI_RETIRED, ai_trading, forex_open, session_times
 from bot.bus import Command, CommandType, EventType
+from bot.commands import RESUME_VALID_S  # one rule for the Resume offer everywhere (FR-56)
 from bot.news import IMPACT_ICON, affected_symbols, format_calendar
 
 MODE_COMMANDS = {"off": "off", "watch": "watch", "approve": "approve", "auto": "auto"}
@@ -21,7 +22,6 @@ EVENT_CONSUMER = "telegram"  # this service's cursor on the bot's event stream
 EVENT_MAX_AGE_S = 6 * 3600  # after a long outage, older events are dropped instead of flooding the chat
 PLAN_MAX_AGE_S = 900  # a trade plan older than this is stale (its zones and prices have moved on)
 LATE_ACK_WAIT_S = 30  # a command that timed out: look for the bot's answer again after this long
-RESUME_VALID_S = 12 * 3600  # a "Resume" button from a restart works this long (an old button never resumes)
 MAX_SEND_TRIES = 5  # an event whose message fails for a passing reason is tried this many times, then dropped
 # The command menu Telegram shows when "/" is typed (set at start, FR-55), and the source of /help: one list.
 # each entry: (command, its arguments if any, what it does)

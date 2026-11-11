@@ -85,3 +85,26 @@ def trade_chart(chart: dict, trade: dict) -> go.Figure:
                                  hovertemplate=f"{label}<br>%{{x}}<br>%{{y}}<extra></extra>"))
     fig.update_layout(xaxis_rangeslider_visible=False)
     return _layout(fig, f"{trade['symbol']} {trade['side']} - trade {trade['id']}", height=460)
+
+
+def analysis_chart(chart: dict, lines: dict[str, float] | None, title: str) -> go.Figure:
+    """Candles of an analysis (the bot's ANALYZE answer, FR-56) with its levels as labelled lines: the nearest key
+    levels in a quiet gray, a setup's entry in the marker teal, its stop in the critical red and its target in the
+    good green (each line carries its name and price, so colour is never the only cue)."""
+    t = pd.to_datetime(chart["t"], format="ISO8601")
+    fig = go.Figure(go.Candlestick(x=t, open=chart["o"], high=chart["h"], low=chart["l"], close=chart["c"],
+                                   increasing={"line": {"color": POS, "width": 1}, "fillcolor": POS},
+                                   decreasing={"line": {"color": NEG, "width": 1}, "fillcolor": NEG},
+                                   name="price"))
+    for name, level in (lines or {}).items():
+        if level is None:
+            continue
+        kind = name.rsplit(" ", 1)[-1]
+        color = {"SL": CRITICAL, "TP": GOOD, "entry": MARKER}.get(kind, "#888888")
+        setup = kind in ("SL", "TP", "entry")
+        fig.add_hline(y=level, line={"color": color, "width": 1.5 if setup else 1, "dash": "dash" if setup else "dot"},
+                      annotation_text=f"{name.replace('_', ' ')} {level:g}",
+                      annotation_position="top left" if setup else "bottom right",
+                      annotation_font={"size": 11, "color": color})
+    fig.update_layout(xaxis_rangeslider_visible=False)
+    return _layout(fig, title, height=460)

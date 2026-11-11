@@ -25,6 +25,7 @@ from dashboard.client import Api, ApiError, ApiPending
 from dashboard.common import (
     ask_confirm,
     call,
+    command,
     confirmed,
     confirming,
     done,
@@ -35,6 +36,7 @@ from dashboard.common import (
     note_pending,
     outcome_words,
     owner_api,
+    pending_panel,
     report,
     save_config,
     saved_note,
@@ -106,7 +108,7 @@ def _switches(a: Api, state: dict, online: bool) -> None:
                         try:
                             res = a.post("/switches", {"strategy": strat, "symbol": sym, "enabled": new})
                         except ApiPending as e:  # sent, not answered yet: it may still be switched
-                            note_pending(e, f"{which} {'on' if new else 'off'}", "/switches")
+                            note_pending(e, f"{which} {'on' if new else 'off'}", "/switches", account=None)
                             res = {"ok": False, "message": f"{which}: {e.detail}"}
                         except ApiError as e:
                             res = {"ok": False, "message": f"{which} not changed: {outcome_words(e)}"}
@@ -222,6 +224,7 @@ def strategies() -> None:
                             "the signals it publishes.",
               [("account 1 · your bot", "blue", ":material/smart_toy:")])
     last_result()
+    pending_panel()  # a switch the bot has not answered yet: its late answer (FR-56)
     tabs = st.tabs(["Monitor", "Strategies & pairs"], key="st_tabs")
     with tabs[0]:
         _strategy_monitor(a, state)
@@ -296,6 +299,31 @@ def _drift(a: Api) -> None:
     df = tables.drift_frame(rows)
     st.dataframe(df.style.map(lambda v: ui.tone_css(tables.DRIFT_TONE.get(v, "gray")), subset=["status"]),
                  hide_index=True)
+    _drift_switch_offs(a, rows)
+
+
+def _drift_switch_offs(a: Api, rows: list[dict]) -> None:
+    """A Switch off button for each live pair that is significantly below its backtest and still switched on
+    (FR-23, FR-56; Telegram's daily drift message has had it). Switching off only reduces risk, so it is carried
+    out at once, with no Confirm (the shared rule, bot/commands.py)."""
+    s = reads.status(a) or {}
+    online = bool(s.get("online"))
+    pairs = tables.drift_switch_offs(rows, (s.get("state") or {}).get("switches") or {})
+    if not pairs:
+        return
+    with ui.card("Significantly below the backtest and still switched on"):
+        st.caption("Switch off stops new trades of that strategy on that pair at once; its open trades keep their "
+                   "SL/TP. Switch it back on on Strategies when you have looked at it."
+                   + ("" if online else " The bot is offline: switches cannot reach it."))
+        cols = st.columns(min(len(pairs), 3))
+        for i, (strat, sym) in enumerate(pairs):
+            name = f"{tables.strategy_label(strat)} {sym}"
+            if cols[i % len(cols)].button(f"Switch off {name}", key=f"drift_off_{strat}_{sym}",
+                                          icon=":material/front_hand:", disabled=not online, width="stretch"):
+                command(a.post, "/switches", {"strategy": strat, "symbol": sym, "enabled": False},
+                        what=f"Switch off {name}")
+                reads.clear_status()
+                st.rerun()
 
 
 def _backtest_vs_live(a: Api) -> None:
@@ -343,6 +371,8 @@ def lab_drift() -> None:
     a = owner_api()
     ui.header("Lab & drift", "How much of each strategy's test result could be luck, and whether live results still "
                              "look like the backtest.")
+    last_result()  # the answer to a Switch off sent from the Drift tab
+    pending_panel()
     tabs = st.tabs(["Lab evidence", "Drift", "Backtest vs live"], key="ld_tabs")
     with tabs[0]:
         _lab_evidence(a)

@@ -162,9 +162,9 @@ def test_navigation_per_role():
 
     admin = nav.pages_for("admin", True)
     assert list(admin) == ["", "Trading", "Strategies", "Risk", "People", "System", "Account"]
-    assert nav.keys(admin) == ["overview", "live", "signals", "journal", "analytics", "strategies", "lab_drift",
-                               "risk_limits", "instruments", "users", "accounts", "audit", "config_editor",
-                               "my_account"]
+    assert nav.keys(admin) == ["overview", "live", "signals", "journal", "analytics", "strategies", "analyze",
+                               "lab_drift", "risk_limits", "instruments", "users", "accounts", "audit",
+                               "config_editor", "my_account"]  # Analyze: FR-56
     assert nav.per_account_keys(admin) == {"live", "signals", "journal", "analytics"}
     client = nav.pages_for("client", True)
     assert nav.keys(client) == ["live", "signals", "journal", "analytics", "my_account"]
@@ -299,3 +299,116 @@ def test_api_errors_carry_their_status_and_the_apis_own_words():
     p = ApiPending("Sent, but the bot has not answered yet.", "a" * 32, "close_all")
     assert isinstance(p, ApiError) and p.status == 504 and p.command_id == "a" * 32 and p.command == "close_all"
     assert p.detail == "Sent, but the bot has not answered yet."
+
+
+# --------------------------------------------------------------------------- FR-56: why the bot is Off, late answers
+
+
+def test_the_off_banner_says_since_when_why_and_what_still_happens():
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 11, 11, 15, 2, tzinfo=UTC)
+    at = "2026-11-11T14:02:00+00:00"  # 17:02 in Kampala
+    forced = {"mode": "off", "off_reason": {"reason": "daily loss 3.2% >= limit 3%", "forced": True, "by": "system",
+                                            "source": "bot", "at": at}}
+    tone, lines = tables.off_reason_lines(forced, now)
+    assert tone == "red"
+    assert lines == ["Off since 11-11 17:02 (60 min ago): the bot switched itself off: daily loss 3.2% >= limit 3%."]
+    person = {"mode": "off", "off_reason": {"reason": "going to bed", "forced": False, "by": "Administrator",
+                                            "source": "telegram", "at": at},
+              "managing_in_off": {"positions": 1, "next_time_exit": "2026-11-11T16:30:00+00:00"}}
+    tone, lines = tables.off_reason_lines(person, now)
+    assert tone == "gray" and "switched off by Administrator via telegram (going to bed)." in lines[0]
+    assert lines[1] == ("Still managing 1 open bot trade(s): time exits and stop moves; next time exit 11-11 19:30. "
+                        "Nothing new is opened.")
+    boot = {"mode": "off", "off_reason": {"source": "boot", "forced": True, "at": at,
+                                          "before_restart": {"to": "auto", "reason": "trusting it"}}}
+    tone, lines = tables.off_reason_lines(boot, now)
+    assert tone == "blue"
+    assert lines[0].endswith("the bot restarted (it always starts in Off). Before that: AUTO, trusting it.")
+    assert tables.off_reason_lines({"mode": "auto", "off_reason": None}, now) == ("gray", [])
+    assert tables.off_reason_lines({"mode": "auto", "off_reason": forced["off_reason"]}, now) == ("gray", [])
+    assert "owner" not in " ".join(lines).lower()
+
+
+def test_a_close_the_bot_keeps_trying_is_said_in_one_line():
+    state = {"close_retrying": [{"what": "time exit of EURUSD 1001", "attempts": 3, "last_error": "NO_MONEY: x",
+                                 "next_try_in_s": 15}]}
+    assert tables.retry_lines(state) == ["Still trying: time exit of EURUSD 1001 (3 failed attempt(s): NO_MONEY: x); "
+                                         "next try in 15 s. The position keeps its SL/TP at the broker."]
+    assert tables.retry_lines({}) == []
+
+
+def test_overview_lists_an_account_that_fell_back_to_off_by_itself():
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 11, 11, 15, 0, tzinfo=UTC)
+    why = {"reason": "daily loss 3.2% >= limit 3%", "forced": True, "source": "bot", "at": "2026-11-11T14:02:00+00:00"}
+    base = {"id": 2, "label": "Ann live", "status": "active", "online": True, "mode": "off"}
+
+    def items(**acct) -> list[dict]:
+        return [i for i in tables.attention_items([{**base, **acct}], [], [], now) if "fell back" in i["text"]]
+
+    (item,) = items(off_reason=why)
+    assert item["tone"] == "red" and item["page"] == "live" and item["state"] == {"account": 2}
+    assert item["text"] == "#2 Ann live: fell back to Off 11-11 17:02: daily loss 3.2% >= limit 3%"
+    assert items(off_reason=why, id=1)[0]["state"] == {"account": None}  # the administrator's own bot
+    assert items(off_reason={**why, "source": "boot"}) == []  # a restart is not a fall-back
+    assert items(off_reason={**why, "forced": False}) == []  # a person's Stop is not one either
+    assert items(off_reason=why, mode="watch") == []  # trading again
+    assert items(off_reason=why, online=False) == []  # a stopped bot is listed as offline, not by its old reason
+    assert items(off_reason=None) == []
+
+
+def test_which_drift_rows_get_a_switch_off_button():
+    rows = [{"kind": "live", "strategy": "order_block", "symbol": "GBPUSD", "significant": True},
+            {"kind": "live", "strategy": "order_block", "symbol": "EURUSD", "significant": False},
+            {"kind": "paper", "strategy": "volume_profile", "symbol": "EURUSD", "significant": True},
+            {"kind": "live", "strategy": "session_breakout", "symbol": "XAUUSD", "significant": True}]
+    assert tables.drift_switch_offs(rows, {}) == [("order_block", "GBPUSD"), ("session_breakout", "XAUUSD")]
+    assert tables.drift_switch_offs(rows, {"order_block:GBPUSD": False}) == [("session_breakout", "XAUUSD")]
+    assert tables.drift_switch_offs(rows, {"session_breakout": False}) == [("order_block", "GBPUSD")]  # whole strategy
+
+
+def test_late_answers_are_asked_on_the_account_the_command_went_to():
+    from dashboard.common import PENDING_GIVE_UP_S, pending_answers
+    from dashboard.demo import DemoApi
+
+    a = DemoApi()
+    asked = []
+    real = DemoApi.scoped
+
+    def scoped(self, account):
+        asked.append(account)
+        return real(self, account)
+
+    DemoApi.scoped = scoped
+    try:
+        a.sim["late"]["a" * 32] = {"ok": True, "message": "mode watch"}
+        a.sim["late"]["b" * 32] = {"ok": False, "message": "MT5 is not connected"}
+        pending = [{"id": "a" * 32, "what": "Switch to WATCH", "account": None, "at": 1000.0},
+                   {"id": "b" * 32, "what": "Stop", "account": 2, "at": 1000.0},
+                   {"id": "c" * 32, "what": "Close all trades", "account": 2, "at": 1000.0},
+                   {"id": "d" * 32, "what": "order_block:GBPUSD off", "account": None, "at": 900.0}]
+        waiting, settled = pending_answers(a, pending, 1000.0 + PENDING_GIVE_UP_S - 1)
+    finally:
+        DemoApi.scoped = real
+    assert asked == [None, 2, 2, None]
+    assert [c["id"][0] for c in waiting] == ["c"]  # not answered yet, and not a minute old
+    assert settled == [(True, "Late answer to Switch to WATCH: mode watch"),
+                       (False, "Late answer to Stop: MT5 is not connected"),
+                       (False, "Still no answer to order_block:GBPUSD off: check the Live page before repeating it.")]
+
+
+def test_the_analysis_chart_draws_the_candles_and_names_every_level():
+    from bot.analysis import chart_lines
+    from dashboard.charts import CRITICAL, GOOD, analysis_chart
+    from dashboard.demo import demo_analysis
+
+    d = demo_analysis("XAUUSD")
+    fig = analysis_chart(d["chart"], chart_lines(d), "")
+    assert len(fig.data[0].x) == 120
+    notes = {a.text: a.font.color for a in fig.layout.annotations}
+    assert any(t.startswith("order block SL") and c == CRITICAL for t, c in notes.items())
+    assert any(t.startswith("order block TP") and c == GOOD for t, c in notes.items())
+    assert any(t.startswith("prev day high") for t in notes) and len(notes) == 5  # two levels + entry, SL, TP

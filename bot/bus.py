@@ -284,6 +284,27 @@ class Bus:
         payload = json.loads(raw)
         return payload if float(payload.get("expires_ts", 0)) > time.time() else None
 
+    # ------------------------------------------------------------------ assistant usage per day (FR-56)
+
+    def usage_key(self, day: str) -> str:
+        return f"{self.namespace}:assistant:usage:{day}"
+
+    def add_usage(self, day: str, prompt_tokens: int = 0, completion_tokens: int = 0, cost: float = 0.0) -> None:
+        """Count one model answer on `day` (YYYYMMDD, UTC): calls, tokens and the cost in USD when it is given."""
+        key = self.usage_key(day)
+        pipe = self.r.pipeline()
+        pipe.hincrby(key, "calls", 1)
+        pipe.hincrby(key, "prompt_tokens", int(prompt_tokens or 0))
+        pipe.hincrby(key, "completion_tokens", int(completion_tokens or 0))
+        pipe.hincrbyfloat(key, "cost", float(cost or 0.0))
+        pipe.expire(key, 40 * 86400)
+        pipe.execute()
+
+    def usage(self, day: str) -> dict:
+        raw = self.r.hgetall(self.usage_key(day)) or {}
+        return {"calls": int(raw.get("calls", 0)), "prompt_tokens": int(raw.get("prompt_tokens", 0)),
+                "completion_tokens": int(raw.get("completion_tokens", 0)), "cost": float(raw.get("cost", 0.0))}
+
     # ------------------------------------------------------------------ setups from an analysis (FR-55)
 
     def setup_key(self, setup_id: str) -> str:
