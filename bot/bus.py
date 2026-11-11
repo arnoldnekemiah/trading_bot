@@ -60,7 +60,7 @@ class CommandType(StrEnum):
     PLAN = "plan"  # publish the trade plan (zones being watched) as a PLAN event
     MANUAL_TRADE = "manual_trade"  # args: symbol, side, stop_points (optional): one owner-triggered test trade
     ANALYZE = "analyze"  # args: symbol -> Ack.data: trend, levels, sessions, news, every strategy's verdict
-    EXECUTE_SETUP = "execute_setup"  # args: symbol, strategy: owner-confirmed rule setup, traded if it still signals
+    EXECUTE_SETUP = "execute_setup"  # args: setup_id (from an ANALYZE): that exact setup, if it still stands (FR-55)
     AI_TRADE = "ai_trade"  # args: symbol, side, sl, tp, reasoning[, auto | ask]: an AI chart idea the owner
     # confirmed, (auto=true) one the AI scanner trades by itself (Auto, the account's scanner on, demo or live
     # account) or (ask=true) one it offers as a Yes/No approval (a client account's scanner on) (FR-36)
@@ -283,6 +283,36 @@ class Bus:
             return None
         payload = json.loads(raw)
         return payload if float(payload.get("expires_ts", 0)) > time.time() else None
+
+    # ------------------------------------------------------------------ setups from an analysis (FR-55)
+
+    def setup_key(self, setup_id: str) -> str:
+        return f"{self.namespace}:setup:{setup_id}"
+
+    def put_setup(self, setup_id: str, payload: dict, ttl_s: int) -> None:
+        """Keep the exact setup an analysis showed (side, entry, SL, TP, candle) so "Take" trades that one."""
+        self.r.set(self.setup_key(setup_id), json.dumps({**payload, "expires_ts": time.time() + ttl_s}, default=str),
+                   ex=ttl_s)
+
+    def peek_setup(self, setup_id: str) -> dict | None:
+        raw = self.r.get(self.setup_key(setup_id))
+        return json.loads(raw) if raw else None
+
+    def take_setup(self, setup_id: str) -> dict | None:
+        """Atomically claim a setup: a second Take, or one after the expiry, gets None."""
+        raw = self.r.getdel(self.setup_key(setup_id)) if setup_id else None
+        if not raw:
+            return None
+        payload = json.loads(raw)
+        return payload if float(payload.get("expires_ts", 0)) > time.time() else None
+
+    def claim_setup_candle(self, key: str, ttl_s: int) -> bool:
+        """True for the first claim of one strategy's setup on one candle (two analyses of the same candle give
+        two ids for the same trade: only one may be taken)."""
+        return bool(self.r.set(f"{self.namespace}:setup_done:{key}", "1", nx=True, ex=max(1, int(ttl_s))))
+
+    def release_setup_candle(self, key: str) -> None:
+        self.r.delete(f"{self.namespace}:setup_done:{key}")
 
     # ------------------------------------------------------------------ events / commands
 

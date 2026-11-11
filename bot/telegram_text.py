@@ -23,30 +23,49 @@ PLAN_MAX_AGE_S = 900  # a trade plan older than this is stale (its zones and pri
 LATE_ACK_WAIT_S = 30  # a command that timed out: look for the bot's answer again after this long
 RESUME_VALID_S = 12 * 3600  # a "Resume" button from a restart works this long (an old button never resumes)
 MAX_SEND_TRIES = 5  # an event whose message fails for a passing reason is tried this many times, then dropped
-HELP = ("/status - mode, equity, positions\n"
-        "/plan - zones the bot is watching, with entry, SL, TP and size\n"
-        "/analyze SYMBOL - chart, trend, levels, news and every strategy's verdict; a setup that triggers now "
-        "comes with a Take button (Approve/Auto only; it asks for Confirm first)\n"
-        "/news [hours] - economic calendar for your instruments (default 48 h)\n"
-        "/briefing - the morning briefing now (sessions, news, each instrument's bias, levels and setups)\n"
-        "/ai - AI trading is retired: the bot trades its rule strategies only (/analyze and the chat still read the "
-        "charts)\n"
-        "/scalp - scalping options and their lab verdicts; /scalp gold on|off, /scalp btc fade on|off, "
-        "/scalp btc breakout on|off switch one (a Confirm button first; BTCUSD is the one crypto pair, your "
-        "account only)\n"
-        "/trade SYMBOL buy|sell [stop points] - one test trade through the bot's own pipeline, after a Confirm "
-        "button (Approve: then Yes/No; Auto: sent; Off/Watch: refused); 1R target, closes after 30 min\n"
-        "/stop - stop trading now (mode Off; open trades keep their SL/TP)\n"
-        "/stop close - stop and close every bot position (a Confirm button first)\n"
-        "/off /watch /approve /auto - change mode (/auto asks for Confirm)\n"
-        "/closeall - close every bot position (mode unchanged; a Confirm button first)\n"
-        "/report [days] - performance PDF (default 7 days)\n"
-        "/new - start a new conversation\n"
-        "/whoami - your Telegram user id (TELEGRAM_ADMIN_IDS limits who may control the bot)\n"
-        "Approvals arrive with Yes/No buttons.\n"
-        "Or just write, e.g. \"why no trade today?\", \"how did this week go?\", \"switch to watch\", "
-        "\"turn on volume profile for EURUSD\". Anything the chat proposes waits for your Confirm button; so do "
-        "the commands that add risk or close trades. Confirm buttons expire after a few minutes.")
+# The command menu Telegram shows when "/" is typed (set at start, FR-55), and the source of /help: one list.
+# each entry: (command, its arguments if any, what it does)
+OWNER_MENU = [
+    ("status", "", "mode, why it is Off, equity, positions"),
+    ("stop", "", "stop trading now (mode Off); /stop close also closes every bot position (asks to Confirm)"),
+    ("off", "", "mode Off"), ("watch", "", "mode Watch: paper trades only"),
+    ("approve", "", "mode Approve: each trade asks Yes or No"),
+    ("auto", "", "mode Auto: orders are sent without asking (asks to Confirm)"),
+    ("closeall", "", "close every bot position; the mode stays (asks to Confirm)"),
+    ("plan", "", "zones the bot is watching, with entry, SL, TP and size"),
+    ("analyze", "SYMBOL", "chart, trend, levels, news and every strategy's verdict; a setup that triggers now comes "
+                          "with a Take button (Approve/Auto only; it asks to Confirm)"),
+    ("news", "[hours]", "economic calendar for your instruments (default 48 h)"),
+    ("briefing", "", "the morning briefing now (sessions, news, each instrument's bias, levels and setups)"),
+    ("scalp", "", "scalping options and their lab verdicts; /scalp gold on|off, /scalp btc fade on|off, /scalp btc "
+                  "breakout on|off switch one (asks to Confirm; BTCUSD is the one crypto pair, your account only)"),
+    ("trade", "SYMBOL buy|sell [stop points]", "one test trade through the bot's own pipeline (asks to Confirm; "
+                                               "then Approve: Yes/No, Auto: sent, Off/Watch: refused); 1R target, "
+                                               "closes after 30 min"),
+    ("report", "[days]", "performance PDF (default 7 days)"),
+    ("new", "", "start a new conversation"),
+    ("whoami", "", "your Telegram user id (TELEGRAM_ADMIN_IDS limits who may control the bot)"),
+    ("help", "", "this list"),
+]
+
+
+def menu_lines(menu: list[tuple[str, str, str]]) -> str:
+    return "\n".join(f"/{c}{' ' + a if a else ''} - {d}" for c, a, d in menu)
+
+
+def menu_commands(menu: list[tuple[str, str, str]]) -> list[tuple[str, str]]:
+    """(command, description of at most 256 characters) for Telegram's "/" menu."""
+    return [(c, (f"{a}: {d}" if a else d)[:256]) for c, a, d in menu]
+
+
+HELP = (menu_lines(OWNER_MENU) + "\n\n"
+        "What adds risk or closes trades asks you to Confirm first, with buttons that expire after a few minutes; "
+        "what only reduces risk (Off, Watch, Stop) is carried out at once. Trade ideas in Approve arrive with Yes / "
+        "No buttons.\n"
+        "Or just write, e.g. \"why is it off?\", \"how did this week go?\", \"switch to watch\", \"turn on volume "
+        "profile for EURUSD\". Anything the chat proposes waits for your Confirm button (or type yes / no).\n"
+        "AI trading is retired: the bot trades its rule strategies only; /analyze and the chat still read the "
+        "charts.")
 TELEGRAM_TEXT_LIMIT = 4000
 
 
@@ -103,6 +122,24 @@ def actor_for(user) -> str:
     if user is None:
         return "telegram"
     return f"telegram:{getattr(user, 'username', None) or getattr(user, 'id', '')}"[:40]
+
+
+YES_WORDS = frozenset({"yes", "y", "ok", "okay", "confirm", "do it", "go ahead"})
+NO_WORDS = frozenset({"no", "n", "cancel", "don't", "dont", "stop it"})
+STOP_WORDS = {"stop": "/stop", "off": "/off"}  # typed without the slash: carried out, never sent to the assistant
+
+
+def shortcut(text: str) -> tuple[str, str] | None:
+    """("stop"|"yes"|"no", detail) for a plain message that is exactly one of the words handled in code, else None.
+    "stop" and "off" are commands however they are typed; "yes" and "no" answer the proposal just shown."""
+    word = " ".join(text.strip().lower().rstrip(".!").split())
+    if word in STOP_WORDS:
+        return "stop", STOP_WORDS[word]
+    if word in YES_WORDS:
+        return "yes", word
+    if word in NO_WORDS:
+        return "no", word
+    return None
 
 
 def command_word(text: str) -> str:
@@ -359,11 +396,58 @@ def format_levels_item(item: dict, reason: str) -> str:
     return "\n".join(lines)
 
 
-def format_status(state: dict | None, heartbeat_age: float | None) -> str:
+def _hhmm(iso: str | None) -> str:
+    try:
+        return f"{datetime.fromisoformat(str(iso)).astimezone(UTC):%H:%M} UTC"
+    except (TypeError, ValueError):
+        return "?"
+
+
+def off_reason_lines(state: dict) -> list[str]:
+    """Why the bot is Off, from its published state (FR-55): since when, the reason, and who or what switched it.
+    After a restart also what was in force before it; and what the bot still does while Off."""
+    why = state.get("off_reason")
+    if state.get("mode") != "off" or not why:
+        return []
+    reason = str(why.get("reason") or "").strip()
+    if why.get("source") == "boot":
+        line = f"Off since {_hhmm(why.get('at'))}: the bot restarted (it always starts in Off)"
+        before = why.get("before_restart")
+        if before:
+            line += (f". Before that: {str(before.get('to', '?')).upper()}"
+                     + (f", {before['reason']}" if before.get("reason") else ""))
+    elif why.get("forced"):
+        line = f"Off since {_hhmm(why.get('at'))}: the bot switched itself off: {reason or 'no reason recorded'}"
+    else:
+        line = (f"Off since {_hhmm(why.get('at'))}: switched off by {who(why.get('by'))} via "
+                f"{why.get('source', '?')}" + (f" ({reason})" if reason else ""))
+    out = [line]
+    managing = state.get("managing_in_off")
+    if managing:
+        nxt = f"; next time exit {_hhmm(managing['next_time_exit'])}" if managing.get("next_time_exit") else ""
+        out.append(f"Still managing {managing.get('positions', 0)} open bot trade(s): time exits and stop moves"
+                   f"{nxt}. Nothing new is opened.")
+    return out
+
+
+def format_status(state: dict | None, heartbeat_age: float | None, stale_s: float = 20.0,
+                  now: float | None = None) -> str:
+    """/status. A stopped bot's last state stays in Redis: when the bot is not running the text says so first,
+    with how old the numbers are, instead of showing them as the present (FR-55)."""
     if not state:
         return "No state from the bot yet."
+    seen = "never" if heartbeat_age is None else f"{heartbeat_age:.0f}s ago"
     lines = [f"Mode: {state['mode'].upper()}   MT5: {'connected' if state.get('connected') else 'DISCONNECTED'}",
-             f"Heartbeat: {'none' if heartbeat_age is None else f'{heartbeat_age:.0f}s ago'}"]
+             f"Bot last seen: {seen}"]
+    if heartbeat_age is None or heartbeat_age > stale_s:
+        age = None
+        if state.get("ts"):
+            age = max(0.0, (now if now is not None else datetime.now(UTC).timestamp()) - float(state["ts"]))
+        old = "" if age is None else (f" These numbers are {age / 60:.0f} min old." if age >= 90
+                                      else f" These numbers are {age:.0f} s old.")
+        lines.insert(0, f"⚠️ The bot is NOT running.{old} A restarted bot starts in Off; open trades keep their "
+                        "SL/TP at the broker.")
+    lines += off_reason_lines(state)
     acc = state.get("account")
     if acc:
         today = state.get("today", {})
@@ -379,6 +463,11 @@ def format_status(state: dict | None, heartbeat_age: float | None) -> str:
         lines.append(f"Pending approvals: {state['pending_approvals']}")
     if state.get("risk_missing"):
         lines.append("Risk settings not set: Approve/Auto disabled")
+    for r in state.get("close_retrying") or []:
+        lines.append(f"Still trying: {r.get('what')} ({r.get('attempts', 0)} failed attempt(s): "
+                     f"{r.get('last_error')})")
+    if state.get("spread_paused"):
+        lines.append("Entries paused for a wide spread: " + ", ".join(sorted(state["spread_paused"])))
     lines.append(f"AI scanner: {'ON' if state.get('ai_auto') else 'off'} (/ai on|off)" if ai_trading() else
                  "AI trading: retired (rule strategies only)")
     return "\n".join(lines)

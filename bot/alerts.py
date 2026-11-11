@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import secrets
 import time
 from datetime import UTC, datetime, timedelta
@@ -42,7 +43,7 @@ from bot.ai_scanner import entries_lines, limits_text
 from bot.analysis import AI_RETIRED, ai_trading, chart_lines, format_analysis
 from bot.bus import HEARTBEAT_KEY, OWNER_ACCOUNT, STATE_KEY, Bus, Command, CommandType
 from bot.telegram_auth import LATE_S, Access, age_s, late_text, parse_ids, too_late
-from bot.telegram_clients import CLIENT_COMMANDS, ClientsMixin
+from bot.telegram_clients import CLIENT_COMMANDS, CLIENT_MENU, ClientsMixin
 from bot.telegram_events import EventsMixin
 from bot.telegram_schedule import ScheduleMixin
 from bot.telegram_text import (  # noqa: F401  (re-exported: tests and the assistant import them from here)
@@ -54,10 +55,14 @@ from bot.telegram_text import (  # noqa: F401  (re-exported: tests and the assis
     LATE_ACK_WAIT_S,
     MODE_COMMANDS,
     MT5_DOWN_ALERT_S,
+    NO_WORDS,
+    OWNER_MENU,
     PLAN_MAX_AGE_S,
     RESUME_VALID_S,
+    STOP_WORDS,
     TELEGRAM_COMMANDS,
     TELEGRAM_TEXT_LIMIT,
+    YES_WORDS,
     Mt5Watch,
     RetryLater,
     actor_for,
@@ -72,12 +77,14 @@ from bot.telegram_text import (  # noqa: F401  (re-exported: tests and the assis
     format_plan_item,
     format_status,
     keyboard,
+    menu_commands,
     news_hours,
     parse_command,
     passing_failure,
     report_days,
     resume_buttons,
     resume_command,
+    shortcut,
 )
 
 # --------------------------------------------------------------------------- service
@@ -112,9 +119,23 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         from bot.assistant import build_assistant
 
         self.assistant = build_assistant(settings, bus, self.own)  # None while OPENROUTER_API_KEY is empty
+        self._proposals: dict[int, int] = {}  # chat -> the message that carries its open proposal's buttons
+        if self.assistant is not None:
+            self.wire_assistant()
         self.scanner = None  # AI scanner (FR-36), built in run() once there is an app to send with
         self.app = None  # the Telegram application, once running (late answers are sent with it)
         self._follow_ups: set[asyncio.Task] = set()
+
+    def wire_assistant(self) -> None:
+        """Give the assistant this service's market reader (this bot, else another one that runs) and its late
+        answers: a command the bot has not answered yet is reported in the chat when the answer comes (FR-55)."""
+        self.assistant.analyze = self.analyze
+
+        def on_timeout(cmd: Command, chat_id: int) -> None:
+            if self.app is not None:
+                self.spawn(self.late_answer(self.app, cmd, chat_id=chat_id), "late answer")
+
+        self.assistant.on_timeout = on_timeout
 
     def _dupe(self, text: str, key: str | None = None, window_s: float | None = None) -> bool:
         """True when the same message (or the same `key`) was sent inside its window: no repeats."""
@@ -180,36 +201,34 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
     def account_bus(self, account_id: int | None) -> Bus:
         return self.bus if account_id in (None, OWNER_ACCOUNT) else self.bus.for_account(account_id)
 
-    async def _command(self, cmd: Command, bus: Bus | None = None, follow_up: bool = True,
-                       chat_id: int | None = None) -> str:
-        """Send a command to the owner's bot (or to `bus`: a client account's bot) and return its answer. A
-        command that times out gets a late answer in `chat_id` (the administrator's chat by default), and the
-        reply only promises one when it is scheduled."""
-        bus = bus or self.bus
-        if not await asyncio.to_thread(bus.bot_online, self.settings.heartbeat_stale_s):
-            return "Bot is offline (no heartbeat): command not sent."
-        ack = await asyncio.to_thread(bus.send_command, cmd, commands.timeout_for(cmd.type, cmd.args))
-        if ack is None:
-            if self.app is not None and follow_up:
-                self.spawn(self.late_answer(self.app, cmd, bus=bus, chat_id=chat_id), "late answer")
-                return ("Sent, but the bot has not answered yet. I will tell you here within "
-                        f"{LATE_ACK_WAIT_S} seconds. Do not repeat it yet.")
-            return "Sent, but the bot has not answered yet. Check /status before repeating it."
-        return ("✅ " if ack.ok else "❌ ") + ack.message
+    def audit_for(self, account_id: int | None):
+        """The audit writer of an account (a command that never reached its bot, or got no answer, is recorded
+        there): the administrator's own view, or the client account's."""
+        repo = self.own if account_id in (None, OWNER_ACCOUNT) else (
+            self.repo.for_account(account_id) if hasattr(self.repo, "for_account") else None)
+        return getattr(repo, "audit", None)
 
-    async def late_answer(self, app, cmd: Command, wait_s: float = LATE_ACK_WAIT_S, bus: Bus | None = None,
+    async def _command(self, cmd: Command, bus: Bus | None = None, follow_up: bool = True,
+                       chat_id: int | None = None, account_id: int | None = None) -> str:
+        """Send a command to the administrator's bot (or to `bus`: a client account's bot) and return its answer,
+        through the one sender every surface uses (bot/commands.py, FR-55): the same check that the bot runs, the
+        same wait per command, the same words. A command that times out gets a late answer in `chat_id` (the
+        administrator's chat by default), and the reply only promises one when it is scheduled."""
+        bus = bus or self.bus
+        result = await asyncio.to_thread(commands.send, bus, cmd, stale_s=self.settings.heartbeat_stale_s,
+                                         audit=self.audit_for(account_id), surface="tg")
+        coming = result.outcome is commands.Outcome.TIMEOUT and self.app is not None and follow_up
+        if coming:
+            self.spawn(self.late_answer(self.app, cmd, bus=bus, chat_id=chat_id), "late answer")
+        return commands.text(result, follow_up=coming)
+
+    async def late_answer(self, app, cmd: Command, wait_s: float = commands.LATE_WAIT_S, bus: Bus | None = None,
                           chat_id: int | None = None) -> None:
         """A command that timed out may still have been carried out: report the bot's answer when it comes, read
         from the bus it was sent on and sent to the chat that asked."""
         await self.sleep(wait_s)
-        ack = await asyncio.to_thread((bus or self.bus).late_ack, cmd.id)
-        what = commands.label(cmd.type, cmd.args)
-        if ack is None:
-            text = (f"⚠️ Still no answer for \"{what}\". It may or may not have been carried out: check /status "
-                    "before repeating it.")
-        else:
-            text = f"Late answer for \"{what}\": " + ("✅ " if ack.ok else "❌ ") + ack.message
-        await self.send(app, text, chat_id=chat_id, key=f"late:{cmd.id}")
+        result = await asyncio.to_thread(commands.late, bus or self.bus, cmd)
+        await self.send(app, commands.text(result), chat_id=chat_id, key=f"late:{cmd.id}")
 
     # confirm steps (FR-54) -------------------------------------------------------------
 
@@ -237,10 +256,12 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         online = await asyncio.to_thread(bus.bot_online, self.settings.heartbeat_stale_s)
         state = await asyncio.to_thread(bus.read_state) if online else None
         if commands.needs_confirm(cmd.type, cmd.args, (state or {}).get("mode")):
-            if not online:
-                return "Bot is offline (no heartbeat): command not sent.", None
+            if not online:  # nothing to confirm: say why, in the sender's own words
+                age = await asyncio.to_thread(bus.heartbeat_age)
+                return commands.text(commands.Result(commands.Outcome.OFFLINE, cmd, last_seen_s=age)), None
             return await self.ask_confirm(cmd, account_id, chat_id, user_id, state)
-        return await self._command(cmd, bus=bus, follow_up=follow_up, chat_id=chat_id), None
+        return await self._command(cmd, bus=bus, follow_up=follow_up, chat_id=chat_id,
+                                   account_id=account_id), None
 
     async def confirm_refusal(self, account_id: int, token: str, chat_id: int, user_id: int | None) -> str | None:
         """Why this person may not use this Confirm / Cancel button (shown to them alone), else None."""
@@ -263,7 +284,7 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
             return await self.scalp_confirm(p["strategy"], p["symbol"], bool(p["enabled"]), actor), None
         c = p["command"]
         cmd = Command(CommandType(c["type"]), c.get("args") or {}, actor=actor, source=c.get("source", "telegram"))
-        return await self._command(cmd, bus=bus, chat_id=chat_id), None
+        return await self._command(cmd, bus=bus, chat_id=chat_id, account_id=account_id), None
 
     # handlers ------------------------------------------------------------------
 
@@ -332,7 +353,7 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         if word == "status":
             state = await asyncio.to_thread(self.bus.read_state)
             hb = await asyncio.to_thread(self.bus.heartbeat_age)
-            await msg.reply_text(format_status(state, hb))
+            await msg.reply_text(format_status(state, hb, self.settings.heartbeat_stale_s))
             return
         cmd = parse_command(text, actor=actor_for(user))
         if cmd is None:
@@ -352,6 +373,45 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         if "@" in first and mine and not first.lower().endswith(f"@{mine.lower()}"):
             return  # addressed to another bot in the group
         await update.effective_message.reply_text(f"I do not know {first.split('@')[0]}. /help lists the commands.")
+
+    async def on_shortcut(self, update, context) -> None:
+        """A plain message that is exactly "stop" / "off", or "yes" / "no" (FR-55). Handled in code, in the chat's
+        lane, with no model call: "stop" is a command however it is typed, and "yes" / "no" answer the proposal
+        the chat is waiting on. With nothing waiting, "yes" / "no" is ordinary conversation."""
+        msg, user = update.effective_message, update.effective_user
+        chat_id = update.effective_chat.id
+        kind, detail = shortcut(msg.text or "") or ("", "")
+        role = self.access.role(chat_id, getattr(user, "id", None))
+        if kind == "stop":  # as /stop or /off: members may, and it is never refused for being late
+            if not self.access.may(role, detail.lstrip("/")):
+                await msg.reply_text(MEMBERS_MAY)
+                return
+            cmd = parse_command(detail, actor=actor_for(user))
+            answer, buttons = await self.request(cmd, chat_id=chat_id, user_id=getattr(user, "id", None))
+            await msg.reply_text(answer, reply_markup=keyboard(buttons))
+            return
+        pending = self.assistant.pending_for(chat_id) if self.assistant is not None and role == "admin" else None
+        if pending is None or chat_id in self._assistant_busy:
+            self.spawn(self.on_text(update, context), "assistant")  # nothing to answer: plain conversation
+            return
+        if too_late("", age_s(getattr(msg, "date", None), datetime.now(UTC))):
+            await msg.reply_text(late_text(age_s(msg.date, datetime.now(UTC))))
+            return
+        result = (await self.assistant.confirm(chat_id, pending.id, actor_for(user)) if kind == "yes"
+                  else self.assistant.cancel(chat_id, pending.id))
+        await self.close_proposal(context.bot, chat_id, drop=False)
+        await msg.reply_text(result)
+
+    async def close_proposal(self, bot, chat_id: int, drop: bool = True) -> None:
+        """Take the Confirm / Cancel buttons off the chat's open proposal: it was answered, or (`drop`) a new
+        message replaced it, so an old button can no longer confirm something the conversation has left behind."""
+        message_id = self._proposals.pop(chat_id, None)
+        if drop and self.assistant is not None and self.assistant.pending_for(chat_id) is not None:
+            self.assistant.drop_pending(chat_id)
+            self.assistant._note(chat_id, "not confirmed: the administrator wrote something else instead")
+        if message_id is not None:
+            with contextlib.suppress(Exception):
+                await bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
 
     async def on_text(self, update, context) -> None:
         """A plain message: the assistant answers; a proposed action gets Confirm / Cancel buttons. Registered
@@ -375,6 +435,7 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         from telegram.constants import ChatAction
 
         self._assistant_busy.add(chat_id)
+        await self.close_proposal(context.bot, chat_id)  # a new message replaces a proposal left unanswered
         typing = asyncio.create_task(self._typing(context.bot, chat_id, ChatAction.TYPING))
         try:
             reply = await asyncio.wait_for(self.assistant.reply(chat_id, msg.text or "", actor_for(user)),
@@ -398,7 +459,9 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
             parts[-1] = f"{parts[-1]}\n\n👉 {reply.pending.summary}?".strip()
             buttons = [(f"✅ {commands.CONFIRM}", f"cf:{reply.pending.id}"),
                        (f"❌ {commands.CANCEL}", f"cx:{reply.pending.id}")]
-        await msg.reply_text(parts[-1], reply_markup=keyboard(buttons))
+        sent = await msg.reply_text(parts[-1], reply_markup=keyboard(buttons))
+        if reply.pending is not None and getattr(sent, "message_id", None) is not None:
+            self._proposals[chat_id] = sent.message_id
 
     @staticmethod
     async def _typing(bot, chat_id: int, action) -> None:
@@ -497,6 +560,7 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
             cmd = Command(CommandType.EXECUTE_SETUP, p["args"], actor=actor, source="telegram")
             return await self.request(cmd, chat_id=chat_id, user_id=uid)
         if kind in ("cf", "cx") and rest and self.assistant is not None:  # the assistant's proposal
+            self._proposals.pop(chat_id, None)  # answered by its own button, which this edit replaces
             if kind == "cf":
                 return await self.assistant.confirm(chat_id, rest, actor), None
             return self.assistant.cancel(chat_id, rest), None
@@ -545,7 +609,18 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
                                                                 actor="telegram", source="telegram"), timeout)
         if ack is None:
             return {"symbol": symbol, "error": "no answer from the bot (timeout)"}
-        return ack.data if ack.ok else {"symbol": symbol, "error": ack.message}
+        if not ack.ok:
+            return {"symbol": symbol, "error": ack.message}
+        data = ack.data
+        if bus.namespace != self.bus.namespace:
+            # another bot read the market (the administrator's own is stopped). A setup is taken on the bot that
+            # analysed it, and a Take from this chat goes to the administrator's bot: these cannot be taken (FR-55)
+            for s in data.get("strategies") or []:
+                if s.get("signal"):
+                    s["signal"] = {**{k: v for k, v in s["signal"].items() if k not in ("setup_id", "expires_in")},
+                                   "tradable": False,
+                                   "not_tradable": "your own bot is not running (another bot read the market)"}
+        return data
 
     def live_state(self) -> dict | None:
         """The owner's bot state, None while it is offline (a stopped bot's last state stays in Redis)."""
@@ -567,12 +642,14 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         """One "Take" button per setup that triggers now (two at most). Each is parked on the bus: it expires,
         works once, and its tap asks for Confirm before anything is sent (FR-54)."""
         out = []
-        for s in [s for s in a.get("strategies") or [] if s.get("signal")][:2]:
+        for s in [s for s in a.get("strategies") or [] if (s.get("signal") or {}).get("setup_id")][:2]:
+            g = s["signal"]
             token = secrets.token_urlsafe(8)
-            args = {"symbol": a["symbol"], "strategy": s["strategy"], "side": s["signal"]["side"]}
+            # the setup's own id (FR-55): the bot trades exactly what this analysis showed, or says it is gone
+            args = {"setup_id": g["setup_id"], "symbol": a["symbol"], "strategy": s["strategy"], "side": g["side"]}
+            ttl = min(commands.CONFIRM_TTL_S, int(g.get("expires_in") or commands.CONFIRM_TTL_S))
             await asyncio.to_thread(self.bus.put_confirm, token, {"kind": "setup", "chat_id": self.chat_id,
-                                                                  "user_id": user_id, "args": args},
-                                    commands.CONFIRM_TTL_S)
+                                                                  "user_id": user_id, "args": args}, max(1, ttl))
             out.append((f"✅ {commands.label(CommandType.EXECUTE_SETUP, args)}", f"tk:{token}"))
         return out
 
@@ -582,13 +659,11 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         photo = await self.analysis_png(a)
         if photo is not None:
             await self.send(app, text.splitlines()[0], photo=photo, key=f"analysis-chart:{symbol}:{time.time()}")
-        buttons: list[tuple[str, str]] = []
-        if any(s.get("signal") for s in a.get("strategies") or []):
-            # the tap goes to the administrator's own bot: offer it only when that bot is the one running
-            if await asyncio.to_thread(self.bus.bot_online, self.settings.heartbeat_stale_s):
-                buttons = await self.take_buttons(a, user_id)
-            else:
-                text += "\n\nTake is not offered: your own bot is not running (another bot read the market)."
+        buttons = await self.take_buttons(a, user_id)
+        blocked = sorted({str(s["signal"].get("not_tradable")) for s in a.get("strategies") or []
+                          if s.get("signal") and not s["signal"].get("setup_id")})
+        if blocked:  # a setup is shown but cannot be taken from here: say why instead of a missing button
+            text += "\n\nTake is not offered: " + "; ".join(blocked) + "."
         parts = chunks(text)
         for part in parts[:-1]:
             await self.send(app, part, key=f"analysis:{symbol}:{time.time()}:{part[:20]}")
@@ -638,7 +713,11 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         saved = (f"✅ {strategy} v{version} saved: {symbol} {'on' if enabled else 'off'}"
                  + (f" ({note})." if note else "."))
         reload = Command(CommandType.RELOAD_CONFIG, {}, actor=actor, source="telegram")
-        return saved + " " + await self._command(reload, follow_up=False)
+        result = await asyncio.to_thread(commands.send, self.bus, reload, stale_s=self.settings.heartbeat_stale_s,
+                                         audit=self.audit_for(None), surface="tg")
+        if result.outcome is commands.Outcome.OFFLINE:  # saved all the same: not "nothing was changed"
+            return saved + " The bot is offline: it loads the new version when it starts."
+        return saved + " " + commands.text(result)
 
     async def ai_command(self, text: str, user) -> str:
         """/ai on|off: switch the AI scanner in the bot (demo or live account); /ai: status."""
@@ -679,6 +758,19 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         except Exception as e:
             logger.error("could not read the admin chat's Telegram admins: {}", e)
 
+    async def set_menus(self, bot) -> None:
+        """The command list Telegram shows when "/" is typed: the administrator's in the admin chat, the clients'
+        in every other private chat. No BotFather work; a failure only leaves the old menu."""
+        from telegram import BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat
+
+        try:
+            await bot.set_my_commands([BotCommand(c, d) for c, d in menu_commands(CLIENT_MENU)],
+                                      scope=BotCommandScopeAllPrivateChats())
+            await bot.set_my_commands([BotCommand(c, d) for c, d in menu_commands(OWNER_MENU)],
+                                      scope=BotCommandScopeChat(self.chat_id))
+        except Exception as e:
+            logger.error("could not set the Telegram command menus: {}", e)
+
     async def admins_loop(self, app) -> None:
         while True:
             await asyncio.sleep(ADMINS_REFRESH_S)
@@ -708,8 +800,11 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
         new = filters.UpdateType.MESSAGE
         admin_chat = filters.Chat(chat_id=self.chat_id) & new
         elsewhere = ~filters.Chat(chat_id=self.chat_id) & new & filters.ChatType.PRIVATE
+        words = "|".join(sorted(map(re.escape, YES_WORDS | NO_WORDS | set(STOP_WORDS)), key=len, reverse=True))
+        one_word = filters.Regex(re.compile(rf"^\s*(?:{words})\s*[.!]?\s*$", re.IGNORECASE))
         return [CommandHandler(TELEGRAM_COMMANDS, self.on_command, filters=admin_chat),
                 MessageHandler(filters.COMMAND & admin_chat, self.on_unknown),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & admin_chat & one_word, self.on_shortcut),
                 MessageHandler(filters.TEXT & ~filters.COMMAND & admin_chat, self.on_text, block=False),
                 CommandHandler(CLIENT_COMMANDS, self.on_client_command, filters=elsewhere),
                 MessageHandler(filters.TEXT & elsewhere, self.on_client_command),  # anything else: help
@@ -745,6 +840,7 @@ class TelegramService(EventsMixin, ScheduleMixin, ClientsMixin):
             except Exception as e:
                 logger.error("could not publish the bot's Telegram name: {}", e)
             await self.refresh_admins(app.bot)
+            await self.set_menus(app.bot)
             # keep strong references: unreferenced asyncio tasks can be garbage-collected mid-flight
             self._tasks = [self.background(app, c, n) for c, n in (
                 (self.relay_events(app), "event relay"), (self.watchdog(app), "watchdog"),

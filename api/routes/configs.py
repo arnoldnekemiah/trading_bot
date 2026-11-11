@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ValidationError
 
 from api.auth import Principal, require_admin
-from api.deps import audit, bus, repo, send_command
+from api.deps import CommandPending, audit, bus, repo, send_command
 from bot import scalping
 from bot.bus import CommandType
 from bot.config import CONFIG_MODELS, load_risk_config, load_strategy_config, validate_config
@@ -20,6 +20,9 @@ router = APIRouter(dependencies=[Depends(require_admin)])  # the owner's strateg
 class ConfigIn(BaseModel):
     data: dict
     comment: str | None = None
+    # the version the editor was opened on (FR-55): a save from a page that is behind answers 409 instead of
+    # silently undoing what someone else (or another tab, or a script) saved meanwhile
+    base_version: int | None = None
 
 
 def _check_name(name: str) -> None:
@@ -46,6 +49,9 @@ def reload_bots(request: Request, user: str) -> dict:
                 "message": "bot offline: it loads the new version when it starts"}
     try:
         ack = send_command(request, user, CommandType.RELOAD_CONFIG)
+    except CommandPending as e:  # sent, not answered yet: GET /commands/{id} has the answer when it comes
+        return {"status": "timeout", "ok": False, "fell_back": False, "message": str(e.detail),
+                "command_id": e.command_id}
     except HTTPException as e:
         return {"status": "offline" if e.status_code == 503 else "timeout", "ok": False, "fell_back": False,
                 "message": str(e.detail)}
@@ -104,6 +110,10 @@ def save(name: str, body: ConfigIn, request: Request, p: Principal = Depends(req
     except ValidationError as e:
         raise HTTPException(422, [{"loc": ".".join(map(str, err["loc"])), "msg": err["msg"]}
                                   for err in e.errors()]) from e
+    if body.base_version is not None:
+        now = (repo(request).active_config(name) or _seed(request, name))[0]
+        if now != body.base_version:
+            raise HTTPException(409, f"The config changed since you opened it (now v{now}): reload the page.")
     version = repo(request).save_config(name, model.model_dump(), user, body.comment)
     audit(request, user, "config_saved", {"name": name, "version": version, "comment": body.comment})
     return {"name": name, "version": version, "reload": reload_bots(request, user)}

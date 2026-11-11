@@ -38,7 +38,8 @@ AI_MAGIC = 260198
 # switching it back on is a code change here, never a setting. AI analysis that does not trade (/analyze, the chat
 # assistant, the briefing) stays.
 AI_TRADING = False
-AI_RETIRED = "AI trading is retired (owner decision 2026-11-03): the bot trades its rule strategies only"
+# said to clients too, so it names no "owner" (FR-40, FR-55); the decision is the owner's of 2026-11-03 (FR-44)
+AI_RETIRED = "AI trading is retired: the bot trades its rule strategies only"
 
 
 def ai_trading() -> bool:

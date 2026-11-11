@@ -9,10 +9,12 @@ import time
 from collections.abc import Callable
 
 import redis.asyncio as aioredis
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 
 from api.access import scope_for
 from api.auth import decode_token, principal_for
+from api.deps import CommandPending
 from api.routes import accounts, admin, backtests, configs, control, read, session
 from bot.bus import Bus
 from bot.config import Settings, get_settings
@@ -31,6 +33,13 @@ def create_app(settings: Settings | None = None, repo: Repo | None = None, bus: 
     @app.get("/health")
     def health() -> dict:
         return {"ok": True}
+
+    @app.exception_handler(CommandPending)
+    async def command_pending(_request: Request, e: CommandPending) -> JSONResponse:
+        """504 for a command the bot has not answered yet: `detail` as for any error, plus the command's id for
+        GET /commands/{id} (FR-55)."""
+        return JSONResponse({"detail": e.detail, "command_id": e.command_id, "command": e.command},
+                            status_code=e.status_code)
 
     app.include_router(session.router)
     app.include_router(read.router)

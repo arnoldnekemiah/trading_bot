@@ -124,14 +124,22 @@ def test_analyze_unknown_symbol_is_a_clean_error(env):
     assert not ack.ok and "not available" in ack.message
 
 
+def _setup_id(env, symbol="EURUSD") -> str:
+    """The id of the setup an analysis shows now (FR-55: a setup is taken by the id of the analysis that showed it)."""
+    ack = env.engine.handle_command(cmd("analyze", symbol=symbol))
+    assert ack.ok, ack.message
+    (s,) = ack.data["strategies"]
+    return s["signal"]["setup_id"]
+
+
 def test_execute_setup_refused_in_off_and_watch(env):
     env.engine.strategies["quiet_range"] = Always()
-    assert "switch to Approve or Auto" in env.engine.handle_command(
-        cmd("execute_setup", symbol="EURUSD", strategy="quiet_range")).message
+    sid = _setup_id(env)
+    assert "switch to Approve or Auto" in env.engine.handle_command(cmd("execute_setup", setup_id=sid)).message
     env.complete_risk()
     env.engine.handle_command(cmd("set_mode", mode="watch"))
-    ack = env.engine.handle_command(cmd("execute_setup", symbol="EURUSD", strategy="quiet_range"))
-    assert not ack.ok and env.broker.sent == []
+    ack = env.engine.handle_command(cmd("execute_setup", setup_id=_setup_id(env)))
+    assert not ack.ok and ack.data["code"] == "mode" and env.broker.sent == []
 
 
 @pytest.mark.parametrize("mode", ["approve", "auto"])
@@ -139,15 +147,16 @@ def test_execute_setup_trades_the_rule_signal_with_sl_tp_and_risk_sizing(env, mo
     env.engine.strategies["quiet_range"] = Always()
     env.complete_risk()
     assert env.engine.handle_command(cmd("set_mode", mode=mode)).ok
-    ack = env.engine.handle_command(cmd("execute_setup", symbol="EURUSD", strategy="quiet_range"))
-    assert ack.ok and "sent" in ack.message, ack.message
+    sid = _setup_id(env)
+    ack = env.engine.handle_command(cmd("execute_setup", setup_id=sid))
+    assert ack.ok and "sent" in ack.message and ack.data["code"] == "sent", ack.message
     (trade,) = env.repo.open_trades("live")
-    assert trade.strategy == "quiet_range" and trade.sl and trade.tp
+    assert trade.strategy == "quiet_range" and trade.sl and trade.tp and trade.signal_id == sid
     opened = [r for r in env.broker.sent if r.sl and r.tp]
     assert opened and opened[-1].volume > 0
     assert not env.bus.pending_approvals()  # the owner's confirmation was the approval
-    again = env.engine.handle_command(cmd("execute_setup", symbol="EURUSD", strategy="quiet_range"))
-    assert not again.ok and "not sent" in again.message  # one open trade per instrument (then one per day)
+    again = env.engine.handle_command(cmd("execute_setup", setup_id=sid))  # a second tap: the id is used up
+    assert not again.ok and again.data["code"] == "gone" and len(env.repo.open_trades("live")) == 1
 
 
 def test_execute_setup_without_a_signal_says_why(env):
@@ -155,11 +164,17 @@ def test_execute_setup_without_a_signal_says_why(env):
         def evaluate(self, data, config):
             return Decision(None, "no breakout")
 
-    env.engine.strategies["quiet_range"] = Never()
+    env.engine.strategies["quiet_range"] = Always()
     env.complete_risk()
     env.engine.handle_command(cmd("set_mode", mode="auto"))
-    ack = env.engine.handle_command(cmd("execute_setup", symbol="EURUSD", strategy="quiet_range"))
-    assert not ack.ok and "no quiet_range setup on EURUSD now: no breakout" in ack.message
+    sid = _setup_id(env)
+    env.engine.strategies["quiet_range"] = Never()  # the rules stopped signalling before the tap
+    ack = env.engine.handle_command(cmd("execute_setup", setup_id=sid))
+    assert not ack.ok and "no quiet_range buy setup on EURUSD any more: no breakout" in ack.message
+    assert ack.data["code"] == "no_signal" and env.broker.sent == []
+    # the form used before FR-55 (a symbol and a strategy, re-evaluated at tap time) is refused
+    old = env.engine.handle_command(cmd("execute_setup", symbol="EURUSD", strategy="quiet_range"))
+    assert not old.ok and old.data["code"] == "legacy" and "names no setup" in old.message
 
 
 def _ai_levels(env, side="buy", stop_atr=1.0, rr=2.0):

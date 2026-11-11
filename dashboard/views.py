@@ -101,9 +101,12 @@ def _approvals(a: Api) -> None:
                 st.caption(p.get("risk", ""))
             if yes.button(commands.APPROVE_YES, key=f"ap_{p['signal_id']}", type="primary", icon=":material/check:",
                           width="stretch"):
-                command(a.post, f"/signals/{p['signal_id']}/approve", wait="Sending the order…")
+                command(a.post, f"/signals/{p['signal_id']}/approve", wait="Sending the order…",
+                        what=f"Yes on {p['side'].upper()} {p['symbol']}")
+                reads.clear_status()
             if no.button(commands.APPROVE_NO, key=f"rj_{p['signal_id']}", icon=":material/close:", width="stretch"):
-                command(a.post, f"/signals/{p['signal_id']}/reject")
+                command(a.post, f"/signals/{p['signal_id']}/reject", what=f"No on {p['side'].upper()} {p['symbol']}")
+                reads.clear_status()
 
 
 def _budget_bars(budget: dict) -> None:
@@ -163,7 +166,7 @@ def live() -> None:
     def status_panel() -> None:
         if not st.session_state.get("token"):  # the session ended (expired, suspended): back to the login, not an
             st.rerun()  # error every 2 s from a refresh that still holds the old token (FR-54)
-        s = call(a.get, "/status")
+        s = call(reads.status, a, strict=True)
         if s is None:
             return
         state = s.get("state") or {}
@@ -178,7 +181,6 @@ def live() -> None:
         seen, now_seen = st.session_state.get("live_seen"), (account, mode, online)
         st.session_state["live_seen"] = now_seen
         if seen is not None and seen[0] == account and seen != now_seen:
-            _status_now.clear()
             st.rerun()
         ui.header("Live", f"Kampala {fmt.local(datetime.now(UTC))} · broker "
                           f"{fmt.broker(state.get('server_time'), state.get('broker_offset_s', 0))}",
@@ -308,25 +310,22 @@ def _events_panel(state: dict) -> None:
     st.caption(guard_text(state.get("news_guard")))
 
 
-@st.cache_data(ttl=2, show_spinner=False)
-def _status_now(_a: Api, key: tuple) -> dict:
-    """What the controls need of the bot's status: its mode, whether it is online, and the little of its state the
-    Confirm questions quote (open bot trades, demo or live)."""
-    try:
-        s = _a.get("/status") or {}
-    except Exception:
+def _status_now(a: Api) -> dict:
+    """What the controls need of the bot's status: its mode, whether it is online, and its state as the Confirm
+    questions read it (open bot trades, demo or live). The same read the Live panel and the sidebar use
+    (reads.status, FR-55)."""
+    s = reads.status(a)
+    if s is None:
         return {"mode": "off", "online": False, "state": {}}
-    state = s.get("state") or {}
     return {"mode": s.get("mode", "off"), "online": bool(s.get("online")),
-            "state": {"mode": s.get("mode", "off"), "account": state.get("account") or {},
-                      **({"positions": [{"ours": p.get("ours")} for p in state["positions"]]}
-                         if "positions" in state else {})}}
+            "state": {**(s.get("state") or {}), "mode": s.get("mode", "off")}}
 
 
-def _send(a: Api, path: str, body: dict | None = None, wait: str = "Sending to the bot…") -> None:
+def _send(a: Api, path: str, body: dict | None = None, wait: str = "Sending to the bot…",
+          what: str | None = None) -> None:
     """One command from the controls: send, then redraw the page with the bot's new mode."""
-    command(a.post, path, body, wait=wait)
-    _status_now.clear()
+    command(a.post, path, body, wait=wait, what=what)
+    reads.clear_status()
     st.rerun()
 
 
@@ -334,7 +333,7 @@ def _controls(a: Api) -> None:
     """Mode, emergency stop and close all (FR-54). What only reduces risk is instant (Off, Watch, Approve, Stop);
     what adds risk or closes trades asks first (Auto, Stop and close, Close all): the rule is bot/commands.py,
     the same as in Telegram. Outside the 2 s refresh, so a question is never redrawn under the pointer."""
-    now = _status_now(a, (a.base, a.token, getattr(a, "account", None)))
+    now = _status_now(a)
     current, online, state = now["mode"], now["online"], now["state"]
     n = commands.bot_positions(state) if online else None
     if not online:
@@ -355,10 +354,11 @@ def _controls(a: Api) -> None:
                 if commands.needs_confirm("set_mode", body, current):
                     ask_confirm("mode", bot_mode=current, **body)  # reruns: the question replaces the button
                 else:
-                    _send(a, "/mode", body)
+                    _send(a, "/mode", body, what=commands.label("set_mode", body))
         elif (body := confirmed("mode", commands.confirm_question("set_mode", {"mode": "auto"}, state),
                                 f"{commands.CONFIRM}: switch to Auto", bot_mode=current)) is not None:
-            _send(a, "/mode", body)
+            # `confirmed`: the API enforces the same rule for every client and asks whoever did not say so (428)
+            _send(a, "/mode", {**body, "confirmed": True}, what=commands.label("set_mode", body))
     with right:
         with ui.card("Emergency"):
             ui.badges([("stops new entries at once", "red", ":material/warning:")])
@@ -367,7 +367,7 @@ def _controls(a: Api) -> None:
                 if c1.button("Stop", type="primary", disabled=not online, icon=":material/stop_circle:",
                              width="stretch", key="stop_now"):
                     _send(a, "/stop", {"close_positions": False, "reason": "stop from dashboard"},
-                          wait="Stopping…")
+                          wait="Stopping…", what=commands.label("stop", {}))
                 if c2.button("Stop and close…", disabled=not online, icon=":material/cancel:", width="stretch",
                              key="stop_close"):
                     ask_confirm("stop_close", bot_mode=current)
@@ -375,8 +375,9 @@ def _controls(a: Api) -> None:
                            "bot position at market.")
             elif confirmed("stop_close", commands.confirm_question("stop", {"close_positions": True}, state),
                            f"{commands.CONFIRM}: stop and close", bot_mode=current) is not None:
-                _send(a, "/stop", {"close_positions": True, "reason": "stop from dashboard"},
-                      wait="Stopping and closing (up to 30 s)…")
+                _send(a, "/stop", {"close_positions": True, "reason": "stop from dashboard", "confirmed": True},
+                      wait="Stopping and closing (up to 30 s)…",
+                      what=commands.label("stop", {"close_positions": True}))
         with ui.card("Open positions"):
             if not confirming("close_all"):
                 st.caption((f"{n} bot position(s) open. " if n is not None else "") + "Close all closes the bot's "
@@ -386,7 +387,8 @@ def _controls(a: Api) -> None:
                     ask_confirm("close_all", bot_mode=current)
             elif confirmed("close_all", commands.confirm_question("close_all", {}, state),
                            f"{commands.CONFIRM}: close all", bot_mode=current) is not None:
-                _send(a, "/close-all", wait="Closing (up to 30 s)…")
+                _send(a, "/close-all", {"confirmed": True}, wait="Closing (up to 30 s)…",
+                      what=commands.label("close_all"))
 
 
 # --------------------------------------------------------------------------- filters

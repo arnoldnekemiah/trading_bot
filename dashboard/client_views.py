@@ -13,6 +13,7 @@ import streamlit as st
 
 from dashboard import fmt, ui
 from dashboard.common import account_badges, act, api, call, done, note
+from dashboard.common import me as common_me
 
 STATUS_TEXT = {"pending": f"waiting for {ui.ADMIN} to activate it", "active": "active",
                "suspended": f"suspended by {ui.ADMIN}"}
@@ -127,7 +128,7 @@ def _security(me: dict) -> None:
 
 def my_account() -> None:
     a = api()
-    me = call(a.get, "/me") or {}
+    me = common_me(a)
     admin = me.get("role") == "admin"
     until = me.get("access_until")
     ui.header("My account", f"{me.get('name', '')} · " + ("administrator" if admin else "access " + (

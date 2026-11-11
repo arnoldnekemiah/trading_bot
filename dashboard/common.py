@@ -20,7 +20,7 @@ import streamlit as st
 
 from bot import commands
 from dashboard import ui
-from dashboard.client import Api, ApiError
+from dashboard.client import Api, ApiError, ApiPending
 
 MODES = ["off", "watch", "approve", "auto"]
 MODE_LABEL = {"off": "Off", "watch": "Watch", "approve": "Approve", "auto": "Auto"}
@@ -51,6 +51,13 @@ def call(fn: Callable, *args: Any, **kwargs: Any) -> Any:
     except ApiError as e:
         st.error(str(e), icon=":material/error:")
         return None
+
+
+def me(a: Api | None = None) -> dict:
+    """Who is logged in (role, accounts, risk ceiling). dashboard/app.py reads it once per page run and keeps it
+    in the session; pages take it from there instead of asking the API again (FR-55). Outside the app (a page
+    run by itself) it is read from the API, and not kept."""
+    return st.session_state.get("me") or call((a or api()).get, "/me") or {}
 
 
 def cache_key(a: Api) -> tuple:
@@ -95,16 +102,67 @@ def last_result() -> None:
                                                icon=":material/check_circle:" if last[0] else ":material/error:")
 
 
-def command(fn: Callable, path: str, body: dict | None = None, *, wait: str = "Sending to the bot…") -> dict:
+def command(fn: Callable, path: str, body: dict | None = None, *, wait: str = "Sending to the bot…",
+            what: str | None = None) -> dict:
     """Send one bot command with a spinner (Stop and Close all may take up to 30 s). Its answer, or the error when
     the API refused or could not reach the bot, becomes the "Last action" line, so a failure does not vanish with
-    the Live page's next 2 s refresh (FR-54)."""
+    the Live page's next 2 s refresh (FR-54). The words for "bot offline" and "no answer yet" are the API's own,
+    which are bot/commands.py's (the same as Telegram's, FR-55). A command the bot has not answered yet may still
+    be carried out: it is noted in `pending_cmds` (its id, `what` it was, when, for which account), where the
+    late answer is looked up."""
     try:
         with st.spinner(wait):
             res = fn(path, body) if body is not None else fn(path)
+    except ApiPending as e:
+        note_pending(e, what, path)
+        res = {"ok": False, "message": e.detail, "pending": True, "command_id": e.command_id}
     except ApiError as e:
-        res = {"ok": False, "message": str(e)}
+        if e.status == 428:  # the API asks for the Confirm this page did not show (the bot's mode moved on)
+            res = {"ok": False, "message": f"Not sent, it needs your Confirm: {e.detail} Use the button again."}
+        else:
+            res = {"ok": False, "message": outcome_words(e)}
     report(res)
+    return res
+
+
+def outcome_words(e: ApiError) -> str:
+    """What to show for a bot command that failed: for "not sent" (503) and "no answer yet" (504) the API's own
+    words, which are bot/commands.py's on every surface; for anything else the error as it is."""
+    return e.detail if e.status in (503, 504) else str(e)
+
+
+def note_pending(e: ApiPending, what: str | None = None, path: str = "") -> None:
+    """Remember a command the bot has not answered yet (FR-55): its id, what it was, when, and for which account,
+    in `pending_cmds`. It may still be carried out; its answer is asked for later (GET /commands/{id})."""
+    st.session_state.setdefault("pending_cmds", []).append({
+        "id": e.command_id, "what": what or e.command.replace("_", " ") or path, "path": path,
+        "account": st.session_state.get("account_id"), "at": datetime.now(UTC).timestamp()})
+
+
+def save_config(a: Api, name: str, data: dict, comment: str | None = None, base_version: int | None = None,
+                *, validate: bool = True) -> dict | None:
+    """The one way the dashboard saves a config (risk or a strategy) as a new version (FR-55; Risk & limits and
+    the Config editor each had their own): validate, save, forget the cached configs. `base_version`: the version
+    the page was drawn from; the API refuses the save (409) when someone saved a newer one meanwhile, instead of
+    silently undoing it. Returns the API's answer ({name, version, reload}), or None with the reason on the page."""
+    body = {k: v for k, v in data.items() if k != "version"}
+    if validate:
+        checked = call(a.post, f"/configs/{name}/validate", {"data": body})
+        if checked is None:
+            return None
+        if not checked.get("ok"):
+            st.error("The config was refused:", icon=":material/error:")
+            st.dataframe(checked.get("errors") or [], hide_index=True)
+            return None
+    res = call(a.post, f"/configs/{name}", {"data": body, "comment": comment or None, "base_version": base_version})
+    if res is not None:
+        from dashboard import reads  # (reads imports this module)
+
+        reads.clear()
+        reload = res.get("reload") or {}
+        if reload.get("status") == "timeout" and reload.get("command_id"):  # saved; the reload is not answered yet
+            note_pending(ApiPending(str(reload.get("message") or ""), reload["command_id"], "reload_config"),
+                         f"Reload after saving {name}", f"/configs/{name}")
     return res
 
 

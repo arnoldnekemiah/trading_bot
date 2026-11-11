@@ -490,10 +490,11 @@ AUDIT_GROUPS: dict[str, tuple[str, ...]] = {
     "Accounts": ("account_connected", "account_activated", "account_suspended", "account_updated",
                  "account_password_replaced", "live_withdrawn"),
     "Config": ("config_saved", "config_profile", "config_symbols", "config_max_spread", "instruments_saved",
-               "scalping"),
+               "scalping", "config_reloaded"),
     "Mode": ("mode_change", "mode_change_refused"),
     "Brakes & pauses": ("strategy_paused_losses", "strategy_paused_daily_r", "strategy_paused_drift",
-                        "strategy_switched_off", "spread_pause", "spread_resume", "partial_close"),
+                        "strategy_switched_off", "spread_pause", "spread_resume", "partial_close", "drift_check",
+                        "retry_resolved"),
 }
 
 
@@ -501,7 +502,8 @@ def audit_group(action: str) -> str:
     for group, actions in AUDIT_GROUPS.items():
         if action in actions:
             return group
-    return "Commands" if action.startswith(("api:", "cmd:")) else "Other"
+    # cmd: what a bot received; api: and tg: what the API or Telegram sent (tg: only when it was not answered)
+    return "Commands" if action.startswith(("api:", "cmd:", "tg:")) else "Other"
 
 
 def _details_text(d) -> str:

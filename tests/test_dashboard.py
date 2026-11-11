@@ -250,3 +250,52 @@ def test_market_watch_follows_the_daily_count_scope_and_flags_a_paused_pair():
     cards = {c["symbol"]: c for c in tables.market_watch(state, CAPS, ENABLED)}
     assert cards["GBPUSD"]["day_text"] == "1 today · max 1 per strategy"
     assert tables.fidelity_items({})[0][0] == "0 missed candle(s)"
+
+
+def test_the_status_is_read_once_however_many_parts_of_a_page_ask():
+    """FR-55: the Live panel, its controls and the sidebar each read /status; now one read serves a page run."""
+    import pytest
+
+    from dashboard import reads
+    from dashboard.client import ApiError
+
+    class Api:
+        base, token, account = "count", "t", None
+
+        def __init__(self):
+            self.calls, self.fail = 0, False
+
+        def get(self, path, **params):
+            self.calls += 1
+            if self.fail:
+                raise ApiError("503: down", 503, "down")
+            return {"mode": "watch", "online": True, "state": {"mode": "watch"}}
+
+    reads.clear_status()
+    api = Api()
+    assert [reads.status(api)["mode"] for _ in range(3)] == ["watch"] * 3 and api.calls == 1
+    reads.clear_status()  # after a command: the next read is fresh
+    assert reads.status(api)["online"] and api.calls == 2
+    other = Api()
+    other.account = 2  # another account is another read
+    assert reads.status(other) is not None and other.calls == 1
+    reads.clear_status()
+    api.fail = True
+    assert reads.status(api) is None  # could not be read: None, and the error is not kept
+    with pytest.raises(ApiError):
+        reads.status(api, strict=True)
+    api.fail = False
+    assert reads.status(api)["mode"] == "watch"
+    reads.clear_status()
+
+
+def test_api_errors_carry_their_status_and_the_apis_own_words():
+    from dashboard.client import ApiError, ApiPending
+
+    e = ApiError("503: Not sent: the bot is offline.", 503, "Not sent: the bot is offline.")
+    assert str(e).startswith("503:") and e.status == 503 and e.detail == "Not sent: the bot is offline."
+    plain = ApiError("API unreachable")
+    assert plain.status is None and plain.detail == "API unreachable"
+    p = ApiPending("Sent, but the bot has not answered yet.", "a" * 32, "close_all")
+    assert isinstance(p, ApiError) and p.status == 504 and p.command_id == "a" * 32 and p.command == "close_all"
+    assert p.detail == "Sent, but the bot has not answered yet."

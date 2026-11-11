@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 
 from loguru import logger
 
+from bot import commands
 from bot.ai_scanner import limits
 from bot.analysis import AI_MAX_HOLD_MINUTES, AI_RETIRED, ai_trading, chart_lines, check_ai_trade
 from bot.bus import Bus, Command, CommandType
@@ -40,6 +41,7 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 APP_TITLE = "Neketrader trading bot"
 MAX_STEPS = 6  # model turns per message (tool calls in between)
 CONFIRM_TTL_S = 300  # a proposed action expires after 5 minutes
+CHAT_SOURCE = "telegram-chat"  # the audit source of an action confirmed from the conversation (FR-55)
 ANALYSIS_TTL_S = 600  # an AI trade idea must rest on an analysis from the last 10 minutes
 DEFAULT_SYMBOLS = ("XAUUSD", "EURUSD", "GBPUSD", "USDJPY")  # never crypto (bot.instruments)
 MODES = ("off", "watch", "approve", "auto")
@@ -52,10 +54,10 @@ STRATEGY_INFO = {
     "quiet_range": "quiet-hours range fade (M5)",
     "scalp_reversion": "scalping (Gold, and BTCUSD as the one crypto exception): fade of a Bollinger-band extreme "
                        "for a small target, closes within about 90 minutes (M5); its own trades per day; switched "
-                       "on per pair by the owner only (Strategies page or /scalp)",
+                       "on per pair by the administrator only (Strategies page or /scalp)",
     "scalp_breakout": "scalping the US open on BTCUSD: the first M5 close beyond the 13:30-14:00 UTC range, 1.5R "
-                      "target, out by 20:00 UTC; the one crypto exception, switched on by the owner only (Strategies "
-                      "page or /scalp)",
+                      "target, out by 20:00 UTC; the one crypto exception, switched on by the administrator only "
+                      "(Strategies page or /scalp)",
     "trend_pullback": "trend pullback (H1): with the trend of the 50/200 EMAs, buys or sells the candle that closes "
                       "back across the 20 EMA after a pullback; holds up to three days",
 }
@@ -145,7 +147,7 @@ READ_TOOLS = [
 ]
 ACTION_TOOLS = [
     _fn("set_mode", "PROPOSE a mode change (off = nothing; watch = paper trades only; approve = every trade asks "
-                    "Yes/No first; auto = orders are sent). Needs the owner's Confirm.",
+                    "Yes/No first; auto = orders are sent). Needs the administrator's Confirm.",
         {"mode": {"type": "string", "enum": list(MODES)}, "reason": {"type": "string"}}, ["mode"]),
     _fn("request_trade", "PROPOSE one test trade through the bot's pipeline: market entry now, automatic stop, 1R "
                          "target, closes after 30 minutes, sized by the risk settings. Needs Confirm; in Approve "
@@ -223,6 +225,10 @@ class Assistant:
         self._analyses: dict[str, tuple[float, dict]] = {}  # symbol -> (time, ANALYZE data) for AI trade checks
         self._turn_images: list[tuple[str, bytes]] = []  # charts produced by tools in the current reply
         self._tasks: set[asyncio.Task] = set()  # background work started by a tool (the report)
+        # set by the Telegram service: analyze(symbol) reads the market through whichever bot is running, and
+        # on_timeout(cmd, chat_id) schedules the late answer of a command the bot has not answered yet (FR-55)
+        self.analyze: Callable[[str], Awaitable[dict]] | None = None
+        self.on_timeout: Callable[[Command, int], None] | None = None
 
     # conversation ------------------------------------------------------------------
 
@@ -275,9 +281,27 @@ class Assistant:
                 self.drop_pending(chat_id)
                 proposed = None
             answer = "That needed too many steps and nothing was changed; please ask more specifically."
-        history += [{"role": "user", "content": text}, {"role": "assistant", "content": answer}]
+        # the next turn must know what is waiting: tool calls are not kept in the history, so the proposal is
+        # noted in the answer the model will read back (and its outcome is added by confirm / cancel)
+        noted = answer if proposed is None else \
+            f"{answer}\n[proposed, waiting for the administrator's Confirm button: {proposed.summary}]"
+        history += [{"role": "user", "content": text}, {"role": "assistant", "content": noted}]
         del history[:-self.max_history]
         return AssistantReply(answer, proposed, photos)
+
+    def pending_for(self, chat_id: int) -> PendingAction | None:
+        """The proposal still waiting for this chat's Confirm, if any and not expired."""
+        action = self._pending.get(chat_id)
+        if action is not None and self.clock() - action.created > CONFIRM_TTL_S:
+            self._pending.pop(chat_id, None)
+            return None
+        return action
+
+    def _note(self, chat_id: int, text: str) -> None:
+        """Add what became of a proposal to the last answer in the history, so the model knows next turn."""
+        history = self._history.get(chat_id) or []
+        if history and history[-1].get("role") == "assistant":
+            history[-1] = {**history[-1], "content": f"{history[-1]['content']}\n[{text}]"}
 
     async def run_tool(self, chat_id: int, call: dict,
                        proposed: PendingAction | None) -> tuple[dict, PendingAction | None]:
@@ -292,10 +316,10 @@ class Assistant:
         try:
             if name in ACTION_NAMES:
                 if proposed is not None:
-                    return {"error": "one action at a time: the owner must answer the first proposal"}, None
+                    return {"error": "one action at a time: the administrator must answer the first proposal"}, None
                 action = self.propose(chat_id, name, args)
                 return {"status": "awaiting_confirmation", "summary": action.summary,
-                        "note": "NOT done yet: the owner must tap Confirm under your reply."}, action
+                        "note": "NOT done yet: the administrator must tap Confirm under your reply."}, action
             reader = getattr(self, f"tool_{name}", None)
             if reader is None:
                 return {"error": f"unknown tool {name}"}, None
@@ -311,6 +335,7 @@ class Assistant:
     def system_prompt(self) -> str:
         now = datetime.now(UTC)
         local = now.astimezone(ZoneInfo(getattr(self.settings, "display_tz", "Africa/Kampala")))
+        place = str(getattr(self.settings, "display_tz", "Africa/Kampala")).split("/")[-1].replace("_", " ")
         strategies = "\n".join(f"- {k}: {v}" for k, v in STRATEGY_INFO.items())
         watch = ", ".join(getattr(self.settings, "watchlist_symbols", None) or DEFAULT_SYMBOLS)
         try:  # the administrator's AI limits, as the bot publishes them (FR-41)
@@ -319,16 +344,16 @@ class Assistant:
             lim = limits(None)
         auto, grades = ", ".join(lim.auto_symbols) or "no pair", " and ".join(lim.auto_grades)
         ai_text = self.ai_text(watch, auto, grades)
-        return f"""You are the assistant in the owner's Telegram chat for an automated trading bot on an Exness \
-MetaTrader 5 account (demo unless the account says otherwise). Now: {now:%a %d %b %Y %H:%M} UTC \
-({local:%H:%M} {local.tzname()}, Kampala).
+        return f"""You are the assistant in the administrator's Telegram chat for an automated trading bot on an \
+Exness MetaTrader 5 account (demo unless the account says otherwise). Now: {now:%a %d %b %Y %H:%M} UTC \
+({local:%H:%M} {local.tzname()}, {place}).
 
 How the bot works: each instrument is assigned a strategy by walk-forward testing; on every closed candle the \
 enabled strategy checks its exact rules; a signal then passes risk checks (open trades per instrument and trades \
-per instrument per day as the administrator set them - the rule strategies and the AI each have their own daily \
-count -, a cap on open trades, a daily loss stop, a drawdown stop, spread caps, a news blackout). The \
-mode decides what happens: off = nothing, watch = paper trades only, approve = the owner gets Yes/No, auto = the \
-order is sent. Every order carries a stop loss and a take profit, sized by the risk settings.
+per instrument per day as the administrator set them - the rule strategies and scalping each have their own \
+daily count -, a cap on open trades, a daily loss stop, a drawdown stop, spread caps, a news blackout). The \
+mode decides what happens: off = nothing, watch = paper trades only, approve = the administrator gets Yes/No, \
+auto = the order is sent. Every order carries a stop loss and a take profit, sized by the risk settings.
 Strategies:
 {strategies}
 
@@ -337,10 +362,10 @@ Rules:
 includes "decisions": each strategy's latest check on a closed candle and why it did or did not signal; use it, and \
 show_trade_plan for the levels it is waiting for, to explain why nothing has traded.
 2. Mode changes, trades, stopping, closing and strategy changes happen only through the action tools, and an action \
-tool only PROPOSES: the owner must tap Confirm under your reply. Never say an action is done; say it is waiting for \
-Confirm.
-3. You cannot change risk limits, max spreads, account credentials or live trading. Say the owner sets those on the \
-dashboard or in .env.
+tool only PROPOSES: the administrator must tap Confirm under your reply. Never say an action is done; say it is \
+waiting for Confirm.
+3. You cannot change risk limits, max spreads, account credentials or live trading. Say the administrator sets those \
+on the dashboard or in .env.
 4. Before proposing to enable a strategy on an instrument, call get_strategy_evidence and say plainly whether it \
 passed testing there.
 5. Analysis: for "analyse X", "what do you see", "any trade?" call analyze_market and read the chart image with \
@@ -348,23 +373,23 @@ the numbers. Summarise trend per timeframe, the nearest levels, sessions, news a
 If a rule-based setup triggers now, offer take_setup (say whether that strategy is enabled and tested on the pair). \
 {ai_text} The bot does not trade crypto (Bitcoin, Ethereum, \
 Litecoin, XRP, ...) on any account: say so when asked about one, and offer no analysis or idea on it. The one \
-exception is scalping on BTCUSD, which only the owner switches on (Strategies page or /scalp); you cannot.
+exception is scalping on BTCUSD, which only the administrator switches on (Strategies page or /scalp); you cannot.
 6. News: use get_calendar for "news", "calendar", "what's on today".
-7. Reply briefly in plain text for Telegram: no Markdown, no tables. Give times in UTC and Kampala."""
+7. Reply briefly in plain text for Telegram: no Markdown, no tables. Give times in UTC and {place} time."""
 
     def ai_text(self, watch: str, auto: str, grades: str) -> str:
         """The AI-trading part of the prompt (FR-36, FR-41), or what to say now that it is retired (FR-44)."""
         if not ai_trading():
-            return ("AI trading is retired (owner decision 2026-11-03): the bot trades its rule strategies only. "
+            return ("AI trading is retired: the bot trades its rule strategies only. "
                     "Never propose a trade idea of your own; when asked for a trade, read the chart and offer "
                     "take_setup only if a rule-based setup triggers now, otherwise say which strategies watch the "
                     "pair and why none trades yet. There is no AI scanner any more: /ai answers that it is retired.")
-        return f"""Otherwise, when the owner asks for a trade ("any trade?", "trade gold"), give your best idea with \
-propose_ai_trade: say it is an UNTESTED AI idea, give the reason (trend, level, trigger), a stop beyond the level \
-that proves it wrong and a target at the next level, and grade it strong, moderate or weak. On a demo account the \
-owner wants trades: a mixed or quiet chart is not a reason to hold back; pick the better side and grade it weak. \
-Decline only when the market is closed, the spread is above its cap, or high-impact news for the instrument is \
-less than 60 minutes away. Never promise an outcome.
+        return f"""Otherwise, when the administrator asks for a trade ("any trade?", "trade gold"), give your best \
+idea with propose_ai_trade: say it is an UNTESTED AI idea, give the reason (trend, level, trigger), a stop beyond \
+the level that proves it wrong and a target at the next level, and grade it strong, moderate or weak. On a demo \
+account the owner wants trades: a mixed or quiet chart is not a reason to hold back; pick the better side and \
+grade it weak. Decline only when the market is closed, the spread is above its cap, or high-impact news for \
+the instrument is less than 60 minutes away. Never promise an outcome.
 The AI scanner (/ai on, demo or live account) does this by itself every hour for every watchlist pair ({watch}), \
 whether or not a rule strategy trades it: in Auto it trades its {grades} ideas by itself only on {auto} (the \
 administrator's choice) and tracks the others as paper trades; in Approve it asks Yes/No. Its idea may be an entry \
@@ -409,10 +434,18 @@ limits ("ai_limits") and the entry plans waiting ("ai_entries")."""
         age = await asyncio.to_thread(self.bus.heartbeat_age)
         online = age is not None and age <= self.settings.heartbeat_stale_s
         keep = ("mode", "connected", "account", "today", "risk_budget", "pending_approvals", "risk_missing",
-                "configs", "switches", "connection_lost_for_s", "server_time", "decisions")
+                "configs", "switches", "connection_lost_for_s", "server_time", "decisions",
+                # FR-55: why it is Off, what it still does in Off, closes it keeps trying, and what blocks entries
+                "off_reason", "managing_in_off", "close_retrying", "spread_paused", "news_guard", "instruments",
+                "scalping", "missed_candles", "disconnects_today")
         out = {k: state[k] for k in keep if k in state}
         out["bot_online"] = online
         out["heartbeat_age_s"] = None if age is None else round(age)
+        if state.get("ts"):
+            out["state_age_s"] = max(0, round(time.time() - float(state["ts"])))
+        if not online:
+            out["note"] = ("The bot is NOT running: everything here is its last published state, not the present. "
+                           "A restarted bot starts in Off.")
         out["positions"] = [p for p in state.get("positions", []) if p.get("ours")]
         return out
 
@@ -493,15 +526,20 @@ limits ("ai_limits") and the entry plans waiting ("ai_entries")."""
 
     async def tool_analyze_market(self, symbol: str) -> dict:
         sym = self._symbol(symbol)
-        if not await asyncio.to_thread(self.bus.bot_online, self.settings.heartbeat_stale_s):
-            return {"error": "the bot is offline (no heartbeat): it is the only one that reads MT5"}
-        ack = await asyncio.to_thread(self.bus.send_command, Command(CommandType.ANALYZE, {"symbol": sym},
-                                                                     actor="assistant", source="telegram"), 30.0)
-        if ack is None:
-            return {"error": "no answer from the bot (timeout)"}
-        if not ack.ok:
-            return {"error": ack.message}
-        data = dict(ack.data)
+        if self.analyze is not None:  # the Telegram service's reader: this bot, else another one that is running
+            data = dict(await self.analyze(sym))
+            if data.get("error"):
+                return {"error": data["error"]}
+        else:
+            if not await asyncio.to_thread(self.bus.bot_online, self.settings.heartbeat_stale_s):
+                return {"error": "the bot is offline (no heartbeat): it is the only one that reads MT5"}
+            ack = await asyncio.to_thread(self.bus.send_command, Command(CommandType.ANALYZE, {"symbol": sym},
+                                                                         actor="assistant", source="telegram"), 30.0)
+            if ack is None:
+                return {"error": "no answer from the bot (timeout)"}
+            if not ack.ok:
+                return {"error": ack.message}
+            data = dict(ack.data)
         self._analyses[sym] = (self.clock(), data)
         chart = data.pop("chart", None)
         if chart:
@@ -587,10 +625,12 @@ limits ("ai_limits") and the entry plans waiting ("ai_entries")."""
                            f"instruments: {', '.join(new) or 'none'})")
         elif tool == "take_setup":
             name, sym = self._strategy(args.get("strategy")), self._symbol(args.get("symbol"))
-            clean = {"symbol": sym, "strategy": name}
+            g = self._shown_setup(sym, name)
+            clean = {"setup_id": g["setup_id"], "symbol": sym, "strategy": name, "side": g["side"]}
             enabled = sym in ((self.repo.active_config(name) or (0, {}))[1].get("symbols") or [])
-            summary = (f"Take the {name} setup on {sym} now if its rules still signal on the last closed candle "
-                       f"(the rules' entry, stop and target; sized by the risk settings)"
+            summary = (f"Take the {name} {str(g['side']).upper()} setup on {sym} that the analysis showed (entry "
+                       f"~{g['entry']:g}, stop {g['sl']:g}, target {g['tp']:g}), if it still stands on the same "
+                       f"candle; sized by the risk settings"
                        + ("" if enabled else f". NOTE: {name} is not enabled on {sym}: not chosen by testing there"))
         elif tool == "propose_ai_trade":
             if not ai_trading():
@@ -601,6 +641,22 @@ limits ("ai_limits") and the entry plans waiting ("ai_entries")."""
         action = PendingAction(secrets.token_hex(4), chat_id, tool, clean, summary, created=self.clock())
         self._pending[chat_id] = action
         return action
+
+    def _shown_setup(self, sym: str, name: str) -> dict:
+        """The setup a fresh analyze_market showed for this strategy, with the id it is taken by (FR-55: "Take"
+        trades exactly what was shown, never a re-run of the rules at confirm time)."""
+        seen = self._analyses.get(sym)
+        if seen is None or self.clock() - seen[0] > ANALYSIS_TTL_S:
+            raise ToolInputError(f"call analyze_market for {sym} first: a setup is taken from a fresh analysis")
+        row = next((x for x in seen[1].get("strategies") or [] if x.get("strategy") == name), None)
+        g = (row or {}).get("signal")
+        if not g:
+            raise ToolInputError(f"the analysis showed no {name} setup on {sym}"
+                                 + (f": {row.get('decision')}" if row and row.get("decision") else ""))
+        if not g.get("setup_id"):
+            raise ToolInputError(f"this {name} setup on {sym} cannot be taken: "
+                                 + str(g.get("not_tradable") or "the bot that analysed it places no orders"))
+        return g
 
     def _ai_trade(self, args: dict) -> tuple[dict, str]:
         sym = self._symbol(args.get("symbol"))
@@ -631,6 +687,7 @@ limits ("ai_limits") and the entry plans waiting ("ai_entries")."""
         if action is None or action.id != action_id:
             return "Nothing to cancel (already answered or expired)."
         del self._pending[chat_id]
+        self._note(chat_id, f"the administrator cancelled it: {action.summary}")
         return f"Cancelled: {action.summary}."
 
     async def confirm(self, chat_id: int, action_id: str, actor: str) -> str:
@@ -640,45 +697,57 @@ limits ("ai_limits") and the entry plans waiting ("ai_entries")."""
         del self._pending[chat_id]
         if self.clock() - action.created > CONFIRM_TTL_S:
             return "This proposal expired (5 minutes): nothing was done. Ask again if you still want it."
+        result = await self._carry_out(chat_id, action, actor)
+        self._note(chat_id, f"the administrator confirmed it; the bot answered: {result}")
+        return result
+
+    async def _carry_out(self, chat_id: int, action: PendingAction, actor: str) -> str:
+        """Send a confirmed proposal as its command. The audit source is "telegram-chat", so the trail tells a
+        chat-confirmed action from a typed /command."""
         a = action.args
         if action.tool == "set_mode":
             cmd = Command(CommandType.SET_MODE, {"mode": a["mode"], "reason": a["reason"]}, actor=actor,
-                          source="telegram")
+                          source=CHAT_SOURCE)
         elif action.tool == "request_trade":
             cmd = Command(CommandType.MANUAL_TRADE, {k: a[k] for k in ("symbol", "side", "stop_points")}, actor=actor,
-                          source="telegram")
+                          source=CHAT_SOURCE)
         elif action.tool == "stop_trading":
             cmd = Command(CommandType.STOP, {"close_positions": a["close_positions"], "reason": "telegram chat"},
-                          actor=actor, source="telegram")
+                          actor=actor, source=CHAT_SOURCE)
         elif action.tool == "close_all_positions":
-            cmd = Command(CommandType.CLOSE_ALL, {}, actor=actor, source="telegram")
+            cmd = Command(CommandType.CLOSE_ALL, {}, actor=actor, source=CHAT_SOURCE)
         elif action.tool == "take_setup":
-            cmd = Command(CommandType.EXECUTE_SETUP, a, actor=actor, source="telegram")
+            cmd = Command(CommandType.EXECUTE_SETUP, a, actor=actor, source=CHAT_SOURCE)
         elif action.tool == "propose_ai_trade":
-            cmd = Command(CommandType.AI_TRADE, a, actor=actor, source="telegram")
+            cmd = Command(CommandType.AI_TRADE, a, actor=actor, source=CHAT_SOURCE)
         elif action.tool == "pause_strategy":
             cmd = Command(CommandType.SET_SWITCH, {"strategy": a["strategy"], "symbol": a["symbol"],
-                                                   "enabled": a["enabled"]}, actor=actor, source="telegram")
+                                                   "enabled": a["enabled"]}, actor=actor, source=CHAT_SOURCE)
         else:  # set_strategy_symbol: a new config version, then the bot reloads
             try:
                 version, _ = await asyncio.to_thread(set_symbols, self.repo, a["strategy"], a["symbols"],
-                                                     actor=actor, source="telegram")
+                                                     actor=actor, source=CHAT_SOURCE)
             except ConfigChangeRefused as e:
                 return f"❌ Not changed: {e}"
             saved = f"✅ {a['strategy']} v{version} saved: {', '.join(a['symbols']) or 'no instruments'}."
-            reload = Command(CommandType.RELOAD_CONFIG, {}, actor=actor, source="telegram")
-            return saved + " " + await self._send(reload, offline="The bot is offline: it loads it when it starts.")
-        slow = action.tool in ("request_trade", "take_setup", "propose_ai_trade")
-        return await self._send(cmd, timeout=30.0 if slow else 10.0)
+            reload = Command(CommandType.RELOAD_CONFIG, {}, actor=actor, source=CHAT_SOURCE)
+            return saved + " " + await self._send(reload, chat_id=chat_id,
+                                                  offline="The bot is offline: it loads it when it starts.")
+        return await self._send(cmd, chat_id=chat_id)
 
-    async def _send(self, cmd: Command, timeout: float = 10.0,
-                    offline: str = "The bot is offline (no heartbeat): nothing was sent.") -> str:
-        if not await asyncio.to_thread(self.bus.bot_online, self.settings.heartbeat_stale_s):
+    async def _send(self, cmd: Command, chat_id: int | None = None, offline: str | None = None) -> str:
+        """Through the one sender every surface uses (bot/commands.py, FR-55): the same wait per command, the same
+        words, and a late answer in the chat when the bot has not answered yet (`on_timeout`, set by the Telegram
+        service; without it the reply does not promise one)."""
+        result = await asyncio.to_thread(commands.send, self.bus, cmd, stale_s=self.settings.heartbeat_stale_s,
+                                         audit=getattr(self.repo, "audit", None), surface="tg")
+        if result.outcome is commands.Outcome.OFFLINE and offline:
             return offline
-        ack = await asyncio.to_thread(self.bus.send_command, cmd, timeout)
-        if ack is None:
-            return "No answer from the bot (timeout); check /status."
-        return ("✅ " if ack.ok else "❌ ") + ack.message
+        coming = (result.outcome is commands.Outcome.TIMEOUT and self.on_timeout is not None
+                  and chat_id is not None)
+        if coming:
+            self.on_timeout(cmd, chat_id)
+        return commands.text(result, follow_up=coming)
 
 
 def build_assistant(settings, bus: Bus, repo, on_report=None) -> Assistant | None:

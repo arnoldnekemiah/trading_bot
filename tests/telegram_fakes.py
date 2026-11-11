@@ -16,6 +16,7 @@ from bot.alerts import TelegramService
 from bot.bus import Ack, Bus
 
 ADMIN_CHAT = 999
+_REPLY_IDS = iter(range(5000, 10_000_000))  # every reply in a test run gets its own message id
 ADMIN = SimpleNamespace(id=ADMIN_CHAT, username="arnold")  # a private chat: the user id is the chat id
 
 
@@ -27,6 +28,7 @@ class FakeBot:
         self.edits: list[dict] = []
         self.fail: list[Exception] = []  # the next send_message / send_photo calls raise these, in order
         self.admins: list[int] | Exception = []
+        self.menus: list[tuple[str, list]] = []
         self._ids = iter(range(1000, 100000))
 
     def _send(self, kind: str, chat_id, text, reply_markup):
@@ -52,6 +54,9 @@ class FakeBot:
     async def send_chat_action(self, chat_id, action):
         return None
 
+    async def set_my_commands(self, commands, scope=None):
+        self.menus.append((type(scope).__name__, [(c.command, c.description) for c in commands]))
+
     async def get_chat_administrators(self, chat_id):
         if isinstance(self.admins, Exception):
             raise self.admins
@@ -76,6 +81,7 @@ class FakeMessage:
 
     async def reply_text(self, text, reply_markup=None):
         self.replies.append((text, buttons_of(reply_markup)))
+        return SimpleNamespace(message_id=next(_REPLY_IDS))
 
     async def reply_photo(self, photo, caption=None):
         self.replies.append((caption or "", None))
@@ -154,6 +160,14 @@ def service(chat_id=ADMIN_CHAT, repo=None, admin_ids="", mode="approve", positio
         return None if scripted is None else Ack(cmd.id, *scripted)
 
     bus.send_command = send_command
+    real_for_account = bus.for_account
+
+    def for_account(account_id):  # a client account's bot answers the same way
+        b = real_for_account(account_id)
+        b.send_command, b.for_account = send_command, for_account
+        return b
+
+    bus.for_account = for_account
     if online:
         set_bot(svc, mode, positions)
 

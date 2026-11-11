@@ -103,7 +103,7 @@ def test_actions_wait_for_confirm_and_run_once(world):
     result = run(a.confirm(7, reply.pending.id, "telegram:me"))
     (cmd,) = world["sent"]
     assert cmd.type is CommandType.SET_MODE and cmd.args["mode"] == Mode.AUTO.value
-    assert cmd.actor == "telegram:me" and cmd.source == "telegram" and result.startswith("✅")
+    assert cmd.actor == "telegram:me" and cmd.source == "telegram-chat" and result.startswith("✅")  # FR-55
     assert "already answered" in run(a.confirm(7, reply.pending.id, "telegram:me"))
     assert len(world["sent"]) == 1
 
@@ -167,7 +167,7 @@ def test_strategy_change_is_a_new_version_and_reloads(world):
     version, data = repo.active_config("volume_profile")
     assert version == before + 1 and data["symbols"] == ["USDJPY"] and msg.startswith("✅ volume_profile")
     assert [c.type for c in world["sent"]] == [CommandType.RELOAD_CONFIG]
-    assert repo.audit_log(action="config_symbols")[0].source == "telegram"
+    assert repo.audit_log(action="config_symbols")[0].source == "telegram-chat"
     # gold has no max spread in this risk config: refused, nothing saved
     a.llm.replies += [call("set_strategy_symbol", strategy="order_block", symbol="XAUUSD", enabled=True), say("ok")]
     reply = run(a.reply(7, "order blocks on gold", "telegram:me"))
@@ -287,7 +287,9 @@ def analysed(world):
             "trend": {"H1": {"bias": "up"}}, "nearby": {"above": [{"name": "prev day high", "price": 2660.0,
                                                                   "distance_atr": 2.0}], "below": []},
             "strategies": [{"strategy": "order_block", "enabled": False, "decision": "touched",
-                            "signal": {"side": "buy", "entry": 2650.4, "sl": 2645.0, "tp": 2661.2, "rr": 2.0}}],
+                            "signal": {"side": "buy", "entry": 2650.4, "sl": 2645.0, "tp": 2661.2, "rr": 2.0,
+                                       "tradable": True, "setup_id": "9f3a1c0b7d2e", "expires_in": 300}},
+                           {"strategy": "session_breakout", "enabled": True, "decision": "no breakout"}],
             "chart": chart_from_bars(bars, "M15")}
 
     def send_command(cmd, timeout=5.0):
@@ -349,13 +351,75 @@ def test_ai_trade_is_labelled_untested_and_waits_for_confirm(analysed):
                         "reasoning": "H1 higher lows, bounce off the Asian low"}
 
 
-def test_take_setup_sends_execute_setup_and_warns_when_untested(analysed):
-    a = analysed["make"](call("take_setup", symbol="XAUUSD", strategy="order_block"), say("Confirm to take it."))
+def test_take_setup_takes_the_setup_the_analysis_showed_by_its_id(analysed):
+    """FR-55: the confirmed command names the exact setup (its id), never "re-run the rules now"."""
+    a = analysed["make"](call("analyze_market", symbol="XAUUSD"),
+                         call("take_setup", symbol="XAUUSD", strategy="order_block"), say("Confirm to take it."))
     reply = run(a.reply(7, "take the order block", "telegram:me"))
-    assert "not enabled on XAUUSD" in reply.pending.summary
+    summary = reply.pending.summary
+    assert "order_block BUY setup on XAUUSD that the analysis showed" in summary
+    assert "entry ~2650.4, stop 2645, target 2661.2" in summary and "not enabled on XAUUSD" in summary
     run(a.confirm(7, reply.pending.id, "telegram:me"))
     cmd = analysed["sent"][-1]
-    assert cmd.type is CommandType.EXECUTE_SETUP and cmd.args == {"symbol": "XAUUSD", "strategy": "order_block"}
+    assert cmd.type is CommandType.EXECUTE_SETUP and cmd.source == "telegram-chat"
+    assert cmd.args == {"setup_id": "9f3a1c0b7d2e", "symbol": "XAUUSD", "strategy": "order_block", "side": "buy"}
+
+
+def test_take_setup_needs_a_fresh_analysis_that_showed_that_setup(analysed):
+    a = analysed["make"](call("take_setup", symbol="XAUUSD", strategy="order_block"), say("Analyse first."))
+    assert run(a.reply(7, "take it", "telegram:me")).pending is None  # nothing analysed yet
+    assert "call analyze_market for XAUUSD first" in a.llm.seen[1][-1]["content"]
+    a.llm.replies += [call("analyze_market", symbol="XAUUSD"),
+                      call("take_setup", symbol="XAUUSD", strategy="session_breakout"), say("No such setup.")]
+    assert run(a.reply(7, "take the breakout", "telegram:me")).pending is None
+    assert "the analysis showed no session_breakout setup on XAUUSD: no breakout" in a.llm.seen[-1][-1]["content"]
+    analysed["clock"].t += 601  # the analysis is now too old
+    a.llm.replies += [call("take_setup", symbol="XAUUSD", strategy="order_block"), say("Too old.")]
+    assert run(a.reply(7, "take it", "telegram:me")).pending is None
+    assert not [c for c in analysed["sent"] if c.type is CommandType.EXECUTE_SETUP]
+
+
+def test_the_next_turn_knows_about_the_proposal_and_what_became_of_it(world):
+    a = world["make"](call("set_mode", mode="watch", reason="asked"), say("Tap Confirm for WATCH."),
+                      say("It is confirmed."))
+    reply = run(a.reply(7, "go watch", "telegram:me"))
+    assert a._history[7][-1]["content"].endswith(
+        "[proposed, waiting for the administrator's Confirm button: Switch the bot to WATCH]")
+    assert a.pending_for(7) is reply.pending
+    run(a.confirm(7, reply.pending.id, "telegram:me"))
+    assert "the administrator confirmed it; the bot answered: ✅ did set_mode" in a._history[7][-1]["content"]
+    run(a.reply(7, "did it work?", "telegram:me"))
+    assert "the bot answered: ✅ did set_mode" in a.llm.seen[-1][-2]["content"]  # the model reads it back
+    assert a.pending_for(7) is None
+
+
+def test_a_command_the_bot_has_not_answered_gets_a_late_answer_in_the_chat(world):
+    a = world["make"](call("set_mode", mode="watch"), say("Tap Confirm."))
+    world["bus"].send_command = lambda cmd, timeout=5.0: None  # no answer in time
+    reply = run(a.reply(7, "go watch", "telegram:me"))
+    waiting = []
+    a.on_timeout = lambda cmd, chat_id: waiting.append((cmd.type, chat_id))
+    result = run(a.confirm(7, reply.pending.id, "telegram:me"))
+    assert "I will tell you here within 30 seconds" in result and waiting == [(CommandType.SET_MODE, 7)]
+
+
+def test_without_a_late_answer_the_reply_does_not_promise_one(world):
+    a = world["make"](call("set_mode", mode="watch"), say("Tap Confirm."))
+    world["bus"].send_command = lambda cmd, timeout=5.0: None
+    reply = run(a.reply(7, "go watch", "telegram:me"))
+    result = run(a.confirm(7, reply.pending.id, "telegram:me"))
+    assert "Check the status before repeating it" in result and "I will tell you" not in result
+
+
+def test_status_says_why_the_bot_is_off_and_when_the_state_is_old(world):
+    bus = world["bus"]
+    bus.write_state({**bus.read_state(), "mode": "off", "ts": 1.0, "spread_paused": {"XAUUSD": "x"},
+                     "off_reason": {"reason": "daily loss 3.2% >= limit 3%", "forced": True, "by": "system"}})
+    a = world["make"](call("get_status"), say("It stopped on the daily loss limit."))
+    run(a.reply(7, "why is it off?", "telegram:me"))
+    status = json.loads(a.llm.seen[1][-1]["content"])
+    assert status["off_reason"]["reason"].startswith("daily loss") and status["spread_paused"] == {"XAUUSD": "x"}
+    assert status["state_age_s"] > 1000 and "note" not in status  # the bot still answers: old state, said in seconds
 
 
 def test_get_calendar_reads_the_bot_state(world):

@@ -124,7 +124,8 @@ def test_switching_to_auto_asks_first_and_cancel_sends_nothing():
     assert not _posted(at, "/mode") and _mode_kpi(at) == "APPROVE"
     at.button(key="mode_apply").click().run()
     at.button(key="confirm_yes_mode").click().run()
-    assert _posted(at, "/mode") == [{"mode": "auto", "reason": None}] and _mode_kpi(at) == "AUTO"
+    # `confirmed`: the API enforces the confirm rule for every client (FR-55) and is told the question was answered
+    assert _posted(at, "/mode") == [{"mode": "auto", "reason": None, "confirmed": True}] and _mode_kpi(at) == "AUTO"
 
 
 def test_switching_a_live_account_to_auto_says_it_is_real_money():
@@ -136,8 +137,11 @@ def test_switching_a_live_account_to_auto_says_it_is_real_money():
 
 def test_a_mode_changed_elsewhere_reaches_the_mode_card():
     """/off in Telegram, a fall-back to Off or a restart: the 2 s refresh notices and the controls are redrawn."""
+    from dashboard import reads
+
     at = _run("views.live")
     at.session_state["api"].sim["mode"] = "off"
+    reads.clear_status()  # the next 2 s refresh: the one status read is kept for a second only
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     assert _mode_kpi(at) == "OFF" and at.button_group(key="mode_pick_off").value == "off"
@@ -166,10 +170,10 @@ def test_stop_is_instant_and_stop_and_close_and_close_all_ask_first():
     assert not _posted(at, "/close-all")
     assert any(w.value == "Close the 1 bot trade now at market? The mode stays AUTO." for w in at.warning)
     at.button(key="confirm_yes_close_all").click().run()
-    assert at.session_state["api"].posted == [("/close-all", None)] and _mode_kpi(at) == "AUTO"
+    assert at.session_state["api"].posted == [("/close-all", {"confirmed": True})] and _mode_kpi(at) == "AUTO"
     at.button(key="stop_close").click().run()
     at.button(key="confirm_yes_stop_close").click().run()
-    assert _posted(at, "/stop") == [{"close_positions": True, "reason": "stop from dashboard"}]
+    assert _posted(at, "/stop") == [{"close_positions": True, "reason": "stop from dashboard", "confirmed": True}]
 
     at = _run("views.live")
     at.button(key="stop_now").click().run()  # plain Stop only reduces risk: no question
@@ -791,3 +795,151 @@ def test_the_shell_opens_every_page_of_each_role(role):
         at.session_state["goto"] = {"page": "live", "account": 2}
         at.run()
         assert any("Viewing client account #2" in w.value for w in at.warning)
+
+
+# --------------------------------------------------------------------------- FR-55: one command and feedback path
+
+
+def test_a_command_the_bot_has_not_answered_yet_is_noted_for_its_late_answer():
+    from bot import commands
+    from dashboard.client import ApiPending
+
+    at = _run("views.live", sim={"mode": "approve"})
+    at.session_state["api"].sim["fail"]["/mode"] = ApiPending(commands.TIMEOUT, "c" * 32, "set_mode")
+    at.button_group(key="mode_pick_approve").set_value("watch").run()
+    at.button(key="mode_apply").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any(e.value == f"Last action: {commands.TIMEOUT}" for e in at.error)  # the shared words, no "504:"
+    (pending,) = at.session_state["pending_cmds"]
+    assert pending["id"] == "c" * 32 and pending["what"] == "Switch to WATCH" and pending["path"] == "/mode"
+    assert pending["account"] is None and pending["at"] > 0
+
+
+def test_an_offline_answer_is_shown_in_the_shared_words_without_the_status_number():
+    from dashboard.client import ApiError
+
+    words = "Not sent: the bot is offline (last seen 40 s ago). Nothing was changed."
+    at = _run("views.live")
+    at.session_state["api"].sim["fail"]["/stop"] = ApiError(f"503: {words}", 503, words)
+    at.button(key="stop_now").click().run()
+    assert any(e.value == f"Last action: {words}" for e in at.error)
+    assert "pending_cmds" not in at.session_state  # nothing was sent: nothing to wait for
+
+
+def test_the_api_asking_for_a_confirm_the_page_did_not_show_sends_nothing_and_says_so():
+    """The bot's mode moved on between the page's read and the click: the API (which enforces the same rule)
+    answers 428; the page says what to do instead of showing a bare error."""
+    from bot import commands
+    from dashboard.client import ApiError
+
+    q = commands.confirm_question("set_mode", {"mode": "auto"}, {"mode": "watch"})
+    at = _run("views.live", sim={"mode": "auto"})
+    at.session_state["api"].sim["fail"]["/mode"] = ApiError(f"428: {q}", 428, q)
+    at.button_group(key="mode_pick_auto").set_value("watch").run()
+    at.button(key="mode_apply").click().run()
+    assert any(e.value == f"Last action: Not sent, it needs your Confirm: {q} Use the button again."
+               for e in at.error)
+
+
+def test_the_demo_api_enforces_the_confirm_rule_like_the_real_one():
+    from dashboard.client import ApiError
+    from dashboard.demo import DemoApi
+
+    api = DemoApi()
+    api.sim["mode"] = "approve"
+    for path, body in (("/mode", {"mode": "auto"}), ("/close-all", {}), ("/stop", {"close_positions": True})):
+        with pytest.raises(ApiError) as e:
+            api.post(path, body)
+        assert e.value.status == 428 and "?" in e.value.detail, path  # the question the Confirm step asks
+    assert api.sim["mode"] == "approve"  # nothing was carried out
+    assert api.post("/stop", {"close_positions": False})["ok"]  # reduces risk: no question
+    api.sim["mode"] = "approve"
+    done = api.post("/mode", {"mode": "auto", "confirmed": True})
+    assert done["ok"] and len(done["command_id"]) == 32 and api.sim["mode"] == "auto"
+    assert api.post("/mode", {"mode": "auto"})["ok"]  # already in Auto: nothing to confirm
+    api.sim["online"] = False
+    assert api.post("/close-all", {})["ok"] is True  # (the real API answers 503 here; the demo has no bot at all)
+
+
+def test_risk_limits_and_the_config_editor_save_through_one_writer_with_the_version_they_opened():
+    import yaml
+
+    at = _run("risk_views.risk_limits")
+    at.number_input(key="rk_dl_10").set_value(1.5).run()
+    at.button(key="rk_save").click().run()
+    (saved,) = _posted(at, "/configs/risk")
+    assert saved["base_version"] == 10 and saved["comment"] == "Risk & limits" and "version" not in saved["data"]
+
+    at = _run("strategy_views.config_editor")
+    data = yaml.safe_load(at.text_area[0].value)
+    data["approval_timeout_seconds"] = int(data["approval_timeout_seconds"]) + 60
+    at.text_area[0].set_value(yaml.safe_dump(data, sort_keys=False)).run()
+    at.button(key="cfg_validate").click().run()
+    at.button(key="cfg_save").click().run()
+    (saved,) = _posted(at, "/configs/risk")
+    assert saved["base_version"] == 10 and "version" not in saved["data"]
+    assert len(_posted(at, "/configs/risk/validate")) == 1  # validated once, by the Validate button
+
+
+def test_a_save_from_a_page_that_is_behind_is_shown_as_refused_and_nothing_is_reported_saved():
+    from dashboard.client import ApiError
+
+    words = "The config changed since you opened it (now v11): reload the page."
+    at = _run("risk_views.risk_limits")
+    at.session_state["api"].sim["fail"]["/configs/risk"] = ApiError(f"409: {words}", 409, words)
+    at.number_input(key="rk_dl_10").set_value(1.5).run()
+    at.button(key="rk_save").click().run()
+    assert any(words in e.value for e in at.error)
+    assert not at.success and not any("Saved as risk version" in i.value for i in at.info)
+
+
+def _me_page() -> None:
+    import streamlit as st
+
+    from dashboard import client, common
+    from dashboard.demo import DemoApi
+
+    class Counting(DemoApi):
+        def get(self, path, **params):
+            st.session_state["gets"] = st.session_state.get("gets", 0) + (path == "/me")
+            return super().get(path, **params)
+
+    client.Api.from_session = classmethod(lambda cls: Counting(role="client"))
+    st.session_state["token"] = "demo"
+    st.write(common.me().get("name", ""))
+
+
+def test_pages_take_the_logged_in_user_from_the_session_and_ask_the_api_only_without_it():
+    at = AppTest.from_function(_me_page, default_timeout=30)
+    at.run()
+    assert at.markdown[0].value == "ann@example.com" and at.session_state["gets"] == 1  # a page run by itself
+    at.session_state["me"] = {"name": "the app read this once", "role": "client"}  # what dashboard/app.py keeps
+    at.run()
+    assert at.markdown[0].value == "the app read this once" and at.session_state["gets"] == 1  # no second read
+
+
+def test_a_saved_config_whose_reload_is_not_answered_yet_is_noted_too():
+    at = _run("risk_views.risk_limits")
+    at.session_state["api"].sim["reload"] = {"status": "timeout", "ok": False, "fell_back": False,
+                                             "message": "Sent, but the bot has not answered yet.",
+                                             "command_id": "e" * 32}
+    at.number_input(key="rk_dl_10").set_value(1.5).run()
+    at.button(key="rk_save").click().run()
+    assert any("Saved as risk version 11" in w.value and "did not confirm the reload in time" in w.value
+               for w in at.warning)  # saved all the same
+    (pending,) = at.session_state["pending_cmds"]
+    assert pending["id"] == "e" * 32 and pending["what"] == "Reload after saving risk"
+
+
+def test_a_switch_the_bot_has_not_answered_yet_is_noted_and_said_in_the_shared_words():
+    from bot import commands
+    from dashboard.client import ApiPending
+
+    at = _run("strategy_views.strategies")
+    at.session_state["api"].sim["fail"]["/switches"] = ApiPending(commands.TIMEOUT, "f" * 32, "set_switch")
+    at.toggle(key="sw_0_order_block_EURUSD_1").set_value(False)
+    at.button(key="sw_apply").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any(f"order_block:EURUSD: {commands.TIMEOUT}" in e.value for e in at.error)
+    (pending,) = at.session_state["pending_cmds"]
+    assert pending["id"] == "f" * 32 and pending["what"] == "order_block:EURUSD off"

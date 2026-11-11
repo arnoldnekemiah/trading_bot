@@ -539,10 +539,26 @@ class DemoApi:
         raise KeyError(path)
 
     def _refused(self, path: str) -> None:
+        """`sim["fail"][path]`: the message of a refusal, or an ApiError to raise as it is (e.g. an ApiPending:
+        the bot has not answered yet)."""
         if path in self.sim["fail"]:
             from dashboard.client import ApiError
 
-            raise ApiError(self.sim["fail"][path])
+            why = self.sim["fail"][path]
+            raise why if isinstance(why, ApiError) else ApiError(why)
+
+    def _confirm_first(self, path: str, body: dict) -> None:
+        """The API's confirm rule (FR-55, api/routes/control.py): what adds risk or closes trades answers 428
+        with the question unless the request says `confirmed`; only while the bot runs."""
+        from bot import commands
+        from dashboard.client import ApiError
+
+        kind = {"/mode": "set_mode", "/stop": "stop", "/close-all": "close_all"}.get(path)
+        if kind is None or body.get("confirmed") or not self.sim["online"]:
+            return
+        if commands.needs_confirm(kind, body, self.sim["mode"]):
+            q = commands.confirm_question(kind, body, {"mode": self.sim["mode"]})
+            raise ApiError(f"428: {q}", 428, q)
 
     def _command(self, path: str, body: dict) -> dict | None:
         """The bot commands that change what the pages then show."""
@@ -569,8 +585,9 @@ class DemoApi:
     def post(self, path: str, json: dict | None = None) -> Any:
         self.posted.append((path, json))
         self._refused(path)
+        self._confirm_first(path, json or {})
         if (answer := self._command(path, json or {})) is not None:
-            return answer
+            return {**answer, "command_id": "d" * 32}
         if path.endswith("/validate"):
             return {"ok": True, "normalized": json.get("data", {}) if json else {}}
         if path == "/admin/users" or path.endswith("/reinvite"):

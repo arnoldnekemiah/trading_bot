@@ -13,6 +13,29 @@ from dashboard.client import Api, ApiError
 from dashboard.common import cache_key
 
 
+@st.cache_data(ttl=1, show_spinner=False)
+def _status(_api: Api, key: tuple) -> dict:
+    return _api.get("/status") or {}
+
+
+def status(api: Api, strict: bool = False) -> dict | None:
+    """The bot's status of the account `api` addresses (GET /status), read ONCE per page run however many parts of
+    the page ask (the Live panel, its controls, the sidebar: three separate reads before FR-55). Kept for a second
+    only, so every 2 s refresh of the Live page reads it fresh. None when it could not be read; with `strict` the
+    error is raised instead (an error is never kept)."""
+    try:
+        return _status(api, cache_key(api))
+    except ApiError:
+        if strict:
+            raise
+        return None
+
+
+def clear_status() -> None:
+    """After a command: the next read shows what the bot made of it."""
+    _status.clear()
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def _enabled(_api: Api, key: tuple) -> dict[str, list[str]]:
     out = {}

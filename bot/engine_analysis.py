@@ -16,8 +16,9 @@ from loguru import logger
 from bot.analysis import ANALYSIS_TIMEFRAMES, market_view
 from bot.bus import EventType
 from bot.config import StrategyConfig
-from bot.domain import Signal
+from bot.domain import Signal, Timeframe
 from bot.indicators import atr
+from bot.instruments import NO_CRYPTO, is_crypto
 from bot.market import closed_bars
 from bot.news import event_dict, symbol_currencies
 from bot.reporting.charts import chart_from_bars
@@ -86,16 +87,31 @@ class AnalysisMixin:
         source = self._news_source
         view["events"] = ([event_dict(e) for e in source.upcoming(now, 24, symbol_currencies(symbol))]
                           if source is not None and hasattr(source, "upcoming") else [])
-        view["strategies"] = [self._strategy_view(name, cfg, symbol, spec, tick, now)[0]
+        view["strategies"] = [self._strategy_view(name, cfg, symbol, spec, tick, now, store=True)[0]
                               for name, cfg in self.strat_cfgs.items()]
         view["mode"] = self.modes.mode.value
         m15 = frames.get("M15")
         view["chart"] = chart_from_bars(m15, "M15", last=120) if m15 is not None and len(m15) else None
         return view
 
-    def _strategy_view(self, name: str, cfg: StrategyConfig, sym: str, spec, tick,
-                       now: datetime) -> tuple[dict, Signal | None, pd.DataFrame | None]:
-        """One strategy on one instrument now (enabled there or not): verdict, plan, signal."""
+    def _store_setup(self, signal: Signal, cfg: StrategyConfig, bars: pd.DataFrame, enabled: bool) -> dict:
+        """Keep the setup an analysis found under its id (FR-55), so a later "Take" trades exactly this one: what
+        is added to the analysis's signal. A pair this account never trades from a setup gets no id, only why."""
+        if is_crypto(signal.symbol):
+            return {"tradable": False, "not_tradable": NO_CRYPTO}
+        ttl = self.risk_cfg.approval_timeout_seconds
+        candle = bars.index[-1].to_pydatetime().isoformat()
+        self.bus.put_setup(signal.id, {
+            "setup_id": signal.id, "symbol": signal.symbol, "strategy": signal.strategy, "side": signal.side.value,
+            "entry": signal.entry, "sl": signal.sl, "tp": signal.tp, "reason": signal.reason,
+            "timeframe": cfg.timeframe, "candle_utc": candle, "config_version": cfg.version, "enabled": enabled,
+            "session": self.session_start.isoformat()}, ttl)
+        return {"tradable": True, "setup_id": signal.id, "expires_in": ttl, "candle_utc": candle}
+
+    def _strategy_view(self, name: str, cfg: StrategyConfig, sym: str, spec, tick, now: datetime,
+                       store: bool = False) -> tuple[dict, Signal | None, pd.DataFrame | None]:
+        """One strategy on one instrument now (enabled there or not): verdict, plan, signal. `store`: an analysis
+        keeps each signal it shows as a setup that can be taken by its id."""
         strat = self.strategies[name]
         out: dict = {"strategy": name, "timeframe": cfg.timeframe,
                      "enabled": sym in cfg.symbols and self.bus.is_enabled(name, sym)}
@@ -114,6 +130,8 @@ class AnalysisMixin:
                 out["signal"] = {"side": signal.side.value, "entry": signal.entry, "sl": signal.sl, "tp": signal.tp,
                                  "rr": round(abs(signal.tp - signal.entry) / signal.risk_distance, 2)
                                  if signal.risk_distance else None, "reason": signal.reason}
+                if store:
+                    out["signal"].update(self._store_setup(signal, cfg, bars, out["enabled"]))
             if hasattr(strat, "plan_levels"):
                 lv = strat.plan_levels(bars, cfg, sym, spec)
                 out["plan"] = lv["lines"]
@@ -128,27 +146,54 @@ class AnalysisMixin:
             out["decision"] = f"error: {e}"
             return out, None, None
 
-    def execute_setup(self, symbol: str, strategy: str, actor: str) -> tuple[bool, str]:
-        """EXECUTE_SETUP: re-run the strategy on the last closed candle; trade only if it still signals."""
-        symbol = symbol.upper().replace("/", "").strip()
+    def execute_setup(self, setup_id: str, actor: str) -> tuple[bool, str, dict]:
+        """EXECUTE_SETUP {setup_id}: trade the setup an analysis showed, exactly that one (FR-55). It used to name
+        only the symbol and strategy and re-run the rules at tap time, so a late tap could trade a different or
+        even the opposite setup, and two taps could send two orders. Now the setup is claimed once by its id and
+        traded only while it is still the same: the same bot session, the same config, the same newest candle,
+        and the rules still signalling the same side. The stored entry, SL and TP are used; the full entry check
+        and sizing run as for any order. `data.code` says which step answered."""
+        def no(code: str, msg: str) -> tuple[bool, str, dict]:
+            return False, msg, {"code": code, "setup_id": setup_id}
+
+        if not setup_id:
+            return no("legacy", "this Take request names no setup: run the analysis again and take it from there")
         if not self.client.connected:
-            return False, "MT5 not connected"
-        if not self.modes.places_orders:
-            return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
+            return no("not_connected", "MT5 not connected")
+        if not self.modes.places_orders:  # before the claim: the setup stays valid for a tap after the mode change
+            return no("mode", f"mode is {self.modes.mode.value}: switch to Approve or Auto first")
+        p = self.bus.take_setup(setup_id)
+        if p is None or p.get("session") != self.session_start.isoformat():
+            return no("gone", "this setup has expired or was already taken: analyse again")
+        symbol, strategy = str(p["symbol"]), str(p["strategy"])
         cfg = self.strat_cfgs.get(strategy)
-        if cfg is None:
-            return False, f"unknown strategy {strategy}"
+        if cfg is None or cfg.version != p.get("config_version"):
+            return no("config_changed", f"the {strategy} settings changed since the analysis: analyse again")
         try:
             spec, tick = self.client.spec(symbol), self.client.tick(symbol)
         except Exception as e:
-            return False, f"symbol {symbol} not available ({e})"
+            return no("unavailable", f"symbol {symbol} not available ({e})")
         view, signal, bars = self._strategy_view(strategy, cfg, symbol, spec, tick, self.now())
-        if signal is None:
-            return False, f"no {strategy} setup on {symbol} now: {view.get('decision')}"
-        if not view["enabled"]:
-            signal = replace(signal, reason=f"{signal.reason} [confirmed by the administrator; strategy not enabled "
-                                            f"on {symbol}]")
-        return self.take_signal(signal, actor, cfg, bars)
+        candle = bars.index[-1].to_pydatetime().isoformat() if bars is not None and len(bars) else None
+        if candle != p.get("candle_utc"):
+            return no("stale_candle", f"a new {cfg.timeframe} candle closed since the analysis: analyse again")
+        if signal is None or signal.side.value != p.get("side"):
+            return no("no_signal", f"no {strategy} {p.get('side')} setup on {symbol} any more: "
+                                   f"{view.get('decision')}")
+        claim = f"{strategy}:{symbol}:{candle}"
+        if not self.bus.claim_setup_candle(claim, 2 * Timeframe(cfg.timeframe).seconds):
+            return no("taken", "this candle's setup was already taken")
+        reason = signal.reason if view["enabled"] else \
+            f"{signal.reason} [confirmed by the administrator; strategy not enabled on {symbol}]"
+        shown = replace(signal, id=setup_id, entry=float(p["entry"]), sl=float(p["sl"]), tp=float(p["tp"]),
+                        reason=reason)
+        ok, msg = self.take_signal(shown, actor, cfg, bars)
+        row = self.repo.get_signal(setup_id)
+        status = row.status if row is not None else ""
+        if not ok and status != "failed":  # refused before anything was sent: a fresh analysis may try again
+            self.bus.release_setup_candle(claim)
+        code = "sent" if ok else "failed" if status in ("failed", "unknown") else "blocked"
+        return ok, msg, {"code": code, "setup_id": setup_id, "signal_id": setup_id}
 
     def plan_item(self, name: str, cfg: StrategyConfig, sym: str, bars: pd.DataFrame) -> dict | None:
         """Fresh zones of a zone engine on one symbol with planned entry/SL/TP and size (all, nearest first)."""

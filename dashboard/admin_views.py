@@ -11,6 +11,7 @@ from datetime import UTC, date, datetime, time
 
 import streamlit as st
 
+from bot import commands
 from dashboard import fmt, reads, tables, ui
 from dashboard.common import (
     ACCOUNT_TONE,
@@ -30,6 +31,7 @@ from dashboard.common import (
     owner_of,
     saved_note,
 )
+from dashboard.common import me as common_me
 
 
 def _until(d: date | None) -> str | None:
@@ -178,7 +180,7 @@ def instruments() -> None:
                 _save_instruments(a, body, offered != offered_now)
     elif (parked := confirmed("inst_save", f"{', '.join(uncapped) or 'These pairs'}: without a spread cap every "
                                            "order is blocked, and a bot in Approve or Auto goes Off.",
-                              "Confirm: save without the cap")) is not None:
+                              f"{commands.CONFIRM}: save without the cap")) is not None:
         _save_instruments(a, parked, parked["symbols"] != offered_now)
 
 
@@ -437,9 +439,8 @@ def users() -> None:
         st.session_state["user_pick"] = ids[0]
     uid = st.selectbox("User", ids, key="user_pick",
                        format_func=lambda i: next(f"{u['email']} · {u['status']}" for u in rows if u["id"] == i))
-    me = call(a.get, "/me") or {}
     accounts = call(a.get, "/admin/accounts") or []
-    _user_panel(a, next(u for u in rows if u["id"] == uid), accounts, me)
+    _user_panel(a, next(u for u in rows if u["id"] == uid), accounts, common_me(a))
 
 
 # --------------------------------------------------------------------------- Accounts (FR-28, FR-51)
@@ -589,8 +590,7 @@ def accounts() -> None:
         _account_row(x)
     picked = next((x for x in rows if x["id"] == st.session_state.get("manage_account")), None)
     if picked is not None:
-        me = call(a.get, "/me") or {}
-        _manage(a, picked, me.get("risk_ceiling_pct"))
+        _manage(a, picked, common_me(a).get("risk_ceiling_pct"))
 
 
 # --------------------------------------------------------------------------- Audit log (FR-18, FR-24, FR-51)

@@ -66,6 +66,12 @@ class SlowAssistant:
     def drop_pending(self, chat_id):
         self.pending_dropped += 1
 
+    def pending_for(self, chat_id):
+        return None
+
+    def _note(self, chat_id, text):
+        return None
+
 
 def test_stop_runs_while_the_assistant_is_still_answering():
     """The assistant handler is registered non-blocking, so the chat's lane is free: /stop goes out at once."""
@@ -326,11 +332,12 @@ def test_the_application_is_built_with_chat_lanes_the_handlers_and_an_error_hand
     assert isinstance(app.update_processor, ChatLanes)
     assert svc.on_error in app.error_handlers
     assert [h.callback.__name__ for h in app.handlers[0]] == [
-        "on_command", "on_unknown", "on_text", "on_client_command", "on_client_command", "on_button"]
+        "on_command", "on_unknown", "on_shortcut", "on_text", "on_client_command", "on_client_command",
+        "on_button"]
 
 
 def test_every_command_in_the_help_is_registered_and_whoami_is_listed():
     from bot.telegram_text import HELP, TELEGRAM_COMMANDS
 
-    listed = {w.lstrip("/") for line in HELP.splitlines() for w in line.split(" - ")[0].split() if w.startswith("/")}
+    listed = {line.split()[0].lstrip("/") for line in HELP.splitlines() if line.startswith("/")}
     assert listed <= set(TELEGRAM_COMMANDS) and "whoami" in listed

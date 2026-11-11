@@ -265,6 +265,13 @@ scripts/start.sh
     `/watch`, plain `/stop`; so is `/approve`, where every trade still waits for its own Yes;
   - `/stop` - stop trading now (mode Off; open trades keep their broker-side SL/TP); `/stop close` - stop and close
     every bot position;
+  - typing "/" shows the command menu, and `/help` lists the same commands. Plain "stop" or "off" works like the
+    command; "yes" or "no" answers a proposal the chat is waiting on (FR-55);
+  - `/status` says why the bot is Off (a limit, a fault, a restart and what was in force before it, or who
+    switched it), that open trades are still managed, and, when the bot is not running, that its numbers are old;
+  - every outcome is worded the same on the dashboard, in Telegram and in the chat: done, refused, "Not sent: the
+    bot is offline (last seen 5 min ago)", and for a command the bot has not answered yet a late answer within
+    30 seconds in the chat that asked (FR-55);
   - `/status`, `/off /watch /approve /auto`, `/closeall`, `/report [days]` (performance PDF, default 7 days);
     reports, briefings and analyses are built on the side, so `/stop` never waits behind them or behind an
     assistant answer;
@@ -275,7 +282,8 @@ scripts/start.sh
   - `/analyze SYMBOL` - the M15 chart with key levels, trend on H4/H1/M15, levels with distances in ATR, open
     sessions, spread, news in the next 24 h, and every strategy's verdict and plan. A rule setup that triggers now
     comes with a **Take** button (only when your own bot is the one running): it asks you to Confirm, then the bot
-    re-checks the setup and sends it (Approve or Auto);
+    trades exactly the setup that was shown, by its id, and only while it still stands (same candle, same
+    settings, the rules still signalling that side); otherwise it says the setup is gone (FR-55);
   - `/news [hours]` - the economic calendar for your instruments (Kampala and UTC times, affected pairs, whether
     entries pause); a warning arrives ~30 minutes before each high-impact event on an enabled instrument;
   - `/ai` - says AI trading is retired (FR-44); `/ai off` still switches off a scanner left on by a bot that has not

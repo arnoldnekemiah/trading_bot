@@ -7,6 +7,7 @@ fall-backs (limits, disconnects, spread, unexplained positions, heartbeat/DB fai
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 from loguru import logger
 
@@ -22,6 +23,9 @@ class ModeController:
         self.repo = repo
         self.precondition = precondition or (lambda m: None)
         self.mode = Mode.OFF
+        # the last mode change, kept for the published state: "why is it Off?" on every surface (FR-55)
+        self.last_change: dict | None = None
+        self.before_restart: dict | None = None  # the change in force before this start (a boot always sets Off)
 
     @property
     def trading(self) -> bool:
@@ -38,6 +42,12 @@ class ModeController:
             previous = self.bus.read_mode()
         except Exception:
             previous = Mode.OFF
+        try:  # what the mode was before this start, and why: shown next to "restarted in Off"
+            rows = self.repo.mode_changes(1)
+            self.before_restart = _change(rows[0].from_mode, rows[0].to_mode, rows[0].actor, rows[0].source,
+                                          rows[0].reason, rows[0].time) if rows else None
+        except Exception:
+            self.before_restart = None
         self.mode = previous  # so the recorded change shows where we came from
         self._set(Mode.OFF, actor="system", source="boot", reason=f"startup (previous mode: {previous.value})",
                   force_record=True)
@@ -61,11 +71,22 @@ class ModeController:
         self._publish(EventType.LIMIT_BREACH, {"reason": reason, "mode": Mode.OFF.value})
         return True
 
+    def off_reason(self) -> dict | None:
+        """Why the bot is Off, for its published state: the reason, when, who or what switched it (`forced`: the
+        bot itself, a limit or a fault), and after a start what was in force before it. None in any other mode."""
+        if self.mode is not Mode.OFF or self.last_change is None:
+            return None
+        out = dict(self.last_change)
+        out["before_restart"] = self.before_restart if out.get("source") == "boot" else None
+        return out
+
     # ------------------------------------------------------------------ internals
 
     def _set(self, to: Mode, actor: str, source: str, reason: str | None, force_record: bool = False) -> None:
         old = self.mode
         self.mode = to  # in memory first: a Redis/DB failure must never leave us trading
+        if old is not to or force_record:
+            self.last_change = _change(old.value, to.value, actor, source, reason, datetime.now(UTC))
         logger.warning("mode {} -> {} by {} via {}: {}", old.value, to.value, actor, source, reason)
         try:
             self.bus.write_mode(to)
@@ -96,3 +117,8 @@ class ModeController:
             self.bus.publish_event(type_, data)
         except Exception as e:
             logger.error("could not publish event: {}", e)
+
+
+def _change(from_mode: str, to_mode: str, actor: str, source: str, reason: str | None, at: datetime) -> dict:
+    return {"from": from_mode, "to": to_mode, "by": actor, "source": source, "reason": reason or "",
+            "at": at.isoformat(), "forced": actor == "system"}

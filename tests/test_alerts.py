@@ -196,7 +196,7 @@ def test_a_timed_out_command_gets_its_late_answer():
     asyncio.run(svc.late_answer(None, other, wait_s=0))
     assert sent == ['Late answer for "Switch to AUTO": ✅ mode auto',
                     '⚠️ Still no answer for "Close all trades". It may or may not have been carried out: check '
-                    "/status before repeating it."]
+                    "the status before repeating it."]
 
 
 def test_resume_buttons_send_the_owners_mode_change():
@@ -280,3 +280,32 @@ def test_event_relay_sends_approvals_with_buttons_and_trade_reports():
     asyncio.run(svc.handle_event(None, blocked))
     asyncio.run(svc.handle_event(None, blocked))
     assert len(sent) == n + 2  # send() itself dedupes by key; both calls reach it with the same key
+
+
+def test_status_says_why_the_bot_is_off_and_that_a_stopped_bots_numbers_are_old():
+    """FR-55: /status answers "why is it Off?", and never shows a stopped bot's last state as the present."""
+    base = {"mode": "off", "connected": True, "ts": 1_000.0}
+    forced = format_status({**base, "off_reason": {"reason": "daily loss 3.2% >= limit 3%", "forced": True,
+                                                   "by": "system", "source": "bot",
+                                                   "at": "2026-11-11T14:02:00+00:00"}}, 3, now=1_002.0)
+    assert "Off since 14:02 UTC: the bot switched itself off: daily loss 3.2% >= limit 3%" in forced
+    assert "Bot last seen: 3s ago" in forced and "NOT running" not in forced
+    chosen = format_status({**base, "off_reason": {"reason": "going to bed", "forced": False, "by": "owner",
+                                                   "source": "telegram", "at": "2026-11-11T21:00:00+00:00"},
+                            "managing_in_off": {"positions": 1, "next_time_exit": "2026-11-11T22:30:00+00:00"}}, 3,
+                           now=1_002.0)
+    assert "switched off by Administrator via telegram (going to bed)" in chosen
+    assert "Still managing 1 open bot trade(s)" in chosen and "next time exit 22:30 UTC" in chosen
+    restarted = format_status({**base, "off_reason": {
+        "source": "boot", "forced": True, "at": "2026-11-11T06:00:00+00:00",
+        "before_restart": {"to": "auto", "reason": "trusting it"}}}, 3, now=1_002.0)
+    assert "the bot restarted (it always starts in Off). Before that: AUTO, trusting it" in restarted
+    assert "Off since" not in format_status({"mode": "auto", "connected": True, "off_reason": None}, 3)
+    stopped = format_status({**base, "mode": "auto"}, 400.0, now=1_400.0)  # last heartbeat 400 s ago
+    assert stopped.startswith("⚠️ The bot is NOT running. These numbers are 7 min old.")
+    assert format_status({**base, "mode": "auto"}, None, now=1_030.0).startswith(
+        "⚠️ The bot is NOT running. These numbers are 30 s old.")
+    busy = format_status({"mode": "auto", "connected": True, "spread_paused": {"XAUUSD": "x"}, "close_retrying": [
+        {"what": "time exit of EURUSD 1001", "attempts": 3, "last_error": "NO_MONEY: x"}]}, 2)
+    assert "Still trying: time exit of EURUSD 1001 (3 failed attempt(s): NO_MONEY: x)" in busy
+    assert "Entries paused for a wide spread: XAUUSD" in busy

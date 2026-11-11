@@ -33,7 +33,7 @@ def svc(settings):
     async def send_chat(app, chat_id, text, buttons=None, **kw):
         s.sent.append((chat_id, text, buttons))
 
-    async def command(cmd, bus=None, follow_up=True, chat_id=None):
+    async def command(cmd, bus=None, follow_up=True, chat_id=None, account_id=None):
         s.commands.append((cmd.type.value, cmd.args, cmd.actor, (bus or s.bus).namespace))
         return "✅ done"
 
@@ -189,14 +189,15 @@ def test_client_accounts_events_go_to_their_users_chat(svc):
     (approval, alert) = svc.sent
     assert approval[0] == ANN_CHAT and "TRADE IDEA" in approval[1]
     assert approval[2] == [("✅ Yes, trade", f"cap:{a}:s1"), ("❌ No", f"crj:{a}:s1")]
-    assert alert[0] == ANN_CHAT and alert[2] is None  # resume buttons are the owner's
+    assert alert[0] == ANN_CHAT and alert[2] == [("▶️ Resume AUTO", f"crs:{a}:auto:1")]  # their own mode (FR-55)
     assert run(svc.relay_clients_once(None)) == 0
 
 
 def test_client_buttons_mapping():
     assert client_buttons(("t", [("Yes", "ap:s1"), ("No", "rj:s1")]), 7) == ("t", [("Yes", "cap:7:s1"),
                                                                                    ("No", "crj:7:s1")])
-    assert client_buttons(("t", [("Resume", "rs:auto:1")]), 7) == ("t", None)
+    assert client_buttons(("t", [("Resume", "rs:auto:1")]), 7) == ("t", [("Resume", "crs:7:auto:1")])
+    assert client_buttons(("t", [("AI on", "rs:ai:1")]), 7) == ("t", None)  # never the AI scanner's
     assert client_buttons(("t", None), 7) == ("t", None)
 
 

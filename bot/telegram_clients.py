@@ -37,17 +37,25 @@ from bot.telegram_text import (
     format_event,
     format_status,
     keyboard,
+    menu_lines,
     parse_command,
     passing_failure,
+    resume_command,
 )
 
 CLIENT_COMMANDS = ["start", "help", "status", "off", "watch", "approve", "auto", "closeall", "ai"]
-CLIENT_HELP = ("/status - your accounts: mode, equity, positions\n"
-               "/off /watch /approve /auto - switch your account's mode (/auto asks for Confirm)\n"
-               "/ai - AI trading is retired: the bot trades its rule strategies only\n"
-               "/closeall - close your account's bot positions (a Confirm button first; the mode stays)\n"
-               "/help - this list\n"
-               "Trade ideas in Approve come here with Yes/No buttons.")
+CLIENT_MENU = [
+    ("status", "", "your accounts: mode, why it is Off, equity, positions"),
+    ("off", "", "mode Off"), ("watch", "", "mode Watch: paper trades only"),
+    ("approve", "", "mode Approve: each trade asks Yes or No"),
+    ("auto", "", "mode Auto: orders are sent without asking (asks to Confirm)"),
+    ("closeall", "", "close your account's bot positions; the mode stays (asks to Confirm)"),
+    ("help", "", "this list"),
+]
+CLIENT_HELP = (menu_lines(CLIENT_MENU) + "\n\n"
+               "Trade ideas in Approve come here with Yes / No buttons. What adds risk or closes trades asks you to "
+               "Confirm first.\n"
+               "AI trading is retired: the bot trades its rule strategies only.")
 AI_WORDS = {"ai_on": True, "ai_off": False}  # client buttons cm:ai_on:<account> / cm:ai_off:<account>
 NOT_LINKED = ("This chat is not linked to a Neketrader account. On the dashboard's My account page, tap 'Get a link "
               "code', then send /start <code> here.")
@@ -57,10 +65,16 @@ CLIENT_EVENTS = {EventType.APPROVAL_REQUEST, EventType.APPROVAL_RESOLVED, EventT
 
 
 def client_buttons(out: tuple[str, list[tuple[str, str]] | None], account_id: int):
-    """An event's text with its buttons for a client chat: approvals name the account; others (resume) are dropped."""
+    """An event's text with its buttons for a client chat: approvals and the Resume of their own last mode name
+    the account (FR-55: the restart message told a client to "tap to resume" and showed no button); anything
+    else (the AI scanner's resume) is dropped."""
     text, buttons = out
-    mapped = [(label, f"c{data[:2]}:{account_id}:{data[3:]}") for label, data in buttons or []
-              if data[:3] in ("ap:", "rj:")]
+    mapped = []
+    for label, data in buttons or []:
+        if data[:3] in ("ap:", "rj:"):
+            mapped.append((label, f"c{data[:2]}:{account_id}:{data[3:]}"))
+        elif data[:3] == "rs:" and not data.startswith("rs:ai:"):
+            mapped.append((label, f"crs:{account_id}:{data[3:]}"))
     return text, mapped or None
 
 
@@ -108,7 +122,8 @@ class ClientsMixin:
         parts = []
         for a in accounts:
             b = self.bus.for_account(a.id)
-            parts.append(f"#{a.id} {a.label}\n" + format_status(b.read_state(), b.heartbeat_age()))
+            parts.append(f"#{a.id} {a.label}\n" + format_status(b.read_state(), b.heartbeat_age(),
+                                                                 self.settings.heartbeat_stale_s))
         return "\n\n".join(parts)
 
     def client_routes(self) -> dict[int, int]:
@@ -252,7 +267,15 @@ class ClientsMixin:
             cmd = Command(CommandType.APPROVE if kind == "cap" else CommandType.REJECT, {"signal_id": second},
                           actor=client_actor(user), source="telegram")
             self._approval_msgs.pop((int(first), second), None)  # answered here: its buttons go with this edit
-            return await self._command(cmd, bus=self.bus.for_account(int(first)), chat_id=chat_id), None
+            return await self._command(cmd, bus=self.bus.for_account(int(first)), chat_id=chat_id,
+                                       account_id=int(first)), None
+        if kind == "crs" and first.isdigit() and second:  # Resume the client's own last mode: crs:<acct>:<mode>:<at>
+            if int(first) not in mine:
+                return NOT_YOURS, None
+            cmd, why = resume_command(second, client_actor(user), time.time())
+            if cmd is None:
+                return why, None
+            return await self.request(cmd, chat_id=chat_id, user_id=uid, account_id=int(first))  # Auto asks first
         if kind == "cm":  # the account buttons used before FR-54: they never expired
             return commands.OLD_BUTTON, None
         return NOT_YOURS, None

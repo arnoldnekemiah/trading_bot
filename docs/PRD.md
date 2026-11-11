@@ -586,6 +586,40 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   Instruments is one save and warns before a spread cap is removed. A stopped bot's last state is marked as old
   and its controls are disabled; an API outage no longer logs everyone out; a pending account says it waits for the
   administrator.
+- FR-55 One command and feedback path (phase 2 of the owner's request of 2026-11-11).
+  (a) One sender (`bot/commands.py` `send`, `late`, `Outcome`, `text`, `timeout_for`) for the API, Telegram
+  (administrator and client chats) and the assistant: the same check that the bot runs, the same wait per command
+  (10 s; 20 s for a Yes; 30 s for what sends or closes orders), the same words for done, refused, offline ("Not
+  sent: the bot is offline (last seen 5 min ago). Nothing was changed."), Redis unreachable, timeout, late answer
+  and no answer. A timeout promises a late answer only where one is scheduled; late answers reach the chat that
+  asked (client chats and assistant-confirmed actions too). A command that never reached the bot, or got no
+  answer, is audited on its account's trail (`tg:<command>`, `api:<command>`).
+  (b) API: 504 carries the `command_id` and `GET /commands/{id}` (account-scoped) gives the answer when it comes;
+  the confirm rule is enforced for every client of the API (428 with the question unless `confirmed`).
+  (c) A setup is taken by its id. ANALYZE keeps each tradable setup it shows (side, entry, SL, TP, candle, config
+  version) on the bus under its signal id (`Bus.put_setup`, expiry `approval_timeout_seconds`); `EXECUTE_SETUP
+  {setup_id}` claims it once and trades the shown levels only while it still stands: the same bot session, the
+  same config version, the same newest candle, the rules still signalling the same side, and no other setup of
+  that candle taken (`data.code`: sent, blocked, failed, mode, gone, config_changed, stale_candle, no_signal,
+  taken). It used to name a symbol and a strategy and re-run the rules at tap time, so a late tap could trade a
+  different or the opposite setup and two taps could send two orders; that form is refused. Off or Watch refuse
+  without using the setup up. The signal engine and crypto pairs give no id; Telegram offers Take, and the
+  assistant `take_setup`, only for a setup with an id from the administrator's own bot.
+  (d) The bot publishes why it is Off: `off_reason` (reason, when, by whom or what, `forced`, and after a start
+  what was in force before it), `managing_in_off` (open trades it still manages and the next time exit),
+  `close_retrying`, `published_at`. `/status` in Telegram and the assistant's `get_status` show them, and say
+  first when the bot is not running and how old its numbers are.
+  (e) Configs reach every bot: each bot looks for newer active versions once a minute (`Engine.refresh_configs`,
+  `Repo.active_versions`) and reloads, re-checking its mode's preconditions; `RELOAD_CONFIG` stays the instant
+  path. A save used to reach the administrator's bot only; the signal engine never reloaded.
+  (f) Telegram wording and conversation: one command list is the "/" menu (set at start for the administrator's
+  chat and for client chats) and `/help`; `/ai` is no longer offered (it still answers); nothing a client reads
+  says "owner". A typed "stop" or "off" is carried out without the assistant; "yes" or "no" answers the proposal
+  the chat is waiting on, in code; a new message takes the buttons off a proposal left unanswered; the next turn
+  knows what was proposed and what became of it; a chat-confirmed action is audited as source `telegram-chat`.
+  Clients get the Resume button their restart message promises (Resume Auto asks to Confirm).
+  (g) Dashboard: one status read and one config writer; a config saved from a page that is out of date answers
+  "the config changed since you opened it".
 
 ## Non-functional requirements
 

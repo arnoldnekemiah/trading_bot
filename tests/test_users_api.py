@@ -369,3 +369,22 @@ def test_suspending_an_account_switches_its_bot_off(api, executor):
     assert repo.for_account(2).mode_changes()[0].reason == "account suspended by an admin"
     assert repo.for_account(2).audit_log(action="account_suspended")[0].details["bot"] == "mode off"
     assert client.post("/admin/accounts/2/suspend", headers=h).status_code == 403  # a client cannot
+
+
+def test_a_client_cannot_read_another_accounts_command_answer(api):
+    """FR-55: GET /commands/{id} reads only the asker's own account's answers."""
+    from bot.bus import Ack
+
+    client, _, bus, _ = api
+    h = client_login(client)
+    acct = connect(client, h)["id"]
+    client.post(f"/admin/accounts/{acct}/activate", headers=client.owner)
+    owners = "ab" * 16  # a command the administrator's bot (account 1) answered
+    bus.ack(Ack(owners, True, "mode auto"))
+    assert client.get(f"/commands/{owners}", headers=client.owner).json()["status"] == "done"
+    mine = client.get(f"/commands/{owners}", headers=h).json()
+    assert mine["status"] == "pending" and "message" not in mine  # the client's own account has no such answer
+    assert client.get(f"/commands/{owners}", params={"account": 1}, headers=h).status_code == 404
+    bus.for_account(acct).ack(Ack(owners, False, "risk settings not set"))
+    theirs = client.get(f"/commands/{owners}", headers=h).json()
+    assert theirs["status"] == "done" and theirs["ok"] is False and theirs["message"] == "risk settings not set"

@@ -136,6 +136,7 @@ class Timers:
     state: float = 0.0
     account: float = 0.0
     access: float = 0.0
+    configs: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -194,6 +195,8 @@ class Engine(AnalysisMixin, AiMixin):
         self._strategy_failures: dict[tuple[str, str], int] = {}  # (strategy, symbol) -> faults in a row
         # (position ticket, "close" | "partial" | "modify") -> the action that keeps failing and when to try again
         self._retries: dict[tuple[int, str], Retry] = {}
+        self._managing: dict | None = None  # the bot's open trades it manages: {positions, next_time_exit}
+        self._cfg_seen: dict[str, int] = {}  # the active config versions last looked at (refresh_configs)
         self.ai_auto = False  # AI scanner (FR-36): off at every boot, like the mode; only the owner switches it on
         # the AI scanner's entry plans waiting for their price (FR-41), id -> plan; in memory only, so a restart
         # (which boots in Off with the scanner off) drops them
@@ -233,6 +236,26 @@ class Engine(AnalysisMixin, AiMixin):
         self._pnl_cache = None
         self._rollover = None
         self._sync_rollover()
+
+    def refresh_configs(self) -> bool:
+        """Every minute: load the configs again when a newer version was saved (FR-55). A save used to reach only
+        the administrator's bot (the reload command goes to its bus); an executor reloaded for a few risk fields
+        only and the signal engine never. RELOAD_CONFIG stays the instant path. True when it reloaded."""
+        w = self.wall()
+        if w - self.t.configs < 60:
+            return False
+        self.t.configs = w
+        active = self.repo.active_versions()
+        mine = {**{n: c.version for n, c in self.strat_cfgs.items()}, "risk": self.risk_cfg.version}
+        newer = {n: v for n, v in active.items() if n in mine and v != mine[n] and self._cfg_seen.get(n) != v}
+        self._cfg_seen = active
+        if not newer:
+            return False
+        self.load_configs()
+        logger.info("configs reloaded by themselves: {}", newer)
+        self.repo.audit("system", "bot", "config_reloaded", {"versions": newer})
+        self._recheck_preconditions("config change")
+        return True
 
     def rollover_utc(self) -> str:
         """The broker rollover in force, HH:MM UTC: the risk config's value, or with "auto" the broker's server
@@ -462,6 +485,7 @@ class Engine(AnalysisMixin, AiMixin):
     def _step(self) -> None:
         self.process_commands()
         self.heartbeat()
+        self.refresh_configs()
         if self.check_access():
             return
         if not self.check_connection():
@@ -1209,6 +1233,10 @@ class Engine(AnalysisMixin, AiMixin):
         open_tickets = {p.ticket for p in positions}
         for key in [k for k in self._retries if k[0] not in open_tickets]:  # the position is gone: nothing to retry
             del self._retries[key]
+        mine = [trades[p.ticket] for p in positions if p.ticket in trades]
+        exits = [t.expires_at for t in mine if t.expires_at is not None]
+        self._managing = {"positions": len(mine),
+                          "next_time_exit": min(exits).isoformat() if exits else None} if mine else None
         for p in positions:
             t = trades.get(p.ticket)
             if t is None:
@@ -1330,6 +1358,12 @@ class Engine(AnalysisMixin, AiMixin):
                 "message": f"{out.message}. The bot keeps trying, at most once a minute, and the position keeps its "
                            "SL/TP at the broker meanwhile."})
         return False
+
+    def _retrying(self, w: float) -> list[dict]:
+        """The position actions that keep failing, for the published state."""
+        return [{"ticket": k[0], "kind": k[1], "what": r.what, "attempts": r.attempts, "last_error": r.last_error,
+                 "for_s": round(w - r.since), "next_try_in_s": max(0, round(r.next_at - w))}
+                for k, r in self._retries.items()]
 
     def _retry_due(self, key: tuple[int, str]) -> bool:
         r = self._retries.get(key)
@@ -1632,7 +1666,7 @@ class Engine(AnalysisMixin, AiMixin):
             data = self.analyze(str(a.get("symbol", "")))
             return "error" not in data, data.get("error") or f"{data['symbol']} analysed", data
         if cmd.type is CommandType.EXECUTE_SETUP:
-            return self.execute_setup(str(a.get("symbol", "")), str(a.get("strategy", "")), cmd.actor)
+            return self.execute_setup(str(a.get("setup_id") or ""), cmd.actor)
         if cmd.type is CommandType.AI_TRADE:
             return self.ai_trade(a, cmd.actor)
         if cmd.type is CommandType.AI_AUTO:
@@ -1690,7 +1724,12 @@ class Engine(AnalysisMixin, AiMixin):
         if not force and w - self.t.state < 1.0:
             return
         self.t.state = w
-        state: dict = {"ts": w, "mode": self.modes.mode.value, "connected": self.client.connected,
+        state: dict = {"ts": w, "published_at": datetime.now(UTC).isoformat(),
+                       "mode": self.modes.mode.value, "connected": self.client.connected,
+                       # FR-55: why it is Off, what it still does in Off, and closes it keeps trying
+                       "off_reason": self.modes.off_reason(),
+                       "managing_in_off": self._managing if self.modes.mode is Mode.OFF else None,
+                       "close_retrying": self._retrying(w),
                        "bridge": self.client.adapter.name, "switches": self.bus.switches(),
                        "configs": {**{n: c.version for n, c in self.strat_cfgs.items()}, "risk": self.risk_cfg.version},
                        "risk_missing": self.risk_cfg.missing(self.enabled_symbols()) if self.strat_cfgs else [],

@@ -14,8 +14,8 @@ from datetime import UTC, date, datetime, time
 import pandas as pd
 import streamlit as st
 
-from dashboard import reads, tables, ui
-from dashboard.common import call, done, note, owner_api, saved_note
+from dashboard import tables, ui
+from dashboard.common import call, done, note, owner_api, save_config, saved_note
 
 HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 SCOPES = {"pair": "One count per pair, shared by the rule strategies (the first to fire takes the day)",
@@ -245,17 +245,8 @@ def _review(a, data: dict, new: dict, version: int) -> None:
         comment = st.text_input("What changed and why (audit log)", key=f"rk_comment_{version}")
         if st.button(f"Save as risk version {version + 1}", type="primary", icon=":material/save:",
                      key="rk_save", disabled=invalid):
-            body = {k: v for k, v in new.items() if k != "version"}
-            checked = call(a.post, "/configs/risk/validate", {"data": body})
-            if checked is None:
-                return
-            if not checked.get("ok"):
-                st.error("The risk config was refused:", icon=":material/error:")
-                st.dataframe(pd.DataFrame(checked.get("errors") or []), hide_index=True)
-                return
-            res = call(a.post, "/configs/risk", {"data": body, "comment": comment or "Risk & limits"})
+            res = save_config(a, "risk", new, comment or "Risk & limits", version)
             if res:
-                reads.clear()
                 done(*saved_note(f"Saved as risk version {res['version']} ({len(changes)} change(s)); client bots "
                                  "load it within a minute", res.get("reload")))
 

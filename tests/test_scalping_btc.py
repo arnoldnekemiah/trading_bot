@@ -234,6 +234,7 @@ def test_scalp_help_is_registered_and_the_confirm_button_saves_then_reloads(monk
             return SimpleNamespace(ok=True, message="configs reloaded")
 
     bus = Bus(fakeredis.FakeRedis(decode_responses=True))
+    bus.beat(mode="off")  # the bot is running
     svc = TelegramService(SimpleNamespace(telegram_chat_id=1, heartbeat_stale_s=30, config_dir=FIXTURE_CONFIG),
                           bus=bus, repo=repo)
     arnold = SimpleNamespace(username="arnold", id=1)

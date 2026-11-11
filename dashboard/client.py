@@ -16,7 +16,12 @@ GENERIC_401 = ("invalid or expired token", "login required")
 
 
 class ApiError(Exception):
-    pass
+    """An API call that did not succeed. `status`: the HTTP status when the API answered; `detail`: its own
+    words without the status number (the shared outcome texts of bot/commands.py for a bot command)."""
+
+    def __init__(self, message: str, status: int | None = None, detail: str | None = None):
+        super().__init__(message)
+        self.status, self.detail = status, detail if detail is not None else message
 
 
 class ApiUnreachable(ApiError):
@@ -27,6 +32,15 @@ class ApiAuthError(ApiError):
     """The API refused the session (expired, suspended): the tab has been logged out."""
 
 
+class ApiPending(ApiError):
+    """A bot command was sent but not answered in time (504 with its id, FR-55): it may still be carried out.
+    `command_id` asks for the answer later (GET /commands/{id}); `command`: its type, e.g. "set_mode"."""
+
+    def __init__(self, detail: str, command_id: str, command: str = ""):
+        super().__init__(f"504: {detail}", 504, detail)
+        self.command_id, self.command = command_id, command
+
+
 def _detail(r: httpx.Response) -> str:
     try:
         detail = r.json().get("detail", r.text)
@@ -35,6 +49,17 @@ def _detail(r: httpx.Response) -> str:
     if isinstance(detail, list):  # FastAPI validation errors
         detail = "; ".join(str(d.get("msg", d)) for d in detail)
     return str(detail)
+
+
+def _command_id(r: httpx.Response) -> tuple[str, str] | None:
+    """(command id, command type) of a 504 that names the command the bot has not answered yet."""
+    try:
+        body = r.json()
+    except ValueError:
+        return None
+    if isinstance(body, dict) and body.get("command_id"):
+        return str(body["command_id"]), str(body.get("command") or "")
+    return None
 
 
 class Api:
@@ -78,7 +103,10 @@ class Api:
             st.session_state["login_error"] = msg  # shown on the login page (e.g. "your access is suspended")
             raise ApiAuthError(msg)
         if r.status_code >= 400:
-            raise ApiError(f"{r.status_code}: {_detail(r)}")
+            detail = _detail(r)
+            if r.status_code == 504 and (pending := _command_id(r)):
+                raise ApiPending(detail, *pending)
+            raise ApiError(f"{r.status_code}: {detail}", r.status_code, detail)
         return r.json()
 
     def get_bytes(self, path: str, **params: Any) -> bytes:

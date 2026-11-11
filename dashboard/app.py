@@ -16,7 +16,7 @@ from pathlib import Path
 
 import streamlit as st
 
-from dashboard import login, nav, ui
+from dashboard import login, nav, reads, ui
 from dashboard.client import Api, ApiError, ApiUnreachable
 from dashboard.common import MODE_LABEL, clear_session, is_live
 
@@ -28,11 +28,10 @@ ui.inject_css()
 st.logo(LOGO, icon_image=MARK, size="large")
 
 
-@st.cache_data(ttl=5, show_spinner=False)
-def _sidebar_status(_api: Api, key: tuple) -> dict:
-    try:
-        s = _api.get("/status") or {}
-    except ApiError:
+def _sidebar_status(api: Api) -> dict:
+    """The viewed account's bot for the sidebar, from the page's one status read (dashboard/reads.py, FR-55)."""
+    s = reads.status(api)
+    if s is None:
         return {}
     state = s.get("state") or {}
     return {"mode": s.get("mode", "off"), "online": s.get("online"), "account": state.get("account") or {},
@@ -145,8 +144,7 @@ with st.sidebar:
     if per_account:
         _pick_account(me)
     api = Api.from_session()
-    s = _sidebar_status(api, (api.base, api.token, api.account)) if per_account and (role == "admin" or has_account) \
-        else {}
+    s = _sidebar_status(api) if per_account and (role == "admin" or has_account) else {}
     st.divider()
     if s:
         acc = s["account"]

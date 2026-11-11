@@ -315,6 +315,12 @@ class Repo:
             row = s.scalar(q)
             return (row.version, row.data) if row else None
 
+    def active_versions(self) -> dict[str, int]:
+        """The active (highest) version of every config, in one query: {name: version}."""
+        q = sa.select(StrategyConfigRow.name, sa.func.max(StrategyConfigRow.version)).group_by(StrategyConfigRow.name)
+        with self.session() as s:
+            return {name: int(version) for name, version in s.execute(q)}
+
     def config_version(self, name: str, version: int) -> dict | None:
         q = sa.select(StrategyConfigRow.data).where(StrategyConfigRow.name == name,
                                                      StrategyConfigRow.version == version)

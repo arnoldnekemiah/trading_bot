@@ -9,7 +9,7 @@ and it never touches per-account data: no reconciliation, paper trades, limits, 
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pandas as pd
 from loguru import logger
@@ -30,6 +30,7 @@ class SignalEngine(Engine):
     def step(self) -> None:
         self.process_commands()
         self.heartbeat()
+        self.refresh_configs()  # a newer version of a strategy or the risk config (FR-55)
         if not self.check_connection():
             self.publish_state()
             return
@@ -38,6 +39,11 @@ class SignalEngine(Engine):
         self.check_spreads(now)
         self.run_strategies(now)
         self.publish_state()
+
+    def _store_setup(self, signal, cfg, bars, enabled: bool) -> dict:
+        """An analysis read here (while the administrator's own bot is stopped) offers no setup to take: this
+        engine places no orders, and a setup is taken on the bot that analysed it (FR-55)."""
+        return {"tradable": False, "not_tradable": "the signal engine places no orders"}
 
     # ------------------------------------------------------------------ publishing instead of trading
 
@@ -98,7 +104,9 @@ class SignalEngine(Engine):
         if not force and w - self.t.state < 1.0:
             return
         self.t.state = w
-        state: dict = {"ts": w, "role": "signal", "mode": self.modes.mode.value, "connected": self.client.connected,
+        state: dict = {"ts": w, "published_at": datetime.now(UTC).isoformat(), "role": "signal",
+                       "mode": self.modes.mode.value, "connected": self.client.connected,
+                       "off_reason": self.modes.off_reason(),
                        "bridge": self.client.adapter.name, "switches": self.bus.switches(),
                        "configs": {**{n: c.version for n, c in self.strat_cfgs.items()}, "risk": self.risk_cfg.version},
                        "decisions": dict(self._decisions), "calendar": self.calendar_events(),

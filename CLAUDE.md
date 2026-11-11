@@ -29,8 +29,13 @@ Product spec and workplan: `docs/PRD.md` (FR-x / NFR-x ids). Setup state and run
   and outcome texts, come from `bot/commands.py` on every surface (dashboard, API, Telegram, assistant). What adds
   risk or closes trades asks first; what only reduces risk (Off, Watch, plain Stop) never does. A Telegram button
   that acts carries a token parked on the bus (`Bus.put_confirm`), never the action itself.
+- Every surface sends a bot command through `bot.commands.send` (FR-55): one check that the bot runs, one wait per
+  command, one wording per outcome (`commands.text`), a late answer for a timeout. Do not call
+  `Bus.send_command` from a new surface.
 - Every order path decides its entry in `Engine._entry` (switch, instruments, spread pause, drift, risk, size).
   Do not add a second copy of that decision.
+- A setup from an analysis is taken by its id (`EXECUTE_SETUP {setup_id}`, FR-55): the bot trades exactly what was
+  shown, once, and only while it still stands. Never re-run the rules "now" under a symbol and strategy.
 - The Telegram service reads the administrator's own data through `self.own` (`repo.for_account(1)`); the unscoped
   repo there is for users, accounts and configs only.
 - Strategy, sizing, exit resolution and metrics are shared by live and backtest: `bot/strategies/`, `bot/risk.py`, `bot/fills.py`, `bot/analytics/metrics.py`. Do not fork them in `research/`.

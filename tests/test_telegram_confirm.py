@@ -148,7 +148,8 @@ def test_resume_auto_asks_and_resume_watch_does_not():
 
 ANALYSIS = {"symbol": "XAUUSD", "bias": "up", "strategies": [
     {"strategy": "order_block", "enabled": True, "signal": {"side": "sell", "entry": 2650.0, "sl": 2655.0,
-                                                           "tp": 2640.0}},
+                                                           "tp": 2640.0, "tradable": True, "expires_in": 300,
+                                                           "setup_id": "9f3a1c0b7d2e"}},
     {"strategy": "session_breakout", "enabled": True, "decision": "no breakout"}]}
 
 
@@ -179,15 +180,35 @@ def test_take_asks_for_confirm_and_sends_one_order_command(monkeypatch):
     press(svc, ok)
     press(svc, ok)  # a double tap
     assert types(svc) == ["execute_setup"]
-    assert svc.sent_commands[0].args == {"symbol": "XAUUSD", "strategy": "order_block", "side": "sell"}
+    assert svc.sent_commands[0].args == {"setup_id": "9f3a1c0b7d2e", "symbol": "XAUUSD",
+                                         "strategy": "order_block", "side": "sell"}  # FR-55: the setup's own id
     assert "expired" in press(svc, data).result  # the Take button itself works once
     assert types(svc) == ["execute_setup"]
 
 
 def test_take_is_not_offered_when_another_bot_read_the_market(monkeypatch):
-    svc = service(online=False)  # the administrator's own bot is not running
-    sent = _analysis(svc, monkeypatch)
-    assert sent["buttons"] is None and "Take is not offered" in sent["text"]
+    """The administrator's own bot is stopped and the signal engine answers: its setups cannot be taken here."""
+    import bot.alerts as alerts
+    from bot.bus import Ack
+
+    svc = service(online=False)
+    central = svc.bus.central()
+    central.beat(mode="watch")
+    data = {"symbol": "XAUUSD", "bias": "up", "strategies": [
+        {"strategy": "order_block", "enabled": True, "signal": {"side": "sell", "entry": 2650.0, "sl": 2655.0,
+                                                               "tp": 2640.0, "tradable": True,
+                                                               "setup_id": "aaaabbbbcccc", "expires_in": 300}}]}
+    monkeypatch.setattr(alerts.Bus, "send_command", lambda self, cmd, timeout=5.0: Ack(cmd.id, True, "ok", data))
+    monkeypatch.setattr(alerts, "format_analysis", lambda a: f"{a['symbol']} analysed")
+
+    async def no_chart(a):
+        return None
+
+    svc.analysis_png = no_chart
+    run(svc.send_analysis(svc.app, "XAUUSD", user_id=ADMIN.id))
+    sent = svc.tg.sent[-1]
+    assert sent["buttons"] is None
+    assert "Take is not offered: your own bot is not running (another bot read the market)." in sent["text"]
 
 
 def test_no_take_button_without_a_setup(monkeypatch):
@@ -219,7 +240,7 @@ def test_a_timeout_only_promises_a_late_answer_when_one_is_coming():
     assert "I will tell you here within 30 seconds" in answer
     svc.app = None  # nothing to send a late answer with
     answer, _ = ask(svc, "/watch")
-    assert "Check /status before repeating it" in answer and "I will tell you" not in answer
+    assert "Check the status before repeating it" in answer and "I will tell you" not in answer
 
 
 def test_a_late_answer_reaches_the_chat_that_asked_from_the_right_account():

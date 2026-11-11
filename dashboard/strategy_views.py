@@ -18,9 +18,10 @@ import pandas as pd
 import streamlit as st
 import yaml
 
+from bot import commands
 from bot.config import deep_merge
 from dashboard import fmt, reads, tables, ui
-from dashboard.client import Api, ApiError
+from dashboard.client import Api, ApiError, ApiPending
 from dashboard.common import (
     ask_confirm,
     call,
@@ -31,8 +32,11 @@ from dashboard.common import (
     is_admin,
     last_result,
     note,
+    note_pending,
+    outcome_words,
     owner_api,
     report,
+    save_config,
     saved_note,
 )
 
@@ -98,14 +102,19 @@ def _switches(a: Api, state: dict, online: bool) -> None:
                 ok, messages = True, []
                 with st.spinner("Sending to the bot…"):
                     for strat, sym, new in changes:
+                        which = f"{strat}{':' + sym if sym else ''}"
                         try:
                             res = a.post("/switches", {"strategy": strat, "symbol": sym, "enabled": new})
+                        except ApiPending as e:  # sent, not answered yet: it may still be switched
+                            note_pending(e, f"{which} {'on' if new else 'off'}", "/switches")
+                            res = {"ok": False, "message": f"{which}: {e.detail}"}
                         except ApiError as e:
-                            res = {"ok": False, "message": f"{strat}{':' + sym if sym else ''} not changed: {e}"}
+                            res = {"ok": False, "message": f"{which} not changed: {outcome_words(e)}"}
                         ok = ok and bool(res.get("ok"))
                         messages.append(str(res.get("message", "")))
                 report({"ok": ok, "message": "; ".join(messages)})
                 st.session_state["sw_n"] = n + 1
+                reads.clear_status()  # redraw the toggles from what the bot now says
                 st.rerun()
         for (strat, sym), why in pauses.items():
             st.warning(f"{tables.strategy_label(strat)} {sym} was switched off by a brake: {why}",
@@ -151,7 +160,7 @@ def _scalping_card(a: Api, opt: dict) -> None:
                     "(Risk & limits → Trade frequency)." + (card["crypto_note"] or "")) if target else \
             (f"Turn {card['engine']} on {opt['symbol']} off? It opens no new scalps; its open trades keep their "
              "SL/TP.")
-        payload = confirmed(cid, question, "Confirm: scalping on" if target else "Confirm: scalping off",
+        payload = confirmed(cid, question, f"{commands.CONFIRM}: scalping {'on' if target else 'off'}",
                             yes_key=f"scalp_confirm_yes_{key}", no_key=f"scalp_confirm_no_{key}")
         if payload is not None:
             res = call(a.post, "/scalping", {"strategy": opt["strategy"], "symbol": opt["symbol"], "enabled": target})
@@ -205,7 +214,7 @@ def strategies() -> None:
     """The rule strategies of the administrator's bot: why each did or did not trade, its switches, and every
     strategy with its pairs, lab verdicts and exits."""
     a = owner_api()
-    s = call(a.get, "/status") or {}
+    s = call(reads.status, a, strict=True) or {}
     state = s.get("state") or {}
     online = bool(s.get("online"))
     ui.header("Strategies", "Your bot (account 1): each strategy's check on its last closed candle and its switches; "
@@ -404,9 +413,9 @@ def config_editor() -> None:
                     st.code(diff, language="diff")
                     if c2.button(f"Save v{cur['version'] + 1}", type="primary", icon=":material/save:",
                                  width="stretch", key="cfg_save"):
-                        res = call(a.post, f"/configs/{name}", {"data": data, "comment": comment or None})
+                        # the text was validated just above; a version saved meanwhile refuses this one (409)
+                        res = save_config(a, name, data, comment, cur["version"], validate=False)
                         if res:
-                            reads.clear()
                             st.session_state.pop(vkey, None)
                             done(*saved_note(f"Saved {_config_label(name)} v{res['version']}", res.get("reload")))
                 else:

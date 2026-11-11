@@ -3,6 +3,7 @@ through the API, the Redis bus and a real engine on the mock broker. They pin wh
 
 from __future__ import annotations
 
+import time
 from datetime import timedelta
 
 import pytest
@@ -68,7 +69,11 @@ def test_stop_and_close_closes_the_bots_positions(stack, broker):
     h = headers(client)
     assert client.post("/mode", json={"mode": "watch"}, headers=h).json()["ok"]
     _position(eng, broker)
-    out = client.post("/stop", json={"close_positions": True}, headers=h).json()
+    eng.publish_state(force=True)  # the bot publishes its state every second: the question counts its trades
+    asked = client.post("/stop", json={"close_positions": True}, headers=h)  # closing trades asks first (FR-55)
+    assert asked.status_code == 428 and len(broker.positions()) == 1 and eng.modes.mode is Mode.WATCH
+    assert asked.json()["detail"] == "Stop trading (mode OFF) and close the 1 bot trade now at market?"
+    out = client.post("/stop", json={"close_positions": True, "confirmed": True}, headers=h).json()
     assert out["ok"] and "closed 1/1" in out["message"]
     assert eng.modes.mode is Mode.OFF and broker.positions() == []
 
@@ -78,7 +83,12 @@ def test_close_all_closes_and_keeps_the_mode(stack, broker):
     h = headers(client)
     assert client.post("/mode", json={"mode": "watch"}, headers=h).json()["ok"]
     _position(eng, broker)
-    out = client.post("/close-all", headers=h).json()
+    eng.publish_state(force=True)
+    asked = client.post("/close-all", headers=h)  # no body, or one without `confirmed`: the question, nothing sent
+    assert asked.status_code == 428 and len(broker.positions()) == 1
+    assert asked.json()["detail"] == "Close the 1 bot trade now at market? The mode stays WATCH."
+    assert client.post("/close-all", json={"confirmed": False}, headers=h).status_code == 428
+    out = client.post("/close-all", json={"confirmed": True}, headers=h).json()
     assert out["ok"] and "closed 1/1" in out["message"] and out["data"]["mode"] == "watch"
     assert eng.modes.mode is Mode.WATCH and broker.positions() == []
 
@@ -247,3 +257,101 @@ def test_instruments_saves_nothing_when_any_part_is_refused(stack):
     unknown = client.put("/admin/instruments", json={"symbols": ["EURUSD"], "caps": {"XAGUSD": 250}}, headers=h)
     assert unknown.status_code == 422 and "XAGUSD" in unknown.json()["detail"]
     assert versions() == before  # the offered list was not saved either: both or neither
+
+
+# ------------------------------------------------------------------ FR-55: one sender, late answers, the confirm rule
+
+
+def test_every_answer_carries_its_command_id_and_is_audited_on_the_api_trail(stack):
+    client, _, repo, _, _ = stack
+    h = headers(client)
+    out = client.post("/mode", json={"mode": "watch", "reason": "testing"}, headers=h).json()
+    assert out["ok"] and len(out["command_id"]) == 32
+    row = next(a for a in repo.audit_log() if a.action == "api:set_mode")
+    assert row.details == {"args": {"mode": "watch", "reason": "testing"}, "ok": True, "message": "mode watch"}
+    assert row.actor == "owner" and row.source == "dashboard"  # `confirmed` is the sender's, never the bot's args
+
+
+def test_what_only_reduces_risk_needs_no_confirm_over_the_api(stack):
+    client, eng, _, _, _ = stack
+    h = headers(client)
+    for mode in ("watch", "off"):
+        assert client.post("/mode", json={"mode": mode}, headers=h).json()["ok"]
+    assert client.post("/stop", json={"close_positions": False}, headers=h).json()["ok"]
+    assert eng.modes.mode is Mode.OFF
+
+
+def test_auto_asks_once_and_not_again_when_the_bot_is_already_in_auto(stack):
+    client, eng, _, _, _ = stack
+    h = headers(client)
+    _complete_risk(client, h)
+    asked = client.post("/mode", json={"mode": "auto"}, headers=h)
+    assert asked.status_code == 428 and eng.modes.mode is Mode.OFF
+    assert asked.json()["detail"] == "Switch to AUTO? The bot will then place orders by itself, without asking."
+    assert client.post("/mode", json={"mode": "auto", "confirmed": True}, headers=h).json()["ok"]
+    assert eng.modes.mode is Mode.AUTO
+    again = client.post("/mode", json={"mode": "auto"}, headers=h)  # already there: nothing to confirm
+    assert again.status_code == 200 and again.json()["message"] == "already auto"
+
+
+def test_an_offline_bot_answers_503_in_the_shared_words_and_is_never_asked_to_confirm(stack):
+    client, _, repo, bus, _ = stack
+    h = headers(client)
+    bus.r.set("bot:heartbeat", '{"ts": 0}')
+    for path, body in (("/mode", {"mode": "auto"}), ("/close-all", None), ("/stop", {"close_positions": True})):
+        r = client.post(path, json=body, headers=h) if body is not None else client.post(path, headers=h)
+        assert r.status_code == 503, path
+        assert r.json()["detail"].startswith("Not sent: the bot is offline") and "Nothing was changed" in \
+            r.json()["detail"]
+    assert any(a.action == "api:close_all" and a.details["result"] == "bot offline" for a in repo.audit_log())
+
+
+def test_a_command_the_bot_has_not_answered_yet_is_504_with_an_id_to_ask_again(stack, monkeypatch):
+    from bot import commands
+
+    client, eng, repo, _, _ = stack
+    h = headers(client)
+    busy, real = [True], eng.process_commands
+    monkeypatch.setattr(eng, "process_commands", lambda: None if busy[0] else real())  # the bot is busy
+    monkeypatch.setattr(commands, "DEFAULT_TIMEOUT_S", 0.2)
+    r = client.post("/mode", json={"mode": "watch"}, headers=h)
+    assert r.status_code == 504
+    body = r.json()
+    assert body["detail"] == commands.TIMEOUT and body["command"] == "set_mode" and len(body["command_id"]) == 32
+    row = next(a for a in repo.audit_log() if a.action == "api:set_mode")
+    assert row.details["result"] == "timeout" and row.details["command_id"] == body["command_id"]
+    waiting = client.get(f"/commands/{body['command_id']}", headers=h).json()
+    assert waiting == {"status": "pending", "command_id": body["command_id"], "online": True}
+    busy[0] = False  # the bot gets to it: the command was sent, so it is carried out late
+    for _ in range(100):
+        answer = client.get(f"/commands/{body['command_id']}", headers=h).json()
+        if answer["status"] == "done":
+            break
+        time.sleep(0.02)
+    assert answer["status"] == "done" and answer["ok"] and answer["message"] == "mode watch"
+    assert answer["data"]["mode"] == "watch" and eng.modes.mode is Mode.WATCH
+
+
+def test_the_late_answer_route_takes_only_a_command_id(stack):
+    client, *_ = stack
+    h = headers(client)
+    for bad in ("abc", "Z" * 32, "0" * 31, "0" * 33, "bot:mode"):
+        assert client.get(f"/commands/{bad}", headers=h).status_code == 422, bad
+    unknown = client.get(f"/commands/{'0' * 32}", headers=h).json()
+    assert unknown["status"] == "pending"  # never sent, or older than the 10 minutes an answer is kept
+    assert client.get(f"/commands/{'0' * 32}").status_code == 401
+
+
+def test_a_save_from_a_page_that_is_behind_is_refused(stack):
+    client, _, repo, _, _ = stack
+    h = headers(client)
+    cur = client.get("/configs/risk", headers=h).json()
+    data = {k: v for k, v in cur["data"].items() if k != "version"}
+    first = client.post("/configs/risk", json={"data": data, "base_version": cur["version"]}, headers=h)
+    assert first.status_code == 200 and first.json()["version"] == cur["version"] + 1
+    stale = client.post("/configs/risk", json={"data": data, "base_version": cur["version"]}, headers=h)
+    assert stale.status_code == 409
+    assert stale.json()["detail"] == f"The config changed since you opened it (now v{cur['version'] + 1}): " \
+                                     "reload the page."
+    assert repo.active_config("risk")[0] == cur["version"] + 1  # nothing saved
+    assert client.post("/configs/risk", json={"data": data}, headers=h).status_code == 200  # no base: as before

@@ -94,7 +94,10 @@ def test_status_and_mode_change_audited(stack):
 
 def test_approve_mode_refused_without_risk_limits(stack):
     client, eng, *_ = stack
-    r = client.post("/mode", json={"mode": "auto"}, headers=headers(client)).json()
+    # FR-55: Auto asks first on every surface, the API included; the confirmed request then reaches the bot
+    asked = client.post("/mode", json={"mode": "auto"}, headers=headers(client))
+    assert asked.status_code == 428 and asked.json()["detail"].startswith("Switch to AUTO?")
+    r = client.post("/mode", json={"mode": "auto", "confirmed": True}, headers=headers(client)).json()
     assert not r["ok"] and "risk settings" in r["message"] and eng.modes.mode is Mode.OFF
 
 
