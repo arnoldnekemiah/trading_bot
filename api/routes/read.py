@@ -1,4 +1,4 @@
-"""Read endpoints (FR-16): status, positions, signals, trades, stats, equity, approvals, logs, AI scorecard.
+"""Read endpoints (FR-16): status, positions, signals, trades, stats, equity, approvals, logs.
 
 Each reads one account (`?account=<id>`, api/access.py): clients their own, admins any (default account 1). The
 audit log and errors are admin-only and cover every account unless one is given."""
@@ -13,7 +13,6 @@ from api.access import Scope, scope_for, scoped
 from api.auth import Principal, require_admin
 from bot import commands
 from bot.analytics.metrics import summarize
-from bot.analytics.scorecards import ai_scorecard_from_repo
 from db.repo import row_to_dict
 
 router = APIRouter()
@@ -44,12 +43,6 @@ def get_status(request: Request, sc: Scope = Depends(scoped)) -> dict:
             "state": state, "mode": b.read_mode().value, "ai_scan": b.read_ai_scan(),
             "account_id": sc.account_id, "state_age_s": state_age, "stale_after_s": stale,
             "stale": not online or (state_age is not None and state_age > stale), "resume": resume}
-
-
-@router.get("/ai-scorecard")
-def get_ai_scorecard(days: int = 30, sc: Scope = Depends(scoped)) -> list[dict]:
-    """FR-36: this account's AI ideas by symbol and grade, live and paper."""
-    return ai_scorecard_from_repo(sc.repo, datetime.now(UTC), days)
 
 
 @router.get("/positions")
@@ -103,7 +96,7 @@ def get_signals(request: Request, status: str | None = None, symbol: str | None 
 def get_trades(kind: str | None = None, symbol: str | None = None, status: str | None = None,
                start: datetime | None = None, end: datetime | None = None,
                limit: int = Query(500, le=20000), sc: Scope = Depends(scoped)) -> list[dict]:
-    rows = sc.repo.trades(kind, symbol, status, start, end, limit)
+    rows = sc.repo.trades(kind, symbol, status, start, end, limit, with_chart=False)  # the list never shows it
     return [row_to_dict(r, exclude=("chart",)) for r in rows]
 
 
@@ -119,13 +112,42 @@ def get_trade(trade_id: int, sc: Scope = Depends(scoped)) -> dict:
     return out
 
 
+CURVE_POINTS = 1000  # the most points of a result curve: more closed trades than this are thinned evenly
+
+
+def result_curve(df, kind: str, max_points: int = CURVE_POINTS) -> dict:
+    """The cumulative result of closed trades by close time, for a chart: {"t": [ISO times], "y": [values]}.
+    Live: the bot's own net result (profit + commission + swap) in the account currency; paper: cumulative R.
+    Every trade is in the sum; only the POINTS are thinned above `max_points` (the first and last always kept),
+    so the curve ends on the true total."""
+    if df is None or not len(df) or "close_time" not in df:
+        return {"t": [], "y": []}
+    d = df[df["close_time"].notna()].sort_values("close_time")
+    if kind == "live":
+        y = d.reindex(columns=["profit", "commission", "swap"]).astype(float).fillna(0).sum(axis=1).cumsum().round(2)
+    else:
+        y = d["r_multiple"].astype(float).fillna(0).cumsum()
+    t = [v.isoformat() for v in d["close_time"]]
+    y = [float(v) for v in y]
+    if len(y) > max_points:
+        keep = sorted({round(i * (len(y) - 1) / (max_points - 1)) for i in range(max_points)})
+        t, y = [t[i] for i in keep], [y[i] for i in keep]
+    return {"t": t, "y": y}
+
+
 @router.get("/stats")
 def get_stats(kind: str = "live", symbol: str | None = None, start: datetime | None = None,
-              end: datetime | None = None, sc: Scope = Depends(scoped)) -> dict:
+              end: datetime | None = None, curve: bool = False, sc: Scope = Depends(scoped)) -> dict:
+    """The period's statistics. `curve=1` adds `curve`, the cumulative result by close time (result_curve), from
+    the same trades: the Analytics page draws it from this one answer instead of a second request for up to
+    20,000 trade rows (FR-57)."""
     r = sc.repo
     df = r.trades_frame(kind=kind, symbol=symbol, status="closed", start=start, end=end, limit=100_000)
     starting = r.first_equity_since(start or datetime(1970, 1, 1, tzinfo=UTC)) if kind == "live" else None
-    return summarize(df, starting)
+    out = summarize(df, starting)
+    if curve:
+        out["curve"] = result_curve(df, kind)
+    return out
 
 
 @router.get("/equity")

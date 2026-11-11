@@ -1,5 +1,7 @@
 # volume_profile: written by research/run_research.py (2026-10-25), data 2023-01-02 -> 2026-10-16, holdout from 2025-10-16.
 # Enabled for USDJPY Verdict: meets the PRD criteria - see docs/research-report.pdf
+# SUPERSEDED verdict: the lab of 2026-11-05 (config/lab/main.json; stricter evidence, FR-47) rates no pair of this
+# strategy "holds up" (each is "not better than chance" or FAILED). The line above is what the older run said.
 # EURUSD not enabled: walk-forward OOS PF(R) 1.226 (4.58R), holdout -1.83R
 name: volume_profile
 version: 1

@@ -10,8 +10,8 @@ import pandas as pd
 import plotly.graph_objects as go
 
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#4a3aa7", "#e34948"]
-SYMBOL_ORDER = ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD"]  # never crypto (not traded); color follows
-# the symbol, never its rank
+SYMBOL_ORDER = ["EURUSD", "GBPUSD", "USDJPY", "XAUUSD"]  # the fixed slots; color follows the symbol, never its
+# rank. Crypto is not traded (FR-42) apart from BTCUSD scalping when switched on (FR-52): it takes the next slot
 POS, NEG = "#2a78d6", "#e34948"  # diverging poles (blue = gain, red = loss)
 GOOD, CRITICAL = "#0ca30c", "#d03b3b"
 GRID = "rgba(128,128,128,0.18)"

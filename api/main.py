@@ -1,5 +1,5 @@
-"""FastAPI service (FR-16, FR-17, FR-18, FR-28). Runs in Docker on 127.0.0.1:8000; login (password + 2FA) required
-even locally."""
+"""FastAPI service (FR-16, FR-17, FR-18, FR-28). Runs in Docker: uvicorn listens on 8000 inside the container,
+published on the Mac as 127.0.0.1:9000 (docker-compose.yml); login (password + 2FA) required even locally."""
 
 from __future__ import annotations
 

@@ -37,26 +37,14 @@ def clear_status() -> None:
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def _enabled(_api: Api, key: tuple) -> dict[str, list[str]]:
-    out = {}
-    try:
-        for n in _api.get("/configs") or []:
-            if n != "risk":
-                out[n] = list(((_api.get(f"/configs/{n}") or {}).get("data") or {}).get("symbols") or [])
-    except ApiError:
-        pass
-    return out
-
-
-@st.cache_data(ttl=60, show_spinner=False)
 def _configs(_api: Api, key: tuple) -> dict[str, dict]:
-    out = {}
+    """Every active config from ONE request (GET /configs/active, FR-57). The pairs each strategy trades, every
+    config and the spread caps were three cached reads that asked for the list and then for each config in turn:
+    more than twenty requests for the same nine documents."""
     try:
-        for n in _api.get("/configs") or []:
-            out[n] = _api.get(f"/configs/{n}") or {}
+        return _api.get("/configs/active") or {}
     except ApiError:
-        pass
-    return out
+        return {}
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -65,15 +53,6 @@ def _lab(_api: Api, key: tuple) -> list[dict]:
         return _api.get("/lab") or []
     except ApiError:
         return []
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def _caps(_api: Api, key: tuple) -> dict[str, float | None]:
-    try:
-        syms = ((_api.get("/configs/risk") or {}).get("data") or {}).get("symbols") or {}
-    except ApiError:
-        return {}
-    return {s: (v or {}).get("max_spread_points") for s, v in syms.items()}
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -104,7 +83,7 @@ def _brake_audit(_api: Api, key: tuple) -> list[dict]:
 
 def enabled(api: Api) -> dict[str, list[str]]:
     """{strategy: the pairs it trades} of every strategy config."""
-    return _enabled(api, cache_key(api))
+    return {n: list((c.get("data") or {}).get("symbols") or []) for n, c in configs(api).items() if n != "risk"}
 
 
 def configs(api: Api) -> dict[str, dict]:
@@ -122,7 +101,33 @@ def lab_rows(api: Api) -> list[dict]:
 
 
 def caps(api: Api) -> dict[str, float | None]:
-    return _caps(api, cache_key(api))
+    """{pair: its spread cap in points, or None} from the active risk config."""
+    syms = ((configs(api).get("risk") or {}).get("data") or {}).get("symbols") or {}
+    return {s: (v or {}).get("max_spread_points") for s, v in syms.items()}
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _stats(_api: Api, key: tuple, kind: str, start: str | None, end: str | None, symbol: str | None) -> dict:
+    return _api.get("/stats", kind=kind, start=start, end=end, symbol=symbol, curve=1) or {}
+
+
+def stats(api: Api, kind: str, start: str | None, end: str | None, symbol: str | None) -> dict:
+    """The period's statistics WITH its result curve (GET /stats?curve=1), kept for a minute per period (FR-57).
+    Analytics used to ask for the statistics and then for up to 20,000 trade rows to draw one line, again on
+    every click on the page. Raises ApiError (an error is never kept)."""
+    return _stats(api, cache_key(api), kind, start, end, symbol)
+
+
+def symbols(api: Api) -> list[str]:
+    """The pairs to offer in a page's symbol filter, in the fixed order. From the strategies' configs for an
+    administrator; from the account's own bot for everyone (the pairs it trades, watches and quotes, and a client
+    account's offered list), so a client no longer gets only the four fixed pairs because the configs are the
+    administrator's to read (FR-57)."""
+    state = (status(api) or {}).get("state") or {}
+    seen = {*(state.get("enabled_symbols") or []), *(state.get("watchlist") or []), *(state.get("quotes") or {}),
+            *((state.get("instruments") or {}).get("offered") or [])}
+    cfgs = [{"data": {"symbols": v}} for v in enabled(api).values()]  # (as before: no crypto in the filters)
+    return tables.symbol_choices([*cfgs, {"data": {"symbols": sorted(seen)}}])
 
 
 def profile(api: Api) -> tuple[str, str] | None:
@@ -140,5 +145,5 @@ def brake_audit(api: Api) -> list[dict]:
 
 def clear() -> None:
     """After the dashboard saved a config: every page shows the new one at once."""
-    for fn in (_enabled, _configs, _lab, _caps, _profile, _brake_audit):
+    for fn in (_configs, _lab, _profile, _brake_audit, _stats):
         fn.clear()

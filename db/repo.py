@@ -15,7 +15,7 @@ from typing import Any
 
 import pandas as pd
 import sqlalchemy as sa
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, defer, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from bot.domain import Signal, utcnow
@@ -187,10 +187,15 @@ class Repo:
     def trades(self, kind: str | None = None, symbol: str | None = None, status: str | None = None,
                start: datetime | None = None, end: datetime | None = None, limit: int = 1000,
                strategy: str | None = None, closed_start: datetime | None = None,
-               closed_end: datetime | None = None) -> list[TradeRow]:
+               closed_end: datetime | None = None, with_chart: bool = True) -> list[TradeRow]:
         """`start`/`end` bound the OPEN time (inclusive); `closed_start` (inclusive) and `closed_end` (exclusive)
-        bound the CLOSE time, so consecutive windows count every closed trade exactly once (FR-54)."""
+        bound the CLOSE time, so consecutive windows count every closed trade exactly once (FR-54).
+        `with_chart=False` leaves each row's `chart` (the journal's bars around the trade, a JSON document per
+        trade) in the database: lists, statistics and reports never show it, and it was most of what they loaded
+        (FR-57). Such a row must not be asked for `.chart` (it is not loaded); get_trade() has it."""
         q = self._scope(sa.select(TradeRow).order_by(TradeRow.open_time.desc()).limit(limit), TradeRow)
+        if not with_chart:
+            q = q.options(defer(TradeRow.chart, raiseload=True))
         if closed_start:
             q = q.where(TradeRow.close_time >= closed_start)
         if closed_end:
@@ -269,7 +274,8 @@ class Repo:
             return {ticket: e for ticket, e in s.execute(q).all()}
 
     def trades_frame(self, **filters: Any) -> pd.DataFrame:
-        rows = self.trades(**filters)
+        """The trades as a frame, without their charts (never read from the database: with_chart=False)."""
+        rows = self.trades(**{**filters, "with_chart": False})
         return pd.DataFrame([row_to_dict(r, exclude=("chart",), iso=False) for r in rows])
 
     # ------------------------------------------------------------------ equity

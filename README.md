@@ -24,7 +24,7 @@ MT5 for Mac (Wine) ── Windows Python 3.11 + MetaTrader5 ── rpyc 127.0.0.
 | `.env` | created: bridge `mt5linux`, demo login + server, generated DB password, JWT secret and dashboard password (`OWNER_PASSWORD`) |
 | Docker: Postgres 5433, Redis 6380, API 9000, dashboard 8501 | running (`restart: unless-stopped`) |
 | Exness history 2023-01 → 2026-10 (M1 + M5, 4 symbols) | exported to `research/data/` |
-| Research (4 engines x 4 symbols, walk-forward, holdout, Monte Carlo, stress; 2026-10-20) | done: only `session_breakout` on XAUUSD holds up out of sample and is enabled; every other engine is off (verdict below) |
+| Research (4 engines x 4 symbols, walk-forward, holdout, Monte Carlo, stress; 2026-10-20) | done. Superseded by the stricter lab of 2026-11-05 (FR-47, `config/lab/main.json`): **no strategy-pair is rated "holds up"**; three are "not better than chance" (order blocks and session breakout on XAUUSD, supply and demand on BTCUSD), the other 21 failed. You keep the live pairs on demo to measure them |
 | Volume profile engine (`bot/strategies/volume_profile.py`; 2026-10-25) | added and tested in the same walk-forward/holdout comparison (`--from-results research/reports/lab_results.parquet --also-results research/reports/lab_results_vp.parquet`): it also holds up on USDJPY (breakout + POC bounce, 3R; 32 out-of-sample and 14 holdout trades, a small sample). **Not enabled**: `config/strategies/volume_profile.yaml` has no symbols until you decide (add `--write-config --save-db` to that command) |
 | Risk limits (your choice) | 0.5% per trade, 2% daily loss, 10% max drawdown, 1 trade per symbol, 4 total; max spreads XAUUSD 300, GBPUSD 18, EURUSD 15, USDJPY 17, BTCUSD 7704 points; 60 s connection grace |
 | Bridge + bot | running under `ops/supervise.sh` (restarts either if it exits, restarts a hung bot); the bot boots in **Off** |
@@ -99,7 +99,13 @@ scripts/status.sh
 .venv/bin/python scripts/enable_strategy.py volume_profile USDJPY EURUSD --from-lab --max-spread EURUSD=15
 ```
 
-   What the 2026-10-28 five-instrument lab says (walk-forward out of sample / 12-month holdout, in R):
+   **Read this first:** the table below is the 2026-10-28 lab. The stricter lab of 2026-11-05 (FR-47: stability
+   pick instead of the in-sample best, a t-test, a best-of-N correction; `config/lab/main.json`, shown on
+   Strategies and Lab & drift) no longer rates any of these "holds up": order blocks and session breakout on
+   XAUUSD are "not better than chance", everything else in the table failed. Treat every live pair as a demo
+   measurement, not as a tested edge.
+
+   What the 2026-10-28 five-instrument lab said (walk-forward out of sample / 12-month holdout, in R):
 
    | Pair | Strategy | Entry hours (UTC) | Out of sample | Holdout | Verdict |
    |---|---|---|---|---|---|
@@ -199,7 +205,9 @@ Keep the Mac on, on power and awake during the trading window (the bot holds a `
 runs) and MT5 open and logged in. A lost MT5 link keeps your mode for 60 s (`connection_grace_seconds`), then the bot
 falls back to Off and tells you.
 
-**Research verdict (2026-10-28 lab, five instruments, Exness Standard data 2023-01 → 2026-10-16):** XAUUSD
+**Research verdict.** Current (lab of 2026-11-05, `config/lab/main.json`): no strategy-pair holds up; the best
+three are "not better than chance". The older verdict that follows is kept for the record and is superseded.
+**2026-10-28 lab, five instruments, Exness Standard data 2023-01 → 2026-10-16:** XAUUSD
 (session breakout: walk-forward 109 trades, PF 1.10, +5.8R; holdout 12 trades, +10.4R) and USDJPY (volume profile:
 +5.1R, holdout +4.1R) hold up out of sample; the holdout portfolio of the chosen engines had 26 trades, PF 2.6, max
 drawdown 1.4%. The evidence is thin (few holdout trades): treat it as a forward test and compare on the Backtest vs
@@ -299,7 +307,7 @@ scripts/start.sh
   - after a restart (the bot always boots in Off) a **Resume** button offers your last own choice of mode (and the
     AI scanner, if it was on); it works for 12 hours, and nothing resumes without your tap;
   - the daily summary also lists strategy/pairs whose results drift from their backtest (20+ trades, last 90 days)
-    with a switch-off button each; `/ai` also shows the AI scorecard (its ideas by pair and grade, live and paper);
+    with a switch-off button each;
   - `/briefing` - the morning briefing now; it also arrives daily at `BRIEFING_UTC` (06:00 UTC = 09:00 Kampala):
     sessions, today's high-impact news, each watchlist instrument's bias, nearest levels, plans and setups, with
     the charts of the first two watchlist pairs (`WATCHLIST` in `.env`; weekends: nothing, as no crypto is traded);
@@ -382,7 +390,7 @@ scripts/start.sh
 - **After every bot run**: when the bot stops, it writes `reports/sessions/session_<start>_<end>.pdf` and Telegram
   sends the same report.
 - **Daily**: Telegram sends the daily summary with a PDF of the day.
-- **On demand**: `/report 30` in Telegram, or Analytics → "Build PDF report for this period" on the dashboard.
+- **On demand**: `/report 30` in Telegram, or Analytics → "PDF report" on the dashboard.
 - **After every research run**: `reports/research/research_<timestamp>.pdf`, the latest also at
   `docs/research-report.pdf`.
 

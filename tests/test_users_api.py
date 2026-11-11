@@ -103,7 +103,8 @@ def test_clients_cannot_use_admin_routes(api):
     client, *_ = api
     h = client_login(client)
     for method, path in (("get", "/admin/users"), ("get", "/admin/accounts"), ("get", "/audit"), ("get", "/errors"),
-                         ("get", "/configs/risk"), ("get", "/backtests"), ("get", "/scorecards/ai"),
+                         ("get", "/configs/risk"), ("get", "/backtests"), ("get", "/scorecards/drift"),
+                         ("get", "/configs/active"),
                          ("post", "/switches"), ("post", "/admin/users/1/suspend"), ("get", "/scalping"),
                          ("post", "/scalping"), ("get", "/lab")):
         kw = {"json": {"strategy": "x", "enabled": True}} if method == "post" and path in ("/switches",

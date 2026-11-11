@@ -19,7 +19,7 @@ from bot.paper import PaperTracker
 from bot.risk import AccountState, Verdict, check_entry, open_risk
 from bot.strategies import OrderBlock, QuietRange, SessionBreakout, TrendPullback
 from bot.strategies.base import MarketData
-from dashboard.tables import fidelity_text
+from dashboard.tables import fidelity_items
 from research.backtest.costs import CostModel
 from research.backtest.engine import Backtester, SymbolData, research_risk_config
 from tests import test_engine
@@ -277,15 +277,15 @@ def test_drift_significance_and_the_daily_auto_pause(env, monkeypatch):
     assert any(a.action == "strategy_paused_drift" for a in env.repo.audit_log())
 
 
-def test_brakes_default_off_and_the_fidelity_line():
+def test_brakes_default_off_and_the_fidelity_strip():
     r = RiskConfig()
     assert r.max_weekly_loss_pct is None and r.max_open_risk_pct is None and not r.drift_auto_pause
     assert r.strategy_pause.max_consecutive_losses is None and r.strategy_pause.max_daily_loss_r is None
-    text = fidelity_text({"missed_candles": 2, "disconnects_today": 1, "spread_paused": {"XAUUSD": "x"},
-                          "rollover_utc": "21:00", "trading_day": "utc"})
-    assert text == ("Fidelity: 2 missed candle(s) · 1 MT5 disconnect(s) today · paused for spread: XAUUSD · "
-                    "rollover 21:00 UTC (utc day).")
-    assert "no pair paused" in fidelity_text({})
+    labels = [i[0] for i in fidelity_items({"missed_candles": 2, "disconnects_today": 1,
+                                            "spread_paused": {"XAUUSD": "x"}, "rollover_utc": "21:00",
+                                            "trading_day": "utc"})]
+    assert any("2 missed candle" in x for x in labels) and any("XAUUSD" in x for x in labels)
+    assert fidelity_items({})  # an empty state still draws the strip
 
 
 def test_live_partial_take_profit_closes_half_and_keeps_the_rest(env, monkeypatch):

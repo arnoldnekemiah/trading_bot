@@ -60,6 +60,23 @@ def me(a: Api | None = None) -> dict:
     return st.session_state.get("me") or call((a or api()).get, "/me") or {}
 
 
+@st.cache_data(ttl=5, show_spinner=False)
+def _me_read(_api: Api, key: tuple) -> dict:
+    return _api.get("/me")
+
+
+def read_me(a: Api) -> dict:
+    """GET /me, kept for 5 seconds per login (FR-57). The app asks on EVERY page run (every click, every form
+    field) and the answer lists every account with its bot's status: now a burst of clicks asks once. An error is
+    raised, never kept; done() and logging out drop the kept answer, so a change the page itself made shows at
+    once."""
+    return _me_read(a, (a.base, a.token))
+
+
+def clear_me() -> None:
+    _me_read.clear()
+
+
 def cache_key(a: Api) -> tuple:
     """Page caches are keyed by the API, the session and the account they read."""
     return (a.base, a.token, getattr(a, "account", None))
@@ -81,6 +98,17 @@ def clear_session(demo: bool = False) -> None:
     for k in list(st.session_state.keys()):
         del st.session_state[k]
     st.session_state.update(keep)
+    clear_me()
+
+
+def symbol_filter(where: Any, a: Api, key: str, label: str = "Symbol") -> str | None:
+    """The "Symbol" filter of a page (Analytics, Journal, Signals): "all" or one pair. Returns the pair, None for
+    all. The choices come from dashboard.reads.symbols: the strategies' pairs for an administrator and, for
+    everyone, the pairs the account's own bot trades, watches and is offered (FR-57)."""
+    from dashboard import reads  # (reads imports this module)
+
+    pick = where.selectbox(label, ["all", *reads.symbols(a)], key=key)
+    return None if pick == "all" else pick
 
 
 # --------------------------------------------------------------------------- feedback
@@ -231,6 +259,7 @@ def done(msg: str, tone: str = "success") -> None:
     st.session_state["page_note"] = (msg, tone)
     for k in ("manage_account", "me"):
         st.session_state.pop(k, None)
+    clear_me()
     st.rerun()
 
 
@@ -338,6 +367,39 @@ def account_badges(a: dict, status_text: dict[str, str] | None = None) -> list[t
         items.append(("LIVE · real money" if is_live(a) else "demo", "orange" if is_live(a) else "blue",
                       ":material/warning:" if is_live(a) else ":material/science:"))
     return items
+
+
+def risk_pct_input(x: dict, ceiling: float | None, *, prefix: str, default_label: str, input_label: str,
+                   default_help: str | None = None, input_help: str | None = None) -> float | None:
+    """An account's risk per trade, the same control for the administrator (Accounts) and a client (My account):
+    "Default (n%)" or its own value, never above the administrator's ceiling. Returns what to save: the value, or
+    None for the default. Widget keys: `{prefix}def_{id}` and `{prefix}pct_{id}`."""
+    aid = x["id"]
+    default = x.get("default_risk_pct", ceiling)
+    use_default = st.checkbox(f"{default_label} ({default:g}%)" if default else default_label,
+                              value=x.get("risk_pct") is None, key=f"{prefix}def_{aid}", help=default_help)
+    pct = st.number_input(input_label, min_value=0.01, max_value=float(ceiling or 100),
+                          value=float(x.get("risk_pct") or ceiling or 0.5), step=0.05, key=f"{prefix}pct_{aid}",
+                          disabled=use_default, help=input_help)
+    return None if use_default else pct
+
+
+def rename_form(a: Api, x: dict, path: str, *, prefix: str, saved: str) -> None:
+    """Rename an account (its own name, shown everywhere). Widget keys: `{prefix}label_{id}`, `{prefix}rename_{id}`."""
+    aid = x["id"]
+    label = st.text_input("Name", x.get("label") or "", key=f"{prefix}label_{aid}")
+    if st.button("Rename", key=f"{prefix}rename_{aid}", icon=":material/badge:",
+                 disabled=not label.strip() or label.strip() == (x.get("label") or "")):
+        act(a.patch, path, {"label": label.strip()}, saved)
+
+
+def password_form(a: Api, x: dict, *, form_key: str, help: str, saved: str) -> None:
+    """Replace an account's MT5 password. A form that clears itself: the password is sealed on the server at once
+    and must not stay in the browser tab."""
+    with st.form(form_key, border=False, clear_on_submit=True):
+        pw = st.text_input("New MT5 password", type="password", help=help)
+        if st.form_submit_button("Replace MT5 password", icon=":material/key:") and pw:
+            act(a.post, f"/accounts/{x['id']}/password", {"password": pw}, saved)
 
 
 def owner_of(a: dict) -> str:

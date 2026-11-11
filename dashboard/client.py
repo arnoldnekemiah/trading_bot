@@ -7,12 +7,30 @@ log and errors)."""
 from __future__ import annotations
 
 import os
+import threading
 from typing import Any
 
 import httpx
 import streamlit as st
 
 GENERIC_401 = ("invalid or expired token", "login required")
+# Without API_URL (a `streamlit run` on the Mac, outside Docker): the API's port as the host sees it. Compose
+# publishes uvicorn's 8000 as 127.0.0.1:9000 and gives the dashboard container API_URL=http://api:8000 itself.
+DEFAULT_API_URL = "http://localhost:9000"
+
+_client: httpx.Client | None = None
+_client_lock = threading.Lock()
+
+
+def _http() -> httpx.Client:
+    """The one HTTP client of this dashboard process (FR-57). Its pool keeps the connection to the API open
+    between requests; every call used to open, use and close its own connection (`httpx.request`), and the Live
+    page alone makes a request every 2 seconds per open tab. Safe to share between the sessions' threads."""
+    global _client
+    with _client_lock:
+        if _client is None or _client.is_closed:
+            _client = httpx.Client(timeout=40, limits=httpx.Limits(max_connections=20, max_keepalive_connections=10))
+        return _client
 
 
 class ApiError(Exception):
@@ -70,7 +88,7 @@ class Api:
 
     @classmethod
     def from_session(cls) -> Api:
-        return cls(os.environ.get("API_URL", "http://localhost:8000"), st.session_state.get("token"),
+        return cls(os.environ.get("API_URL", DEFAULT_API_URL), st.session_state.get("token"),
                    st.session_state.get("account_id"))
 
     def scoped(self, account: int | None) -> Api:
@@ -88,8 +106,8 @@ class Api:
 
     def _req(self, method: str, path: str, params: dict | None = None, **kw: Any) -> Any:
         try:
-            r = httpx.request(method, self.base + path, headers=self._headers(), params=self._params(params),
-                              timeout=40, **kw)
+            r = _http().request(method, self.base + path, headers=self._headers(), params=self._params(params),
+                                **kw)
         except httpx.HTTPError as e:
             raise ApiUnreachable(f"API unreachable at {self.base}: {e}") from e
         if r.status_code == 401:
@@ -111,7 +129,7 @@ class Api:
 
     def get_bytes(self, path: str, **params: Any) -> bytes:
         try:
-            r = httpx.get(self.base + path, headers=self._headers(), timeout=120, params=self._params(params))
+            r = _http().get(self.base + path, headers=self._headers(), timeout=120, params=self._params(params))
         except httpx.HTTPError as e:
             raise ApiUnreachable(f"API unreachable at {self.base}: {e}") from e
         if r.status_code >= 400:

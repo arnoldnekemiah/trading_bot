@@ -79,6 +79,7 @@ def client_buttons(out: tuple[str, list[tuple[str, str]] | None], account_id: in
 
 
 NOT_YOURS = "That account is not yours or not active."
+ROUTES_TTL_S = 15.0  # how long the relay keeps its account -> chat map before reading it again
 
 
 def client_actor(user) -> str:
@@ -114,6 +115,7 @@ class ClientsMixin:
         if previous is not None and previous.id != user.id:  # one user per chat
             self.repo.update_user(previous.id, telegram_chat_id=None)
         self.repo.update_user(user.id, telegram_chat_id=chat_id, telegram_code=None, telegram_code_expires_at=None)
+        self._routes = None  # this chat gets its account's events from the next relay round on
         self.repo.audit(user.email, "telegram", "telegram_linked", {"chat_id": chat_id})
         return (f"✅ Linked to {user.email}. /status shows your accounts; trade ideas in Approve arrive here with "
                 f"Yes/No buttons.")
@@ -127,12 +129,16 @@ class ClientsMixin:
         return "\n\n".join(parts)
 
     def client_routes(self) -> dict[int, int]:
-        """account id -> chat id, for every active account of an active, linked user."""
-        out = {}
-        for u in self.repo.users(status="active"):
-            if u.telegram_chat_id is not None and _usable(u):
-                for a in self.client_accounts(u):
-                    out[a.id] = u.telegram_chat_id
+        """account id -> chat id, for every active account of an active, linked user. Read in two queries and
+        kept for ROUTES_TTL_S (FR-57): the relay asks every 2 s, and it used to run one query per user each time.
+        Linking a chat drops the copy at once; what a client may DO is always checked live (client_user)."""
+        kept = self.__dict__.get("_routes")
+        if kept is not None and time.time() - kept[0] < ROUTES_TTL_S:
+            return kept[1]
+        chats = {u.id: u.telegram_chat_id for u in self.repo.users(status="active")
+                 if u.telegram_chat_id is not None and _usable(u)}
+        out = {a.id: chats[a.user_id] for a in self.repo.accounts(status="active") if a.user_id in chats}
+        self._routes = (time.time(), out)
         return out
 
     def ai_client_states(self) -> list[tuple[int, dict, frozenset[str] | None]]:

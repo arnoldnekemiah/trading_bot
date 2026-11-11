@@ -18,7 +18,7 @@ import streamlit as st
 
 from dashboard import login, nav, reads, ui
 from dashboard.client import Api, ApiError, ApiUnreachable
-from dashboard.common import MODE_LABEL, clear_session, go_to, is_live
+from dashboard.common import MODE_LABEL, clear_session, go_to, is_live, read_me
 
 STATIC = Path(__file__).resolve().parent / "static"
 LOGO, MARK = str(STATIC / "logo.svg"), str(STATIC / "mark.svg")
@@ -71,7 +71,7 @@ def _me() -> dict | None:
     login) or, with `api_down` set, when the API could not be reached: the session is then kept (FR-54: an API
     restart used to log everyone out, and each login costs a password and a 2FA code)."""
     try:
-        me = Api(Api.from_session().base, st.session_state.get("token")).get("/me")
+        me = read_me(Api(Api.from_session().base, st.session_state.get("token")))
     except ApiUnreachable as e:
         st.session_state["api_down"] = str(e)
         return None

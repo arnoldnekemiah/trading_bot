@@ -387,7 +387,8 @@ class DemoApi:
     reload gets (`reload`), and `fail` ({path: message}: that POST or PUT is refused), for the page tests. FR-56:
     why the bot is Off (`off_reason`, with `managing_in_off` and `close_retrying`, published while its mode is
     off), the `resume` the API offers, the late answers of commands (`late`: {command id: answer}), and the answer
-    a Take gets (`take`)."""
+    a Take gets (`take`). FR-57: `waiting`, how many trade ideas wait for an answer (None: the canned one), and
+    `got`, every path that was read, so the page tests can count the requests a page makes."""
 
     base, token = "demo", "demo"
 
@@ -396,12 +397,13 @@ class DemoApi:
         self.base = "demo-empty" if empty else "demo"  # page caches are keyed by (base, token, account)
         self.account = None
         self.posted: list[tuple[str, dict | None]] = []
+        self.got: list[str] = []  # every path read (GET), shared by scoped() copies: the page tests count them
         self._cfg = _configs()
         # a dict on purpose: scoped() copies the object and every copy must share it
         self.sim: dict[str, Any] = {"mode": "off" if empty else "auto", "online": not empty, "switches": None,
                                     "state_age_s": 600.0, "reload": dict(RELOADED), "fail": {},
                                     "off_reason": None, "managing_in_off": None, "close_retrying": [],
-                                    "resume": None, "late": {}, "take": None}
+                                    "resume": None, "late": {}, "take": None, "waiting": None}
 
     def me(self) -> dict:
         accts = [] if self.empty else demo_accounts(self.now)
@@ -450,13 +452,15 @@ class DemoApi:
             state["off_reason"] = sim["off_reason"] if off else None
             state["managing_in_off"] = sim["managing_in_off"] if off else None
             state["close_retrying"] = list(sim["close_retrying"])
+            if sim["waiting"] is not None:  # how many trade ideas wait for a Yes or No (the canned state: one)
+                state["pending_approvals"] = int(sim["waiting"])
         beat = None if self.empty else (1.4 if online else float(sim["state_age_s"]))
         resume = sim["resume"] if online and sim["mode"] == "off" else None  # the API's rule decides; here: given
         return {"online": online, "heartbeat_age_s": beat, "heartbeat": None, "state": state, "mode": sim["mode"],
                 "ai_scan": None, "state_age_s": age, "stale_after_s": 20.0, "stale": not online, "resume": resume}
 
     def _approvals(self, params: dict) -> list:
-        if self.empty:
+        if self.empty or self.sim["waiting"] == 0:
             return []
         return [{"signal_id": "sigA", "symbol": "XAUUSD", "side": "sell", "volume": 0.04, "entry": 4046.8,
                  "sl": 4058.1, "tp": 4024.2, "strategy": "order_block", "reason": "touched bearish block "
@@ -559,11 +563,35 @@ class DemoApi:
                      "comment": f"profile active; {name} settings" if v == 9 else "strategy lab"} for v in (9, 8, 7)]
         return self._cfg[name]
 
+    def _active_configs(self) -> dict:
+        """GET /configs/active: every config in one answer (administrators only, as the real route)."""
+        if self.role != "admin":
+            from dashboard.client import ApiError
+
+            raise ApiError("403: administrator only", 403, "administrator only")
+        return dict(self._cfg)
+
     def _activity(self, path: str, params: dict) -> list:
         return [] if self.empty else demo_activity(int(path.split("/")[3]), self.now)
 
+    def _stats(self, params: dict) -> dict:
+        """GET /stats; with `curve` the cumulative net result by close time, as the API builds it (FR-57)."""
+        if self.empty:
+            return {"trades": 0}
+        out = demo_stats()
+        if params.get("curve"):
+            closed = sorted((t for t in demo_trades(self.now) if t.get("status") == "closed" and t.get("close_time")),
+                            key=lambda t: t["close_time"])
+            total, ys = 0.0, []
+            for t in closed:
+                total += sum(float(t.get(k) or 0) for k in ("profit", "commission", "swap"))
+                ys.append(round(total, 2))
+            out["curve"] = {"t": [t["close_time"] for t in closed], "y": ys}
+        return out
+
     def get(self, path: str, **params: Any) -> Any:
         empty = self.empty
+        self.got.append(path)
         exact = {
             "/me": lambda p: self.me(),
             "/admin/users": lambda p: [] if empty else demo_users(self.now),
@@ -575,8 +603,9 @@ class DemoApi:
             "/scorecards/drift": lambda p: [] if empty else demo_drift(),
             "/approvals": self._approvals,
             "/configs": lambda p: sorted(self._cfg),
+            "/configs/active": lambda p: self._active_configs(),
             "/trades": self._trades,
-            "/stats": lambda p: {"trades": 0} if empty else demo_stats(),
+            "/stats": self._stats,
             "/equity": self._equity,
             "/signals": self._signals,
             "/mode-changes": self._mode_changes,

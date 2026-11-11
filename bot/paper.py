@@ -31,6 +31,8 @@ from bot.fills import (
 from bot.market import chart_payload
 from bot.mt5_client import MT5Client
 
+NO_BARS = pd.DataFrame(columns=["open", "high", "low", "close", "spread"])
+
 
 class PaperTracker:
     def __init__(self, client: MT5Client, repo, bus: Bus):
@@ -81,8 +83,13 @@ class PaperTracker:
                            round_price=spec.round_price, sl=sl,
                            stale_checked=t.id in self._stale_checked) if m is not None else None
         reason = price = None
-        m1 = self.client.bars_range(t.symbol, "M1", since, now)
-        m1 = m1[(m1.index > pd.Timestamp(t.open_time)) & (m1.index + timedelta(minutes=1) <= pd.Timestamp(now))]
+        # FR-57: the M1 bars cross the MT5 bridge; they are read only when a bar can have closed since the last
+        # look (the loop runs every 0.5 s: 119 of 120 reads per trade per minute found nothing new)
+        if now - since >= timedelta(minutes=1):
+            m1 = self.client.bars_range(t.symbol, "M1", since, now)
+            m1 = m1[(m1.index > pd.Timestamp(t.open_time)) & (m1.index + timedelta(minutes=1) <= pd.Timestamp(now))]
+        else:
+            m1 = NO_BARS
         for ts, r in m1.iterrows():
             spread = float(r["spread"]) * spec.point
             hit = resolve_bar_exit(side, sl, t.tp, float(r["high"]), float(r["low"]), spread, open_bid=float(r["open"]))

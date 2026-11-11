@@ -133,6 +133,7 @@ class Managed:
     last: datetime
 
 
+PNL_REFRESH_S = 60.0  # the bot's own closed results are read again at least this often, and on every trade event
 ATR_REREAD_S = 30.0  # the strategy-timeframe bars behind a trailing stop's ATR are read again at most this often
 
 
@@ -194,8 +195,8 @@ class Engine(AnalysisMixin, AiMixin):
         self._day: object = None
         self._day_start_equity = 0.0
         self._peak_equity = 0.0
-        # (wall time, since, closed bot trades, {ticket: equity at entry} of the open ones)
-        self._pnl_cache: tuple[float, datetime | None, list, dict] | None = None
+        # since -> (wall time read, closed bot trades, {ticket: equity at entry} of the open ones); None = read again
+        self._pnl_cache: dict | None = None
         self._login: int | None = None
         self._stop = False
         self.session_start = datetime.now(UTC)
@@ -385,13 +386,30 @@ class Engine(AnalysisMixin, AiMixin):
         self.refresh_account(self.now())  # day-start equity for the daily loss limit
         self.t.equity = 0.0
         self.equity_snapshot()
+        self._restore_closes()
         report = self.reconciler.run(self.now())
+        self._forget_closes(report.closed)
         self.last_report = report
         msg = f"boot reconcile: {report.summary()}"
         logger.info(msg)
-        self.repo.audit("system", "bot", "reconcile_boot", {
-            "summary": report.summary(), "closed": report.closed, "adopted": [a["ticket"] for a in report.adopted],
-            "unexplained": [p.ticket for p in report.unexplained], "manual": [p.ticket for p in report.manual]})
+        # FR-57: the closed trades carry timestamps, which the audit row cannot store as they are: a start after
+        # a trade had closed at the broker while the bot was down failed here, and the bot only came up on the
+        # next restart. The row gets plain values, and a failed audit never stops a start.
+        closed = [{"trade_id": c.get("trade_id"), "ticket": c.get("ticket"), "symbol": c.get("symbol"),
+                   "close_reason": c.get("close_reason"), "close_time": str(c.get("close_time")),
+                   "profit": c.get("profit"), "r_multiple": c.get("r_multiple")} for c in report.closed]
+        try:
+            self.repo.audit("system", "bot", "reconcile_boot", {
+                "summary": report.summary(), "closed": closed, "adopted": [a["ticket"] for a in report.adopted],
+                "unexplained": [p.ticket for p in report.unexplained], "manual": [p.ticket for p in report.manual]})
+        except INFRA_ERRORS:
+            raise
+        except Exception as e:
+            logger.error("could not audit the boot reconcile: {}", e)
+        for info in report.closed:  # closed while the bot was down: announced like any other close
+            self.bus.publish_event(EventType.TRADE_CLOSED, info)
+            if info.get("signal_id"):
+                self.repo.set_signal_status(info["signal_id"], "filled", f"closed: {info['close_reason']}")
         self.bus.publish_event(EventType.ALERT, {"title": title, "message": msg})
         self._announce_adopted(report.adopted)
         # no candle baseline here: the tracker itself acts on a bar closed within candle_catch_up_s and counts an
@@ -767,10 +785,16 @@ class Engine(AnalysisMixin, AiMixin):
         day = since or self.day_start(now)
         peak_since = self.risk_cfg.drawdown_peak_since_dt
         since = None if peak_since is None else min(day, peak_since)
+        # FR-57: the bot's closed trades are read again when one opens, closes or is adopted (the cache is dropped
+        # then), not every 5 s: with no drawdown_peak_since that read scans its whole history. One entry per
+        # `since` (the day and the week no longer push each other out), and a slow refresh as a safety net.
         w = self.wall()
-        if self._pnl_cache is None or w - self._pnl_cache[0] > 5 or self._pnl_cache[1] != since:
-            self._pnl_cache = (w, since, self.repo.bot_closed_pnl(since), self.repo.bot_open_equity())
-        _, _, closed, at_entry = self._pnl_cache
+        cache = self._pnl_cache if isinstance(self._pnl_cache, dict) else {}
+        hit = cache.get(since)
+        if hit is None or w - hit[0] > PNL_REFRESH_S:
+            hit = cache[since] = (w, self.repo.bot_closed_pnl(since), self.repo.bot_open_equity())
+            self._pnl_cache = cache
+        _, closed, at_entry = hit
         floating = [(p.profit + p.swap, at_entry.get(p.ticket)) for p in positions]
         return bot_result(closed, floating, self.client.account.equity, day, peak_since)
 
@@ -976,7 +1000,7 @@ class Engine(AnalysisMixin, AiMixin):
         self.bus.publish_event(EventType.ALERT, {
             "title": f"{name.replace('_', ' ')} {sym} switched off",
             "message": f"It failed on {n} candles in a row ({e}). The other strategies keep trading. Switch it back "
-                       "on from the dashboard Live page once the cause is fixed."})
+                       "on on the dashboard's Strategies page once the cause is fixed."})
 
     def _note_decision(self, name: str, sym: str, bar_open: datetime, reason: str, signal: bool = False) -> None:
         self._decisions[f"{name}:{sym}"] = {"candle_utc": f"{bar_open:%Y-%m-%d %H:%M}", "reason": reason,
@@ -1232,6 +1256,7 @@ class Engine(AnalysisMixin, AiMixin):
             open_time=self.now(), open_price=out.price, requested_price=signal.entry, sl=spec.round_price(signal.sl),
             tp=spec.round_price(signal.tp), initial_sl=spec.round_price(signal.sl), expires_at=signal.expires_at,
             spread_at_entry=spread, slippage_points=slippage, latency_ms=latency_ms, attempts=out.attempts)
+        self._pnl_cache = None  # a new open trade: its equity at entry joins the loss limits' input
         self.repo.set_signal_status(signal.id, "filled", f"ticket {out.ticket}", decided_by=actor)
         self.bus.publish_event(EventType.TRADE_OPENED, {
             "trade_id": trade_id, "signal_id": signal.id, "symbol": signal.symbol, "side": signal.side.value,
@@ -1361,12 +1386,33 @@ class Engine(AnalysisMixin, AiMixin):
         out = self.orders.close(p, signal_id_from_comment(p.comment))
         if out.ok:
             self._retry_done((p.ticket, "close"))
-            self.reconciler.pending_reasons[p.ticket] = reason
-            if out.requested:
-                self.reconciler.pending_requested[p.ticket] = out.requested
+            self._note_close(p.ticket, reason, out.requested)
         else:
             self._error("orders", f"close {p.ticket} failed: {out.message}")
         return out.ok
+
+    def _note_close(self, ticket: int, reason: str, requested: float | None) -> None:
+        """Why the bot closed this position, for the journal: in memory for the reconciler, and on the bus so a
+        restart before the close is journalled does not lose it (FR-57)."""
+        self.reconciler.pending_reasons[ticket] = reason
+        if requested:
+            self.reconciler.pending_requested[ticket] = requested
+        try:
+            self.bus.remember_close(ticket, reason, requested or None)
+        except Exception as e:  # the journal still gets the broker's own reason
+            logger.error("could not keep the close reason of {}: {}", ticket, e)
+
+    def _restore_closes(self) -> None:
+        """After a start: the closes a previous run sent but had not journalled yet."""
+        try:
+            kept = self.bus.remembered_closes()
+        except Exception as e:
+            logger.error("could not read the kept close reasons: {}", e)
+            return
+        for ticket, c in kept.items():
+            self.reconciler.pending_reasons.setdefault(ticket, c.get("reason"))
+            if c.get("requested"):
+                self.reconciler.pending_requested.setdefault(ticket, c["requested"])
 
     def can_close_now(self, symbol: str, now: datetime) -> bool:
         """Whether a close can fill: crypto always, anything else while forex is open. Not the weekend rule (its
@@ -1394,9 +1440,7 @@ class Engine(AnalysisMixin, AiMixin):
         out = self.orders.close(p, signal_id_from_comment(p.comment))
         if out.ok:
             self._retry_done(key)
-            self.reconciler.pending_reasons[p.ticket] = reason
-            if out.requested:
-                self.reconciler.pending_requested[p.ticket] = out.requested
+            self._note_close(p.ticket, reason, out.requested)
             return True
         first = key not in self._retries or self._retries[key].attempts == 0
         self._retry_failed(key, f"{reason} exit of {p.symbol} {p.ticket}", out)
@@ -1406,6 +1450,14 @@ class Engine(AnalysisMixin, AiMixin):
                 "message": f"{out.message}. The bot keeps trying, at most once a minute, and the position keeps its "
                            "SL/TP at the broker meanwhile."})
         return False
+
+    def _forget_closes(self, closed: list[dict]) -> None:
+        for info in closed:
+            if info.get("ticket") is not None:
+                try:
+                    self.bus.forget_close(int(info["ticket"]))
+                except Exception as e:
+                    logger.error("could not clear the kept close reason of {}: {}", info.get("ticket"), e)
 
     def _retrying(self, w: float) -> list[dict]:
         """The position actions that keep failing, for the published state."""
@@ -1446,6 +1498,9 @@ class Engine(AnalysisMixin, AiMixin):
     def reconcile(self, now: datetime) -> None:
         rep = self.reconciler.run(now)
         self.last_report = rep
+        self._forget_closes(rep.closed)
+        if rep.closed or rep.adopted:
+            self._pnl_cache = None  # the bot's own results changed: the loss limits read them again
         self._announce_adopted(rep.adopted)
         for info in rep.closed:
             self.bus.publish_event(EventType.TRADE_CLOSED, info)
@@ -1460,7 +1515,7 @@ class Engine(AnalysisMixin, AiMixin):
     # ------------------------------------------------------------------ brakes per strategy and pair (FR-49)
 
     def _pause_strategy(self, strategy: str, symbol: str, why: str, action: str) -> None:
-        """Switch a strategy-pair off by itself (the owner switches it back on from the Live page), audited."""
+        """Switch a strategy-pair off by itself (the administrator switches it back on on Strategies), audited."""
         if not self.bus.is_enabled(strategy, symbol):
             return
         self.bus.set_switch(strategy, symbol, False)
@@ -1469,7 +1524,7 @@ class Engine(AnalysisMixin, AiMixin):
         self.bus.publish_event(EventType.ALERT, {
             "title": f"{strategy.replace('_', ' ')} {symbol} switched off",
             "message": f"{why}. Its open trades keep their SL/TP and the other pairs trade on. Switch it back on "
-                       "from the Live page when you have looked at it."})
+                       "on the dashboard's Strategies page when you have looked at it."})
 
     def _check_strategy_pause(self, closed: dict, now: datetime) -> None:
         """After a closed live trade: the pair's consecutive losses and today's summed R against strategy_pause."""
@@ -1479,7 +1534,8 @@ class Engine(AnalysisMixin, AiMixin):
         trade = self.repo.get_trade(closed["trade_id"]) if closed.get("trade_id") is not None else None
         if trade is None or trade.strategy in (AI_STRATEGY, MANUAL_STRATEGY):
             return
-        recent = self.repo.trades(kind="live", status="closed", strategy=trade.strategy, symbol=trade.symbol, limit=50)
+        recent = self.repo.trades(kind="live", status="closed", strategy=trade.strategy, symbol=trade.symbol, limit=50,
+                                  with_chart=False)  # results only: the charts are never read here (FR-57)
         recent.sort(key=lambda t: t.close_time or t.open_time, reverse=True)
 
         def net(t) -> float:
@@ -1789,11 +1845,8 @@ class Engine(AnalysisMixin, AiMixin):
                        "calendar": self.calendar_events(), "news_guard": self.risk_cfg.news.model_dump(),
                        "news_status": self.news_status(),
                        "watchlist": self._watchlist(), "ai_auto": self.ai_auto,
-                       "ai_limits": {**self.risk_cfg.ai.model_dump(),
-                                     "rule_trades_per_day": self.risk_cfg.max_trades_per_symbol_per_day,
-                                     "rule_trades_scope": self.risk_cfg.trades_per_day_scope,
-                                     "scalp_trades_per_day": self.risk_cfg.scalp_trades_per_symbol_per_day,
-                                     "max_open_per_symbol": self.risk_cfg.limits.max_open_trades_per_symbol},
+                       "limits": self._limits_state(),
+                       "ai_limits": self._limits_state(),  # its name before FR-57 (it holds the rule limits too)
                        # execution fidelity (FR-46): pairs paused for a wide spread, candles seen too late, the
                        # rollover the time exits follow and the day the limits run on
                        "spread_paused": {s: t.isoformat() for s, t in self._spread_paused.items()},
@@ -1853,6 +1906,14 @@ class Engine(AnalysisMixin, AiMixin):
             self.bus.publish_event(EventType.STATE, {"mode": state["mode"], "connected": state["connected"]})
         except Exception as e:
             logger.error("publish state failed: {}", e)
+
+    def _limits_state(self) -> dict:
+        """How often the bot may trade, as the administrator set it (shown on Live and read by the assistant)."""
+        return {**self.risk_cfg.ai.model_dump(),
+                "rule_trades_per_day": self.risk_cfg.max_trades_per_symbol_per_day,
+                "rule_trades_scope": self.risk_cfg.trades_per_day_scope,
+                "scalp_trades_per_day": self.risk_cfg.scalp_trades_per_symbol_per_day,
+                "max_open_per_symbol": self.risk_cfg.limits.max_open_trades_per_symbol}
 
     def _quote(self, sym: str) -> dict:
         spec = self.client.spec(sym)  # first: reading the spec adds the pair to the terminal's Market Watch

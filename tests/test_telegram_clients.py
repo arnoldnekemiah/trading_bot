@@ -351,3 +351,32 @@ def test_a_clients_trade_idea_loses_its_buttons_when_it_is_resolved(svc):
     run(svc.relay_clients_once(app))
     assert edits == [(ANN_CHAT, 55, None)]
     assert svc.sent[-1][1] == "⌛ Trade idea BUY EURUSD expired: nobody answered in time. Nothing was sent."
+
+
+def test_the_relays_routes_are_read_in_two_queries_and_kept_for_a_few_seconds(svc, monkeypatch):
+    """FR-57: the relay asks every 2 s; it used to query the users and then each user's accounts every time."""
+    from bot import telegram_clients
+
+    repo = svc.repo
+    ann = user(repo, "ann@example.com", chat=ANN_CHAT)
+    user(repo, "bob@example.com")  # not linked: no route
+    a = repo.add_account("Ann demo", user_id=ann, status="active")
+    repo.add_account("Ann pending", user_id=ann, status="pending")
+    calls = []
+    real_users, real_accounts = repo.users, repo.accounts
+    monkeypatch.setattr(repo, "users", lambda **k: calls.append("users") or real_users(**k))
+    monkeypatch.setattr(repo, "accounts", lambda **k: calls.append("accounts") or real_accounts(**k))
+    assert svc.client_routes() == {a: ANN_CHAT}
+    assert calls == ["users", "accounts"]
+    for _ in range(5):
+        assert svc.client_routes() == {a: ANN_CHAT}
+    assert calls == ["users", "accounts"]  # kept
+    bob = repo.user_by_email("bob@example.com")
+    repo.update_user(bob.id, telegram_code="t_bob", telegram_code_expires_at=datetime.now(UTC) + timedelta(minutes=5))
+    b = repo.add_account("Bob demo", user_id=bob.id, status="active")
+    assert "Linked" in svc.link_chat("t_bob", BOB_CHAT)  # a newly linked chat is routed at once
+    assert svc.client_routes() == {a: ANN_CHAT, b: BOB_CHAT}
+    real = telegram_clients.time.time
+    monkeypatch.setattr(telegram_clients.time, "time", lambda: real() + telegram_clients.ROUTES_TTL_S + 1)
+    repo.update_user(ann, status="suspended")
+    assert svc.client_routes() == {b: BOB_CHAT}  # read again after the keep time

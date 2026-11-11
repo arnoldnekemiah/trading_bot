@@ -474,7 +474,7 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   config). `max_weekly_loss_pct` (the bot's own trades since Monday's trading day; hit -> Off, like the daily
   limit); `max_open_risk_pct` (the open positions' risk to their current stops plus the new trade's, % of equity);
   `strategy_pause.max_consecutive_losses` and `.max_daily_loss_r` (the strategy-pair switches itself off, audited
-  `strategy_paused_*`, alerted; the owner switches it back on from the Live page); `drift_auto_pause` (once a
+  `strategy_paused_*`, alerted; the administrator switches it back on on the Strategies page); `drift_auto_pause` (once a
   trading day, a live pair whose average R is at least two standard errors below its backtest's over 20+ trades is
   switched off, `bot.analytics.scorecards.significance`); the currency cap is now set on the same card. The adaptive
   risk's `high_vol_atr_ratio` is applied: the strategy's ATR over the median ATR of its history bars
@@ -651,6 +651,26 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   only: commands never depend on them.
   Left out on purpose: applying a profile, `/plan` and manual trades on the dashboard; Analyze for clients;
   staying logged in across a browser reload.
+- FR-57 Speed and cleanup (phase 4 of the owner's request of 2026-11-11). Nothing here changes what the bot decides
+  or what a page shows.
+  (a) Engine. The bot's own closed results (the loss limits' input) are read again when a trade opens, closes or is
+  adopted, with a 60 s safety refresh, and kept per window (day, week): they were re-read every 5 s, a scan of the
+  whole history when no `drawdown_peak_since` is set. A paper trade reads M1 bars only when one can have closed.
+  The reason of a close the bot sent (time, stale, stop, close all) is kept on the bus until it is journalled, so a
+  restart in between no longer records the broker's bare reason. A start after a trade had closed at the broker
+  while the bot was down no longer fails on its boot audit row (found by a new test), and that close is announced.
+  The state publishes the trade limits as `limits` (`ai_limits` stays for older readers).
+  (b) Telegram. The client relay's account-to-chat map is read in two queries and kept 15 s (it ran one query
+  per user every 2 s); linking a chat drops the copy at once and what a client may do is still checked live. No
+  outbound rate-limiter package was added: an alert refused for flooding is already retried after the wait
+  Telegram names (FR-54).
+  (c) Dashboard and API. Trade lists no longer load every trade's chart; Analytics reads one summarised curve
+  instead of 20,000 rows; an account list is one Redis round-trip; the strategy configs come in one call; tabs load
+  when opened; one HTTP connection is reused; the rename, password, risk-% and symbol-filter widgets are shared.
+  Each is checked by a test that counts the queries, requests or connections. The two retired AI scorecard routes
+  (`/ai-scorecard`, `/scorecards/ai`) are removed; Analytics may be up to 60 s behind a trade that just closed.
+  (d) Docs. The README's research verdicts and the header comments of five strategy YAML files say that the lab
+  of 2026-11-05 supersedes them (no pair "holds up"); brake pauses are switched back on on the Strategies page.
 
 ## Non-functional requirements
 

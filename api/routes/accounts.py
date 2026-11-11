@@ -5,7 +5,10 @@ sealed to the trading node's key at once (bot/sealed.py) and never appears in a 
 
 from __future__ import annotations
 
+import json
 import secrets
+import time
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 import redis
@@ -50,10 +53,11 @@ def risk_ceiling(request: Request) -> float | None:
     return _risk_cfg(request).limits.risk_per_trade_pct
 
 
-def default_risk(request: Request, acct) -> float | None:
+def default_risk(request: Request, acct, cfg: RiskConfig | None = None) -> float | None:
     """The risk per trade an account uses while its client keeps "Default" (Engine._account_risk): the
-    administrator's live default for a client account allowed to trade live, else the risk config's value."""
-    cfg = _risk_cfg(request)
+    administrator's live default for a client account allowed to trade live, else the risk config's value.
+    `cfg`: the active risk config when the caller already read it."""
+    cfg = cfg or _risk_cfg(request)
     ceiling = cfg.limits.risk_per_trade_pct
     live = cfg.live_default_risk_pct if acct.user_id is not None and acct.allow_live else None
     return ceiling if live is None or ceiling is None else min(live, ceiling)
@@ -77,15 +81,49 @@ def check_ai_symbols(request: Request, symbols: list[str] | None) -> list[str] |
     return chosen
 
 
-def account_dict(request: Request, acct, with_secret: set[int]) -> dict:
-    """An account row with its bot's live status (Overview) and its instruments; never the password."""
-    b = bus(request).for_account(acct.id)
-    age = b.heartbeat_age()
-    state = b.read_state() or {}
+@dataclass
+class AccountsContext:
+    """What every account row of one answer shares, read ONCE (FR-57): the active risk config, the client
+    instruments, and each account's bot as Redis has it (heartbeat age, state, mode) from one Redis round trip.
+    account_dict used to read all of these again for every account: three Redis reads and two database reads
+    (one of them validating the whole risk config) per row, on every page click."""
+
+    risk: RiskConfig
+    offered: list[str]
+    live: dict[int, tuple[float | None, dict, str]] = field(default_factory=dict)  # id -> (age, state, mode)
+
+
+def bots_live(request: Request, account_ids: list[int]) -> dict[int, tuple[float | None, dict, str]]:
+    """{account id: (heartbeat age in seconds or None, the bot's published state, its mode)} for every account, in
+    one pipeline (what Bus.heartbeat_age / read_state / read_mode give, one account and one read at a time)."""
+    b = bus(request)
+    views = [b.for_account(i) for i in account_ids]
+    pipe = b.r.pipeline()
+    for v in views:
+        pipe.get(v.heartbeat_key)
+        pipe.get(v.state_key)
+        pipe.get(v.mode_key)
+    raw, now, out = pipe.execute(), time.time(), {}
+    for n, account_id in enumerate(account_ids):
+        hb, state, mode = raw[3 * n:3 * n + 3]
+        age = now - json.loads(hb)["ts"] if hb else None
+        out[account_id] = (age, json.loads(state) if state else {}, mode or "off")
+    return out
+
+
+def accounts_context(request: Request, accts: list) -> AccountsContext:
+    return AccountsContext(_risk_cfg(request), client_symbols(repo(request)),
+                           bots_live(request, [a.id for a in accts]))
+
+
+def account_dict(request: Request, acct, with_secret: set[int], ctx: AccountsContext | None = None) -> dict:
+    """An account row with its bot's live status (Overview) and its instruments; never the password. `ctx`: the
+    shared reads of a list of accounts (accounts_context); without it they are made for this one account."""
+    ctx = ctx or accounts_context(request, [acct])
+    age, state, mode = ctx.live.get(acct.id) or bots_live(request, [acct.id])[acct.id]
     info, today = state.get("account") or {}, state.get("today") or {}
-    mode = b.read_mode().value
     client = acct.user_id is not None  # the administrator's own accounts are not limited to the client list
-    offered = client_symbols(repo(request)) if client else None
+    offered = ctx.offered if client else None
     return {"id": acct.id, "label": acct.label, "user_id": acct.user_id, "broker": acct.broker,
             "mt5_login": acct.mt5_login, "mt5_server": acct.mt5_server, "status": acct.status,
             "risk_pct": acct.risk_pct, "allow_live": acct.allow_live, "close_on_suspend": acct.close_on_suspend,
@@ -103,7 +141,8 @@ def account_dict(request: Request, acct, with_secret: set[int]) -> dict:
             "spread_paused": sorted(state.get("spread_paused") or {}), "missed_candles": state.get("missed_candles"),
             "disconnects_today": state.get("disconnects_today"), "risk_missing": state.get("risk_missing") or [],
             "risk_budget": state.get("risk_budget") or {},
-            "ai_symbols": acct.ai_symbols, "offered": offered, "default_risk_pct": default_risk(request, acct),
+            "ai_symbols": acct.ai_symbols, "offered": offered,
+            "default_risk_pct": default_risk(request, acct, ctx.risk),
             "ai_pairs": ai_pairs(acct.ai_symbols, offered) if client else None}
 
 
@@ -152,12 +191,13 @@ def me(request: Request, p: Principal = Depends(current_user)) -> dict:
     accts = r.accounts() if p.is_admin else r.accounts(user_id=p.user_id)
     with_secret = r.accounts_with_secret()
     user = r.get_user(p.user_id) if p.user_id is not None else None
+    ctx = accounts_context(request, accts)
     return {"name": p.name, "role": p.role, "user_id": p.user_id,
-            "accounts": [account_dict(request, a, with_secret) for a in accts],
+            "accounts": [account_dict(request, a, with_secret, ctx) for a in accts],
             "telegram_linked": bool(user.telegram_chat_id) if user else bool(settings.telegram_chat_id),
             "telegram_bot": telegram_bot_name(request),
             "access_until": user.access_until.isoformat() if user and user.access_until else None,
-            "risk_ceiling_pct": risk_ceiling(request), "client_instruments": client_symbols(r),
+            "risk_ceiling_pct": ctx.risk.limits.risk_per_trade_pct, "client_instruments": ctx.offered,
             "mfa": _mfa_on(r, p.id)}
 
 

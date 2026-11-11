@@ -14,8 +14,6 @@ import streamlit as st
 from bot import commands
 from dashboard import fmt, reads, tables, ui
 from dashboard.common import (
-    ACCOUNT_TONE,
-    MODE_LABEL,
     USER_TONE,
     account_badges,
     act,
@@ -29,6 +27,9 @@ from dashboard.common import (
     note,
     owner_api,
     owner_of,
+    password_form,
+    rename_form,
+    risk_pct_input,
     saved_note,
 )
 from dashboard.common import me as common_me
@@ -49,8 +50,7 @@ def _muted(text: str) -> str:
 
 def _attention(a, rows: list[dict]) -> None:
     users = call(a.get, "/admin/users") or []
-    audit = call(a.get, "/audit", action="strategy_paused_losses,strategy_paused_daily_r,strategy_paused_drift",
-                 limit=50) or []
+    audit = reads.brake_audit(a)  # kept a minute and shared with Strategies (it was asked for on every rerun)
     items = tables.attention_items(rows, users, audit, datetime.now(UTC))
     with ui.card(f"Needs attention · {len(items)}" if items else "Needs attention"):
         if not items:
@@ -166,7 +166,8 @@ def instruments() -> None:
     changed = offered != offered_now or bool(caps) or bool(devs)
     st.caption(f"Client list version {t.get('version') or '-'}, risk config v{t.get('risk_version')}. Saved changes "
                "reach client bots within a minute. See an account's current spreads on its Live → Market watch. "
-               "Crypto is not listed: the bot does not trade it.")
+               "Crypto is not listed: client accounts never trade it. The one exception is BTCUSD scalping on your "
+               "own account, switched on the Strategies page (FR-52).")
     # FR-54: a pair that trades (a strategy on it, or offered to clients) and loses its cap blocks its orders and
     # switches a trading bot Off: that asks first
     strategies = {i["symbol"]: i["strategies"] for i in rows}
@@ -402,7 +403,8 @@ def _user_panel(a, u: dict, accounts: list[dict], me: dict) -> None:
                    f"{fmt.short(u.get('last_login_at')) if u.get('last_login_at') else 'never'} · access "
                    + (f"until {fmt.local(u['access_until'], False)[:10]}" if u.get("access_until") else "no end date"))
         _user_accounts(u, accounts)
-        tabs = st.tabs(["Access", "Login & security", "Role", "Activity", "Suspend / withdraw"], key=f"utabs_{u['id']}")
+        tabs = st.tabs(["Access", "Login & security", "Role", "Activity", "Suspend / withdraw"],
+                       key=f"utabs_{u['id']}", on_change="rerun")
         with tabs[0]:
             _access_tab(a, u)
         with tabs[1]:
@@ -410,7 +412,10 @@ def _user_panel(a, u: dict, accounts: list[dict], me: dict) -> None:
         with tabs[2]:
             _role_tab(a, u, me)
         with tabs[3]:
-            _activity_tab(a, u)
+            # the one tab that asks the API (it searches the audit log for this person): only when it is open
+            # (FR-57). It used to be asked for on every rerun of the page, whichever tab was shown
+            if tabs[3].open:
+                _activity_tab(a, u)
         with tabs[4]:
             _suspend_tab(a, u, me)
 
@@ -459,10 +464,7 @@ def _account_row(x: dict) -> None:
             st.html(_muted(owner_of(x)))
         c[1].markdown(f"{x.get('mt5_login') or '-'}  \n:gray[{x.get('mt5_server') or '-'}]")
         with c[2]:
-            ui.badges([(x["status"], ACCOUNT_TONE.get(x["status"], "gray")),
-                       ("online" if x.get("online") else "offline", "green" if x.get("online") else "gray",
-                        ":material/smart_toy:"),
-                       (MODE_LABEL.get(x.get("mode"), x.get("mode") or "?"), ui.mode_tone(x.get("mode")))])
+            ui.badges(account_badges(x)[:3])  # status, bot, mode: the same words as on every other page
         c[3].markdown(fmt.money(x.get("equity"), x.get("currency") or ""))
         with c[4]:
             ui.badges([("LIVE" if is_live(x) else "demo", "orange" if is_live(x) else "blue")] if x.get("trade_mode")
@@ -493,18 +495,14 @@ def _status_risk(a, x: dict, ceiling: float | None) -> None:
             st.caption("Account 1 is the administrator's own bot: switch it Off on the Live page instead.")
     with c[1]:
         st.markdown("**Risk**")
-        default = x.get("default_risk_pct", ceiling)
-        use_default = st.checkbox(f"Default risk per trade ({default:g}%)" if default else "Default risk per trade",
-                                  value=x.get("risk_pct") is None, key=f"adef_{aid}",
-                                  help="The default for live client accounts is set on Risk & limits.")
-        pct = st.number_input("Risk per trade %", min_value=0.01, max_value=float(ceiling or 100),
-                              value=float(x.get("risk_pct") or ceiling or 0.5), step=0.05, key=f"apct_{aid}",
-                              disabled=use_default)
+        pct = risk_pct_input(x, ceiling, prefix="a", default_label="Default risk per trade",
+                             input_label="Risk per trade %",
+                             default_help="The default for live client accounts is set on Risk & limits.")
         close = st.checkbox("Close its positions when suspended", value=bool(x.get("close_on_suspend")),
                             key=f"aclose_{aid}")
         if st.button("Save", key=f"asave_{aid}", icon=":material/save:"):
-            act(a.patch, f"/admin/accounts/{aid}", {"risk_pct": None if use_default else pct,
-                                                     "close_on_suspend": close}, f"Account #{aid} saved.")
+            act(a.patch, f"/admin/accounts/{aid}", {"risk_pct": pct, "close_on_suspend": close},
+                f"Account #{aid} saved.")
 
 
 def _live_switch(a, x: dict) -> None:
@@ -526,21 +524,16 @@ def _mt5_tab(a, x: dict) -> None:
     aid = x["id"]
     c = st.columns(2)
     with c[0]:
-        label = st.text_input("Name", x.get("label") or "", key=f"alabel_{aid}")
-        if st.button("Rename", key=f"arename_{aid}", icon=":material/badge:",
-                     disabled=not label.strip() or label.strip() == (x.get("label") or "")):
-            act(a.patch, f"/admin/accounts/{aid}", {"label": label.strip()}, f"Account #{aid} renamed.")
+        rename_form(a, x, f"/admin/accounts/{aid}", prefix="a", saved=f"Account #{aid} renamed.")
         st.caption(f"MT5 {x.get('mt5_login') or '-'} on {x.get('mt5_server') or '-'} · password "
                    f"{'on file' if x.get('password_on_file') else 'not stored'}")
     with c[1]:
         if x.get("user_id") is None:
             st.caption("The administrator's own MT5 login is in the server's .env, not stored here.")
             return
-        with st.form(f"apw_{aid}", border=False, clear_on_submit=True):
-            pw = st.text_input("New MT5 password", type="password", help="After the client changed it at Exness. "
-                               "It is sealed at once; nobody can read it back.")
-            if st.form_submit_button("Replace MT5 password", icon=":material/key:") and pw:
-                act(a.post, f"/accounts/{aid}/password", {"password": pw}, f"Account #{aid}: MT5 password replaced.")
+        password_form(a, x, form_key=f"apw_{aid}", help="After the client changed it at Exness. It is sealed at "
+                                                         "once; nobody can read it back.",
+                      saved=f"Account #{aid}: MT5 password replaced.")
         if st.button("Open its user", key=f"auser_{aid}", icon=":material/person:", type="tertiary"):
             go_to("users", user=x["user_id"])
 
@@ -623,10 +616,32 @@ def audit() -> None:
     ui.header("Audit log", "Every action, by whom and from where (dashboard, Telegram, the bot itself); mode "
                            "changes, refusals and errors of every account.")
     accts = call(a.get, "/admin/accounts") or []
-    tabs = st.tabs(["Activity", "Mode changes", "Refused", "Errors"], key="au_tabs")
+    # only the selected tab asks the API (FR-57): the page used to make every tab's requests on every rerun
+    tabs = st.tabs(["Activity", "Mode changes", "Refused", "Errors"], key="au_tabs", on_change="rerun")
     with tabs[0]:
-        _activity(a, accts)
-    with tabs[1]:
+        if tabs[0].open:
+            _activity(a, accts)
+    if tabs[1].open:
+        _mode_changes_tab(a, accts, tabs[1])
+    if tabs[2].open:
+        with tabs[2]:
+            refused = call(a.get, "/audit", action="mode_change_refused", limit=50) or []
+            if refused:
+                st.dataframe(tables.refusals_frame(refused), hide_index=True)
+            else:
+                ui.empty("No refused mode changes.", ":material/check_circle:")
+    if tabs[3].open:
+        with tabs[3]:
+            errs = call(a.get, "/errors", limit=100) or []
+            if errs:
+                st.dataframe(tables.errors_frame(errs), hide_index=True,
+                             column_config={"message": st.column_config.TextColumn(width="large")})
+            else:
+                ui.empty("No errors recorded.", ":material/check_circle:")
+
+
+def _mode_changes_tab(a, accts: list[dict], tab) -> None:
+    with tab:
         ids = [x["id"] for x in accts] or [1]
         names = {x["id"]: f"#{x['id']} {ui.account_label(x)}" for x in accts}
         pick = st.selectbox("Mode changes of", ids, format_func=lambda i: names.get(i, f"#{i}"), key="er_account")
@@ -641,16 +656,3 @@ def audit() -> None:
         df = tables.mode_changes_frame(modes)
         st.dataframe(df.style.map(lambda v: ui.tone_css(ui.mode_tone(v)), subset=["from_mode", "to_mode"]),
                      hide_index=True, column_config={"reason": st.column_config.TextColumn(width="large")})
-    with tabs[2]:
-        refused = call(a.get, "/audit", action="mode_change_refused", limit=50) or []
-        if refused:
-            st.dataframe(tables.refusals_frame(refused), hide_index=True)
-        else:
-            ui.empty("No refused mode changes.", ":material/check_circle:")
-    with tabs[3]:
-        errs = call(a.get, "/errors", limit=100) or []
-        if errs:
-            st.dataframe(tables.errors_frame(errs), hide_index=True,
-                         column_config={"message": st.column_config.TextColumn(width="large")})
-        else:
-            ui.empty("No errors recorded.", ":material/check_circle:")

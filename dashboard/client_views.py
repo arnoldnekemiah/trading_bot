@@ -12,7 +12,17 @@ from __future__ import annotations
 import streamlit as st
 
 from dashboard import fmt, ui
-from dashboard.common import account_badges, act, api, call, done, note
+from dashboard.common import (
+    account_badges,
+    act,
+    api,
+    call,
+    done,
+    note,
+    password_form,
+    rename_form,
+    risk_pct_input,
+)
 from dashboard.common import me as common_me
 
 STATUS_TEXT = {"pending": f"waiting for {ui.ADMIN} to activate it", "active": "active",
@@ -27,16 +37,12 @@ def _trading_card(a, x: dict, ceiling: float | None, offered: list[str]) -> None
         c = st.columns(2)
         with c[0]:
             st.markdown("**Risk per trade**")
-            default = x.get("default_risk_pct", ceiling)
-            use_default = st.checkbox(f"Default ({default:g}%)" if default else "Default",
-                                      value=x.get("risk_pct") is None, key=f"cdef_{aid}")
-            pct = st.number_input("My risk per trade %", min_value=0.01, max_value=float(ceiling or 100),
-                                  value=float(x.get("risk_pct") or ceiling or 0.5), step=0.05, key=f"cpct_{aid}",
-                                  disabled=use_default,
-                                  help="How much of the account's equity one trade may lose at its stop loss. Never "
-                                       f"more than {ui.ADMIN}'s setting.")
+            pct = risk_pct_input(x, ceiling, prefix="c", default_label="Default",
+                                 input_label="My risk per trade %",
+                                 input_help="How much of the account's equity one trade may lose at its stop loss. "
+                                            f"Never more than {ui.ADMIN}'s setting.")
             if st.button("Save risk", key=f"csave_{aid}", icon=":material/save:"):
-                act(a.patch, f"/accounts/{aid}", {"risk_pct": None if use_default else pct}, "Risk saved.")
+                act(a.patch, f"/accounts/{aid}", {"risk_pct": pct}, "Risk saved.")
         with c[1]:
             st.markdown("**Pairs**")
             st.caption("Offered to your account: " + (", ".join(offered) or "none yet") + ". The bot trades its rule "
@@ -50,14 +56,10 @@ def _mt5_card(a, x: dict) -> None:
                    f"{fmt.money(x.get('equity'), x.get('currency') or '')}")
         c = st.columns(2)
         with c[0]:
-            label = st.text_input("Name", x.get("label") or "", key=f"clabel_{x['id']}")
-            if st.button("Rename", key=f"crename_{x['id']}", icon=":material/badge:",
-                         disabled=not label.strip() or label.strip() == (x.get("label") or "")):
-                act(a.patch, f"/accounts/{x['id']}", {"label": label.strip()}, "Account renamed.")
-        with c[1], st.form(f"pw_{x['id']}", border=False, clear_on_submit=True):
-            pw = st.text_input("New MT5 password", type="password", help="After you changed it at Exness.")
-            if st.form_submit_button("Replace MT5 password", icon=":material/key:") and pw:
-                act(a.post, f"/accounts/{x['id']}/password", {"password": pw}, "MT5 password replaced.")
+            rename_form(a, x, f"/accounts/{x['id']}", prefix="c", saved="Account renamed.")
+        with c[1]:
+            password_form(a, x, form_key=f"pw_{x['id']}", help="After you changed it at Exness.",
+                          saved="MT5 password replaced.")
 
 
 def _connect_form(a) -> None:

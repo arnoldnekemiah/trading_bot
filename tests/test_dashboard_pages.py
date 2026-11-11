@@ -43,6 +43,14 @@ def _posted(at: AppTest, path: str) -> list:
     return [body for p, body in at.session_state["api"].posted if p == path]
 
 
+def _tab(at: AppTest, key: str, label: str) -> AppTest:
+    """Open one tab of a lazily run tab group (FR-57: only the selected tab's content and requests run)."""
+    at.session_state[key] = label
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    return at
+
+
 @pytest.mark.parametrize("name", ADMIN_PAGES)
 def test_page_renders_with_data(name):
     at = _run(name)
@@ -384,11 +392,11 @@ def test_scalping_button_asks_to_confirm_and_posts_once():
 
 def test_lab_and_drift_show_the_evidence_and_the_significance():
     at = _run("strategy_views.lab_drift")
-    frames = [d.value for d in at.dataframe]
-    lab = next(f for f in frames if "p best-of-N" in f.columns)
+    lab = next(d.value for d in at.dataframe if "p best-of-N" in d.value.columns)
     assert set(lab["verdict"]) >= {"holds up", "weak evidence", "not better than chance", "too few trades",
                                    "FAILED the holdout", "FAILED out of sample"}
-    drift = next(f for f in frames if "z" in f.columns)
+    _tab(at, "ld_tabs", "Drift")
+    drift = next(d.value for d in at.dataframe if "z" in d.value.columns)
     assert "significantly below" in set(drift["status"])
     at.button(key="drift_go_risk").click().run()
     assert at.session_state["goto"] == {"page": "risk_limits"}
@@ -503,6 +511,7 @@ def test_users_page_lists_everyone_with_kpis_and_a_panel():
     assert any("cy@example.com" in d.value["email"].tolist() for d in at.dataframe)
     assert next(m for m in at.metric if m.label == "Logins locked").value == "1"
     assert [t.label for t in at.tabs][:5] == ["Access", "Login & security", "Role", "Activity", "Suspend / withdraw"]
+    _tab(at, f"utabs_{at.session_state['user_pick']}", "Activity")
     assert any("account_connected" in d.value.get("action", []).tolist() for d in at.dataframe
                if "action" in d.value.columns)
 
@@ -695,13 +704,17 @@ def test_a_refused_session_returns_to_the_login_with_the_reason():
     login page."""
 
     def page() -> None:
+        from types import SimpleNamespace
+
         import httpx
         import streamlit as st
 
+        from dashboard import client
         from dashboard.client import Api, ApiError
 
-        real = httpx.request
-        httpx.request = lambda *a, **k: httpx.Response(401, json={"detail": "your access is suspended"})
+        real = client._http  # the dashboard's one HTTP client (FR-57): answer 401 in its place
+        client._http = lambda: SimpleNamespace(
+            request=lambda *a, **k: httpx.Response(401, json={"detail": "your access is suspended"}))
         st.session_state["token"] = "t"
         st.session_state["tg_code"] = {"code": "t_x"}
         try:
@@ -709,7 +722,7 @@ def test_a_refused_session_returns_to_the_login_with_the_reason():
         except ApiError as e:
             st.write(str(e))
         finally:
-            httpx.request = real
+            client._http = real
 
     at = AppTest.from_function(page, default_timeout=30)
     at.run()
@@ -719,17 +732,19 @@ def test_a_refused_session_returns_to_the_login_with_the_reason():
 
 def test_an_unreachable_api_keeps_the_session(monkeypatch):
     """FR-54: an API restart used to log every user out (password and 2FA again)."""
+    from types import SimpleNamespace
+
     import httpx
 
     def down(*args, **kwargs):
         raise httpx.ConnectError("connection refused")
 
-    monkeypatch.setattr(httpx, "request", down)
     # the page tests above replace Api.from_session with the demo: this one needs the real client again
     import streamlit as st
 
     from dashboard import client
 
+    monkeypatch.setattr(client, "_http", lambda: SimpleNamespace(request=down, get=down))
     monkeypatch.setattr(client.Api, "from_session", classmethod(
         lambda cls: cls("http://api.invalid", st.session_state.get("token"), st.session_state.get("account_id"))))
     at = AppTest.from_file("../dashboard/app.py", default_timeout=30)
@@ -1141,7 +1156,7 @@ def test_analyze_needs_the_bot_and_keeps_no_old_reading_when_it_fails():
 
 
 def test_a_drifting_pair_is_switched_off_from_the_drift_tab_at_once():
-    at = _run("strategy_views.lab_drift")
+    at = _tab(_run("strategy_views.lab_drift"), "ld_tabs", "Drift")
     key = "drift_off_order_block_GBPUSD"  # live, significantly below its backtest, still switched on
     assert at.button(key=key).label == "Switch off Order blocks GBPUSD"
     assert not _has_button(at, "drift_off_session_breakout_XAUUSD")  # too few trades: not significant
@@ -1153,7 +1168,7 @@ def test_a_drifting_pair_is_switched_off_from_the_drift_tab_at_once():
 
 
 def test_the_drift_switch_off_needs_the_bot():
-    at = _run("strategy_views.lab_drift", sim={"online": False})
+    at = _tab(_run("strategy_views.lab_drift", sim={"online": False}), "ld_tabs", "Drift")
     assert at.button(key="drift_off_order_block_GBPUSD").disabled
 
 

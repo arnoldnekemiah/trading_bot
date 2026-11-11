@@ -284,6 +284,24 @@ class Bus:
         payload = json.loads(raw)
         return payload if float(payload.get("expires_ts", 0)) > time.time() else None
 
+    # ------------------------------------------------------------------ closes the bot sent itself (FR-57)
+
+    @property
+    def closes_key(self) -> str:
+        return f"{self.namespace}:closes"
+
+    def remember_close(self, ticket: int, reason: str, requested: float | None = None) -> None:
+        """Why the bot closed a position (time, stale, stop, close_all) and the price it asked for, kept until the
+        close is journalled: a restart in between used to lose it and record the broker's bare "expert"."""
+        self.r.hset(self.closes_key, str(ticket), json.dumps({"reason": reason, "requested": requested}))
+        self.r.expire(self.closes_key, 7 * 86400)
+
+    def remembered_closes(self) -> dict[int, dict]:
+        return {int(k): json.loads(v) for k, v in (self.r.hgetall(self.closes_key) or {}).items()}
+
+    def forget_close(self, ticket: int) -> None:
+        self.r.hdel(self.closes_key, str(ticket))
+
     # ------------------------------------------------------------------ assistant usage per day (FR-56)
 
     def usage_key(self, day: str) -> str:

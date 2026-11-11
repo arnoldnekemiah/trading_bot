@@ -30,6 +30,7 @@ from dashboard.common import (
     is_admin,
     last_result,
     pending_panel,
+    symbol_filter,
 )
 
 # --------------------------------------------------------------------------- Live (FR-19)
@@ -81,8 +82,12 @@ def _next_event(state: dict) -> str:
     return "No high-impact event ahead in the calendar."
 
 
-def _approvals(a: Api) -> None:
-    """Yes/No requests first on the page: they expire within minutes."""
+def _approvals(a: Api, state: dict) -> None:
+    """Yes/No requests first on the page: they expire within minutes. Asked for only while the bot says some are
+    waiting (`pending_approvals` in its state, FR-57): the Live page made this request every 2 seconds per open
+    tab, nearly always for an empty list."""
+    if not state.get("pending_approvals"):
+        return
     approvals = call(a.get, "/approvals") or []
     if not approvals:
         return
@@ -236,7 +241,7 @@ def live() -> None:
         if state:
             ui.badges(tables.fidelity_items(state))  # FR-46 / FR-50: how faithfully it runs today
         _stale_warning(s, state)
-        _approvals(a)
+        _approvals(a, state)
 
         c = st.columns(5)
         if online:
@@ -256,7 +261,7 @@ def live() -> None:
         ui.kpi(c[3], "Open trades", f"{budget.get('open_trades', 0)} / {budget.get('max_open_trades') or '-'}")
         per_sym, scalp_sym = today.get("trades_today") or {}, today.get("scalp_trades_today") or {}
         ui.kpi(c[4], "Trades today", sum(per_sym.values()) + sum(scalp_sym.values()),
-               help=_trades_today_help(state.get("ai_limits") or {}))
+               help=_trades_today_help(tables.bot_limits(state)))
 
         if state.get("risk_missing"):
             st.warning("Risk limits are not set, so Approve and Auto stay disabled. " +
@@ -449,13 +454,12 @@ def _range_filters(prefix: str) -> tuple[str, str | None, str | None, str | None
         c = st.columns([1, 2, 1], vertical_alignment="bottom")
         kind = c[0].segmented_control("Trades", ["live", "paper"], default="live", key=f"{prefix}_kind") or "live"
         rng = c[1].date_input("Period", (date.today() - timedelta(days=30), date.today()), key=f"{prefix}_range")
-        syms = tables.symbol_choices([{"data": {"symbols": v}} for v in reads.enabled(a).values()])
-        sym = c[2].selectbox("Symbol", ["all", *syms], key=f"{prefix}_sym")
+        sym = symbol_filter(c[2], a, f"{prefix}_sym")
     start = end = None
     if isinstance(rng, tuple) and len(rng) == 2:
         start = datetime.combine(rng[0], time.min, UTC).isoformat()
         end = datetime.combine(rng[1], time.max, UTC).isoformat()
-    return kind, start, end, None if sym == "all" else sym
+    return kind, start, end, sym
 
 
 # --------------------------------------------------------------------------- Analytics (FR-20)
@@ -491,7 +495,7 @@ def analytics() -> None:
     ui.header("Analytics", "Closed trades in the period: how often it wins, how much, and where the result comes "
                            "from.")
     kind, start, end, sym = _range_filters("an")
-    m = call(a.get, "/stats", kind=kind, start=start, end=end, symbol=sym)
+    m = call(reads.stats, a, kind, start, end, sym)  # with its result curve, kept a minute per period (FR-57)
     if not m:
         return
     if not m.get("trades"):
@@ -509,18 +513,15 @@ def analytics() -> None:
            else "-")
 
     with st.container(border=True):
-        # the bot's own trades only: deposits, withdrawals and manual trades are not in this curve
-        tr = pd.DataFrame(call(a.get, "/trades", kind=kind, status="closed", start=start, end=end, symbol=sym,
-                               limit=20000) or [])
-        if len(tr):
-            tr = tr.sort_values("close_time")
-            x = [fmt.local(t, False) for t in tr["close_time"]]
+        # the bot's own trades only: deposits, withdrawals and manual trades are not in this curve. It comes with
+        # the statistics (GET /stats?curve=1): the page no longer asks for up to 20,000 trade rows to draw it
+        curve = m.get("curve") or {}
+        if curve.get("t"):
+            x = [fmt.local(t, False) for t in curve["t"]]
             if kind == "live":
-                net = tr.reindex(columns=["profit", "commission", "swap"]).fillna(0).sum(axis=1).cumsum()
-                fig = charts.equity_curve(x, net.round(2).tolist(), "Bot net result (its own trades)",
-                                          "account currency")
+                fig = charts.equity_curve(x, curve["y"], "Bot net result (its own trades)", "account currency")
             else:
-                fig = charts.equity_curve(x, tr["r_multiple"].cumsum().tolist(), "Cumulative R (paper)", "R")
+                fig = charts.equity_curve(x, curve["y"], "Cumulative R (paper)", "R")
             st.plotly_chart(fig, theme="streamlit")
 
     ui.card_title("Where the result comes from")
@@ -638,10 +639,9 @@ def signals() -> None:
                          "ones explain a quiet day.")
     with st.container(border=True):
         c = st.columns([1, 1], vertical_alignment="bottom")
-        syms = tables.symbol_choices([{"data": {"symbols": v}} for v in reads.enabled(a).values()])
-        sym = c[0].selectbox("Symbol", ["all", *syms], key="sg_sym")
+        sym = symbol_filter(c[0], a, "sg_sym")
         limit = c[1].number_input("Rows", min_value=50, max_value=2000, value=200, step=50, key="sg_limit")
-    rows = call(a.get, "/signals", symbol=None if sym == "all" else sym, limit=int(limit)) or []
+    rows = call(a.get, "/signals", symbol=sym, limit=int(limit)) or []
     if not rows:
         ui.empty("No signals yet. The bot checks each closed candle in Watch, Approve and Auto; signals appear when "
                  "a strategy's rules are met inside its entry hours.", ":material/notifications_none:")

@@ -373,13 +373,18 @@ def lab_drift() -> None:
                              "look like the backtest.")
     last_result()  # the answer to a Switch off sent from the Drift tab
     pending_panel()
-    tabs = st.tabs(["Lab evidence", "Drift", "Backtest vs live"], key="ld_tabs")
+    # only the selected tab runs (FR-57): every tab used to be computed on every rerun, so each click on the lab
+    # table also asked the API for the drift of every pair and a backtest comparison (up to 100,000 trades each)
+    tabs = st.tabs(["Lab evidence", "Drift", "Backtest vs live"], key="ld_tabs", on_change="rerun")
     with tabs[0]:
-        _lab_evidence(a)
+        if tabs[0].open:
+            _lab_evidence(a)
     with tabs[1]:
-        _drift(a)
+        if tabs[1].open:
+            _drift(a)
     with tabs[2]:
-        _backtest_vs_live(a)
+        if tabs[2].open:
+            _backtest_vs_live(a)
 
 
 # --------------------------------------------------------------------------- Config editor (FR-22)

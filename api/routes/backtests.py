@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from api.auth import require_admin
 from api.deps import repo
 from bot.analytics.metrics import compare, summarize
-from bot.analytics.scorecards import ai_scorecard_from_repo, drift_check
+from bot.analytics.scorecards import drift_check
 from bot.bus import OWNER_ACCOUNT
 from bot.config import RiskConfig, load_risk_config
 from db.repo import row_to_dict
@@ -70,8 +70,3 @@ def drift(request: Request, days: int = 90) -> list[dict]:
     """FR-23: closed live/paper results per strategy/pair against that pair's newest backtest."""
     return drift_check(_owner(request), _risk(request).drift_tolerance, datetime.now(UTC), days)
 
-
-@router.get("/scorecards/ai")
-def ai_scorecard(request: Request, days: int = 30) -> list[dict]:
-    """FR-36: the AI scanner's ideas by symbol and grade, live and paper."""
-    return ai_scorecard_from_repo(_owner(request), datetime.now(UTC), days)

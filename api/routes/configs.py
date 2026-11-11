@@ -70,14 +70,26 @@ def list_configs() -> list[str]:
     return sorted(CONFIG_MODELS)
 
 
-@router.get("/configs/{name}")
-def get_config(name: str, request: Request) -> dict:
-    _check_name(name)
+def _active(request: Request, name: str) -> dict:
     version, data = repo(request).active_config(name) or _seed(request, name)
     if name != "risk":  # crypto in an older version is not shown (never traded), so a save leaves it out
         data = without_crypto(data, name)
     # Postgres JSONB does not keep key order: return the model's canonical order for editing/diffs
     return {"name": name, "version": version, "data": {**validate_config(name, data).model_dump(), "version": version}}
+
+
+@router.get("/configs/active")
+def active_configs(request: Request) -> dict[str, dict]:
+    """Every config's active version in one answer: {name: {name, version, data}}, each exactly as
+    GET /configs/{name} gives it. The dashboard's pages read all of them (FR-57: it asked for the list and then
+    for each config, one request apiece). Declared before /configs/{name}, which would take "active" for a name."""
+    return {name: _active(request, name) for name in sorted(CONFIG_MODELS)}
+
+
+@router.get("/configs/{name}")
+def get_config(name: str, request: Request) -> dict:
+    _check_name(name)
+    return _active(request, name)
 
 
 @router.get("/configs/{name}/versions")

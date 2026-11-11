@@ -127,6 +127,13 @@ def strategies_by_symbol(configs: dict[str, list[str]]) -> dict[str, list[str]]:
     return out
 
 
+def bot_limits(state: dict) -> dict:
+    """The trade-frequency limits the bot publishes (trades per pair a day, their scope, scalps a day, open trades
+    per pair). Under `limits` (FR-57); a bot not restarted since then still publishes them as `ai_limits`, the
+    name from when only the AI scanner had such limits."""
+    return state.get("limits") or state.get("ai_limits") or {}
+
+
 def market_watch(state: dict, caps: dict[str, float | None], configs: dict[str, list[str]]) -> list[dict]:
     """One card per quoted instrument: prices, spread against its cap, trades today against the daily count (per
     pair, or per strategy and pair under trades_per_day_scope "strategy_pair", FR-46), a pause for a wide spread,
@@ -135,7 +142,7 @@ def market_watch(state: dict, caps: dict[str, float | None], configs: dict[str, 
     today = (state.get("today") or {}).get("trades_today") or {}
     scalp_today = (state.get("today") or {}).get("scalp_trades_today") or {}
     scalping = set(state.get("scalping") or [])
-    lim = state.get("ai_limits") or {}
+    lim = bot_limits(state)
     per_strategy = lim.get("rule_trades_scope") == "strategy_pair"
     paused = set(state.get("spread_paused") or {})
     open_syms = {p.get("symbol") for p in state.get("positions") or [] if p.get("ours")}
@@ -267,20 +274,10 @@ def lab_tone(cell: str) -> str:
     return "gray"
 
 
-def fidelity_text(state: dict) -> str:
-    """One line on how faithfully the bot is running today (FR-46, FR-50): candles seen too late, MT5 link losses,
-    pairs paused for a wide spread, the rollover its time exits follow."""
-    paused = state.get("spread_paused") or {}
-    parts = [f"{state.get('missed_candles', 0)} missed candle(s)",
-             f"{state.get('disconnects_today', 0)} MT5 disconnect(s) today",
-             ("paused for spread: " + ", ".join(sorted(paused))) if paused else "no pair paused for spread"]
-    if state.get("rollover_utc"):
-        parts.append(f"rollover {state['rollover_utc']} UTC ({state.get('trading_day', 'utc')} day)")
-    return "Fidelity: " + " · ".join(parts) + "."
-
-
 def fidelity_items(state: dict) -> list[tuple]:
-    """The same as badges for the Live header strip: orange when something needs a look."""
+    """How faithfully the bot is running today (FR-46, FR-50), as badges for the Live header strip: candles seen
+    too late, MT5 link losses, pairs paused for a wide spread, the rollover its time exits follow. Orange when
+    something needs a look."""
     missed, drops = state.get("missed_candles") or 0, state.get("disconnects_today") or 0
     paused = sorted(state.get("spread_paused") or {})
     items = [(f"{missed} missed candle(s)", "orange" if missed else "gray", ":material/schedule:"),

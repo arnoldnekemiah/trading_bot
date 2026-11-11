@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from api.access import scope_for
 from api.auth import Principal, require_admin
 from api.deps import audit, bus, repo, send_command
-from api.routes.accounts import account_dict, check_ai_symbols, check_risk
+from api.routes.accounts import account_dict, accounts_context, check_ai_symbols, check_risk
 from api.routes.configs import reload_bots
 from api.routes.session import LOCK_AFTER, fail_key
 from bot.bus import OWNER_ACCOUNT, CommandType, EventType
@@ -116,13 +116,24 @@ def user_dict(u, factors: dict, n_accounts: int, lock: dict | None = None) -> di
             "locked": bool((lock or {}).get("locked")), "lock_seconds": (lock or {}).get("seconds")}
 
 
+def _locks(request: Request, emails: list[str]) -> dict[str, dict]:
+    """{email: is this login locked by failed attempts (FR-28 lockout), and for how many more seconds}, for all
+    of them in one Redis round trip (FR-57: the Users page asked once or twice per user on every rerun)."""
+    pipe = bus(request).r.pipeline()
+    for email in emails:
+        key = fail_key(email)
+        pipe.get(key)
+        pipe.ttl(key)
+    raw, out = pipe.execute(), {}
+    for n, email in enumerate(emails):
+        count, ttl = raw[2 * n], raw[2 * n + 1]
+        locked = count is not None and int(count) >= LOCK_AFTER
+        out[email] = {"locked": locked, "seconds": ttl if locked and ttl and ttl > 0 else None}
+    return out
+
+
 def _lock(request: Request, email: str) -> dict:
-    """Is this login locked by failed attempts (FR-28 lockout), and for how many more seconds."""
-    r, key = bus(request).r, fail_key(email)
-    n = r.get(key)
-    locked = n is not None and int(n) >= LOCK_AFTER
-    ttl = r.ttl(key) if locked else None
-    return {"locked": locked, "seconds": ttl if ttl and ttl > 0 else None}
+    return _locks(request, [email])[email]
 
 
 def _one_user(request: Request, user_id: int) -> dict:
@@ -164,7 +175,9 @@ def list_users(request: Request, p: Principal = Depends(require_admin)) -> list[
     factors, counts = r.auth_factors(), {}
     for a in r.accounts():
         counts[a.user_id] = counts.get(a.user_id, 0) + 1
-    return [user_dict(u, factors, counts.get(u.id, 0), _lock(request, u.email)) for u in r.users()]
+    users = r.users()
+    locks = _locks(request, [u.email for u in users])
+    return [user_dict(u, factors, counts.get(u.id, 0), locks[u.email]) for u in users]
 
 
 @router.post("/users")
@@ -329,7 +342,9 @@ def list_accounts(request: Request, p: Principal = Depends(require_admin)) -> li
     r = repo(request)
     emails = {u.id: u.email for u in r.users()}
     with_secret = r.accounts_with_secret()
-    return [{**account_dict(request, a, with_secret), "user_email": emails.get(a.user_id)} for a in r.accounts()]
+    accts = r.accounts()
+    ctx = accounts_context(request, accts)
+    return [{**account_dict(request, a, with_secret, ctx), "user_email": emails.get(a.user_id)} for a in accts]
 
 
 @router.post("/accounts/{account_id}/activate")

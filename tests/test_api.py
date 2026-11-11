@@ -279,11 +279,12 @@ def test_scorecard_routes(stack):
         repo.update_trade(tid, status="closed", close_time=now - timedelta(hours=1), close_price=1.11,
                           close_reason="tp", profit=0.0, commission=0.0, swap=0.0, r_multiple=1.0)
     h = headers(client)
-    ai = client.get("/scorecards/ai", headers=h)
-    assert ai.status_code == 200 and ai.json()[0]["trades"] == 3 and ai.json()[0]["grade"] == "?"
     drift = client.get("/scorecards/drift", headers=h)
     assert drift.status_code == 200 and drift.json()[0]["kind"] == "paper" and drift.json()[0]["run_id"] is None
-    assert client.get("/scorecards/ai").status_code == 401
+    assert client.get("/scorecards/drift").status_code == 401
+    # FR-57: the AI scorecard routes went with AI trading (FR-44); nothing called them
+    assert client.get("/scorecards/ai", headers=h).status_code == 404
+    assert client.get("/ai-scorecard", headers=h).status_code == 404
 
 
 def test_crypto_is_not_an_option_in_the_config_editor_or_the_instruments(stack):
