@@ -12,36 +12,50 @@ from datetime import UTC, datetime, timedelta
 from loguru import logger
 
 from bot.analysis import ai_trading, forex_open
+from bot.config import parse_hhmm
 from bot.news import pre_news_warnings
 from bot.telegram_text import briefing_text, chunks, format_daily_summary
 
 
 class ScheduleMixin:
     async def watchdog(self, app, every_s: float = 10) -> None:
-        stale = False
         while True:
             await asyncio.sleep(every_s)
-            state = None
-            try:
-                age = await asyncio.to_thread(self.bus.heartbeat_age)
-                state = await asyncio.to_thread(self.bus.read_state)
-            except Exception as e:
-                age = None
-                logger.error("watchdog cannot read redis: {}", e)
-            alive = age is not None and age <= self.settings.heartbeat_stale_s
-            mt5 = self.mt5_watch.check(state, alive, time.time())
-            if mt5:
-                await self.send(app, mt5)
-            for key, text in pre_news_warnings(state, datetime.now(UTC), self.tz):
-                await self.send(app, text, key=key, window_s=3 * 3600)
-            is_stale = age is None or age > self.settings.heartbeat_stale_s
-            if is_stale and not stale:
-                await self.send(app, "🚨 Bot heartbeat lost"
-                                     f" ({'never seen' if age is None else f'{age:.0f}s'}). Positions keep their "
-                                     "broker-side SL/TP; the bot will boot in Off when it restarts.")
-            elif stale and not is_stale:
-                await self.send(app, "💚 Bot heartbeat is back (mode Off after a restart).")
-            stale = is_stale
+            await self.watchdog_once(app)
+
+    async def watchdog_once(self, app) -> None:
+        """One look at the bot from outside. Three different things, each said as what it is: Redis cannot be
+        read (the bot's state is unknown, not "heartbeat lost"), the bot stopped answering, MT5 is disconnected."""
+        state = None
+        try:
+            hb = await asyncio.to_thread(self.bus.heartbeat)
+            state = await asyncio.to_thread(self.bus.read_state)
+        except Exception as e:
+            logger.error("watchdog cannot read redis: {}", e)
+            if not getattr(self, "_redis_down", False):
+                self._redis_down = True
+                await self.send(app, "🚨 Cannot reach Redis: the bot's state is unknown and commands cannot reach "
+                                     "it. Positions keep their broker-side SL/TP.")
+            return
+        if getattr(self, "_redis_down", False):
+            self._redis_down = False
+            await self.send(app, "💚 Redis is reachable again.")
+        age = None if hb is None else time.time() - hb["ts"]
+        alive = age is not None and age <= self.settings.heartbeat_stale_s
+        mt5 = self.mt5_watch.check(state, alive, time.time())
+        if mt5:
+            await self.send(app, mt5)
+        for key, text in pre_news_warnings(state, datetime.now(UTC), self.tz):
+            await self.send(app, text, key=key, window_s=3 * 3600)
+        was_stale = getattr(self, "_bot_stale", False)
+        if not alive and not was_stale:
+            await self.send(app, "🚨 Bot heartbeat lost"
+                                 f" ({'never seen' if age is None else f'{age:.0f}s'}). Positions keep their "
+                                 "broker-side SL/TP; the bot will boot in Off when it restarts.")
+        elif was_stale and alive:
+            mode = str((hb or {}).get("mode") or "?").upper()
+            await self.send(app, f"💚 Bot heartbeat is back (mode {mode}).")
+        self._bot_stale = not alive
 
     async def send_briefing(self, app) -> None:
         now = datetime.now(UTC)
@@ -62,7 +76,12 @@ class ScheduleMixin:
         hhmm = (getattr(self.settings, "briefing_utc", "") or "").strip()
         if not hhmm:
             return
-        h, m = (int(x) for x in hhmm.split(":"))
+        try:
+            h, m = parse_hhmm(hhmm)
+        except ValueError:  # a mistyped time used to end this job without a word
+            await self.send(app, f"⚠️ BRIEFING_UTC is \"{hhmm}\", which is not a time (HH:MM): no morning "
+                                 "briefing until it is corrected in .env. /briefing still works.")
+            return
         while True:
             now = datetime.now(UTC)
             nxt = now.replace(hour=h, minute=m, second=0, microsecond=0)
@@ -106,8 +125,6 @@ class ScheduleMixin:
         return True
 
     async def daily_summary(self, app) -> None:
-        from bot.analytics.metrics import summarize
-
         h, m = (int(x) for x in self.summary_utc.split(":"))
         while True:
             now = datetime.now(UTC)
@@ -115,15 +132,24 @@ class ScheduleMixin:
             if nxt <= now:
                 nxt += timedelta(days=1)
             await asyncio.sleep((nxt - now).total_seconds())
-            start = nxt.replace(hour=0, minute=0)
-            try:
-                live = await asyncio.to_thread(self.repo.trades_frame, kind="live", status="closed", start=start)
-                paper = await asyncio.to_thread(self.repo.trades_frame, kind="paper", status="closed", start=start)
-                await self.send(app, format_daily_summary(summarize(live), summarize(paper), f"{start:%Y-%m-%d}"))
-                await self.send_report(app, start, nxt, "Daily report", f"Daily report {start:%Y-%m-%d}")
-            except Exception as e:
-                logger.error("daily summary failed: {}", e)
+            await self.send_daily_summary(app, nxt)
             await self.send_drift(app)
+
+    async def send_daily_summary(self, app, at: datetime) -> None:
+        """The summary for the 24 hours that end at `at`: the administrator's own trades CLOSED in that window, so
+        every closed trade is in exactly one daily summary (it used to count trades opened since midnight, which
+        left out a trade opened yesterday and closed today, and any trade closed after the summary time)."""
+        from bot.analytics.metrics import summarize
+
+        start = at - timedelta(days=1)
+        try:
+            window = {"status": "closed", "closed_start": start, "closed_end": at, "limit": 100_000}
+            live = await asyncio.to_thread(lambda: self.own.trades_frame(kind="live", **window))
+            paper = await asyncio.to_thread(lambda: self.own.trades_frame(kind="paper", **window))
+            await self.send(app, format_daily_summary(summarize(live), summarize(paper), f"{at:%Y-%m-%d}"))
+            await self.send_report(app, start, at, "Daily report", f"Daily report {at:%Y-%m-%d}", by="close")
+        except Exception as e:
+            logger.error("daily summary failed: {}", e)
 
     def drift_tolerance(self) -> dict[str, float]:
         from bot.config import RiskConfig, load_risk_config
@@ -137,7 +163,7 @@ class ScheduleMixin:
         from bot.analytics.scorecards import drift_check, format_drift
 
         try:
-            rows = await asyncio.to_thread(drift_check, self.repo, self.drift_tolerance(), datetime.now(UTC))
+            rows = await asyncio.to_thread(drift_check, self.own, self.drift_tolerance(), datetime.now(UTC))
             out = format_drift(rows)
             if out:
                 await self.send(app, out[0], buttons=out[1] or None)

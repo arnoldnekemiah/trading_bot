@@ -18,7 +18,9 @@ from dashboard.demo import DemoApi
 if "demo_role" not in st.session_state:
     st.session_state["demo_role"] = "client" if st.query_params.get("role") == "client" else "admin"
 role = st.session_state["demo_role"]
-client.Api.from_session = classmethod(lambda cls: DemoApi(role=role))  # every page reads the canned data
+if "api" not in st.session_state:  # one for the session: it remembers the mode and switches the buttons set
+    st.session_state["api"] = DemoApi(role=role)
+client.Api.from_session = classmethod(lambda cls: st.session_state["api"])  # every page reads the canned data
 st.session_state["demo"] = True
 st.session_state["me"] = DemoApi(role=role).me()
 st.session_state["role"] = role

@@ -60,7 +60,11 @@ def _mt5_card(a, x: dict) -> None:
 
 
 def _connect_form(a) -> None:
-    with ui.card("Connect an MT5 account"), st.form("connect", border=False, clear_on_submit=False):
+    # the form's key changes after every successful connect, so the browser tab forgets what was typed: the MT5
+    # password must not stay in the widget state once it is sealed on the server (FR-54). A refused connect keeps
+    # the fields, so a typo does not mean typing everything again.
+    n = st.session_state.get("connect_n", 0)
+    with ui.card("Connect an MT5 account"), st.form(f"connect_{n}", border=False, clear_on_submit=False):
         st.caption("Exness only for now; start with a demo account. Your MT5 password is encrypted at once so that "
                    "only the trading server can use it: nobody can read it back, not even here.")
         c = st.columns(2)
@@ -73,6 +77,7 @@ def _connect_form(a) -> None:
                 st.error("Fill in every field; the login is the account number.", icon=":material/error:")
             elif call(a.post, "/accounts", {"label": label, "mt5_login": int(login.strip()), "mt5_server": server,
                                             "password": pw}):
+                st.session_state["connect_n"] = n + 1
                 done(f"Connected. {ui.ADMIN.capitalize()} activates it; the bot then starts in Off.")
 
 

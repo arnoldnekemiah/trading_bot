@@ -261,6 +261,29 @@ class Bus:
             self.r.zrem(self.approvals_index, *ids)
         return list(ids)
 
+    # ------------------------------------------------------------------ pending confirms (FR-54)
+
+    def confirm_key(self, token: str) -> str:
+        return f"{self.namespace}:confirm:{token}"
+
+    def put_confirm(self, token: str, payload: dict, ttl_s: int) -> None:
+        """Park an action that waits for a Confirm button. It expires by itself after `ttl_s`."""
+        self.r.set(self.confirm_key(token), json.dumps({**payload, "expires_ts": time.time() + ttl_s}, default=str),
+                   ex=ttl_s)
+
+    def peek_confirm(self, token: str) -> dict | None:
+        """A parked action without claiming it (who asked for it), None when it is gone."""
+        raw = self.r.get(self.confirm_key(token))
+        return json.loads(raw) if raw else None
+
+    def take_confirm(self, token: str) -> dict | None:
+        """Atomically claim a parked action: a second tap, or a tap after the expiry, gets None."""
+        raw = self.r.getdel(self.confirm_key(token))
+        if not raw:
+            return None
+        payload = json.loads(raw)
+        return payload if float(payload.get("expires_ts", 0)) > time.time() else None
+
     # ------------------------------------------------------------------ events / commands
 
     def publish_event(self, type_: EventType, data: dict | None = None) -> None:

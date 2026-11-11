@@ -49,6 +49,7 @@ LOCAL_NO_RESULT = -1  # order_send returned None (see last_error)
 LOCAL_DISCONNECTED = -2
 LOCAL_REFUSED = -3  # refused by our own checks
 LOCAL_UNKNOWN = -4  # order_send raised (bridge timeout): the request may have reached the server, result lost
+LOCAL_ACCOUNT_REFUSED = -5  # never sent: the terminal is on another login, or on a live account that is not allowed
 
 NAMES = {v: k for k, v in globals().items() if k.isupper() and isinstance(v, int)}
 

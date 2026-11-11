@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 
 from bot.config import PARAMS_BY_STRATEGY, deep_merge, load_risk_config, validate_config
-from bot.strategy_admin import active_or_seed, nest_params, set_symbols
+from bot.strategy_admin import ConfigChangeRefused, active_or_seed, nest_params, set_symbols
 
 OPTIONS: tuple[dict, ...] = (
     {"strategy": "scalp_reversion", "symbol": "XAUUSD", "key": "gold", "title": "Scalping on Gold",
@@ -117,6 +117,9 @@ def set_scalping(repo, strategy: str, symbol: str, enabled: bool, *, config_dir,
     note = (f"lab {lab.get('verdict')}" if lab else "lab not run") if enabled else None
     _, data = active_or_seed(repo, strategy, config_dir)
     current = [str(s).upper() for s in data.get("symbols") or []]
+    if enabled == (sym in current):  # a second tap, or an old button: no duplicate config version (FR-54)
+        raise ConfigChangeRefused(f"{sym} scalping ({strategy.replace('_', ' ')}) is already "
+                                  f"{'on' if enabled else 'off'}")
     symbols = [*current, sym] if enabled and sym not in current else [s for s in current if enabled or s != sym]
     params = pair_params(o, lab) if enabled and sym not in current else {}
     version, _ = set_symbols(repo, strategy, symbols, from_yaml=True, overrides={sym: params} if params else None,

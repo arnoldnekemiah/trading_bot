@@ -8,7 +8,7 @@ lenient path for Watch-mode paper signals (no sizing, unset spread limits skippe
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from enum import StrEnum
 from typing import Protocol
@@ -65,6 +65,21 @@ def day_start(now: datetime, trading_day: str, rollover_utc: str) -> datetime:
     h, m = parse_hhmm(rollover_utc)
     roll = midnight.replace(hour=h, minute=m)
     return roll if roll <= now else roll - timedelta(days=1)
+
+
+def trading_date(start: datetime, trading_day: str, rollover_utc: str) -> date:
+    """The calendar date of the trading day that begins at `start`. A broker day that rolls over in the evening
+    (21:00 UTC is the server's midnight) carries the next UTC date: the day that begins Sunday 21:00 is Monday."""
+    if trading_day != "broker":
+        return start.date()
+    return (start + timedelta(days=1)).date() if parse_hhmm(rollover_utc) >= (12, 0) else start.date()
+
+
+def week_start(now: datetime, trading_day: str, rollover_utc: str) -> datetime:
+    """The start of Monday's trading day of the week `now` is in (FR-49 weekly loss limit). With the broker day
+    that is the rollover on Sunday evening, so Monday's trades count for the week they are in (FR-54)."""
+    start = day_start(now, trading_day, rollover_utc)
+    return start - timedelta(days=trading_date(start, trading_day, rollover_utc).weekday())
 
 
 class Verdict(StrEnum):

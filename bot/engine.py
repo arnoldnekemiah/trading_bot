@@ -79,6 +79,7 @@ from bot.risk import (
     rollover_from_offset,
     split_trade_counts,
     spread_points,
+    week_start,
     weekend_blocked,
 )
 from bot.strategies import STRATEGIES, MarketData, Strategy
@@ -96,6 +97,23 @@ EXTRA_QUOTE_S = 15.0  # watchlist pairs no strategy trades (AI-only): Market wat
 INFRA_ERRORS = (redis.exceptions.ConnectionError, redis.exceptions.TimeoutError, sa_exc.OperationalError,
                 sa_exc.InterfaceError, sa_exc.TimeoutError)
 HEALTHCHECK_EVERY_S = 60
+# commands that can send an order: an unexpected fault in one of them falls back to Off, as a fault in the loop does
+ORDER_COMMANDS = frozenset({CommandType.APPROVE, CommandType.EXECUTE_SETUP, CommandType.MANUAL_TRADE,
+                            CommandType.AI_TRADE})
+# a close, partial close or stop move that failed is tried again after these waits (seconds), then every last one;
+# a closed market waits the last one at once (FR-54: no order every 0.5 s through a weekend)
+RETRY_BACKOFF_S = (1.0, 2.0, 5.0, 15.0, 30.0, 60.0)
+
+
+@dataclass
+class Retry:
+    """One position action that keeps failing: a due time exit, a partial close or a stop move."""
+
+    what: str
+    since: float
+    next_at: float
+    attempts: int = 0
+    last_error: str = ""
 
 
 def http_ping(url: str) -> None:
@@ -118,6 +136,20 @@ class Timers:
     state: float = 0.0
     account: float = 0.0
     access: float = 0.0
+
+
+@dataclass(frozen=True)
+class Entry:
+    """The outcome of Engine._entry. `live`: the signal at the price of now, or None when refused. `reason`: the
+    risk text ("0.02 lots risking ...") or why it was refused. `stage`: "market" (switch, instruments, spread
+    pause, price drift) or "risk" (limits and sizing); `force_off`: an account limit is breached."""
+
+    live: Signal | None
+    reason: str
+    volume: float = 0.0
+    tick: object | None = None
+    stage: str = ""
+    force_off: bool = False
 
 
 class Engine(AnalysisMixin, AiMixin):
@@ -160,6 +192,8 @@ class Engine(AnalysisMixin, AiMixin):
         self._decisions: dict[str, dict] = {}
         self._near_sent: set[tuple] = set()  # (day, strategy, symbol, level) already announced as "setup forming"
         self._strategy_failures: dict[tuple[str, str], int] = {}  # (strategy, symbol) -> faults in a row
+        # (position ticket, "close" | "partial" | "modify") -> the action that keeps failing and when to try again
+        self._retries: dict[tuple[int, str], Retry] = {}
         self.ai_auto = False  # AI scanner (FR-36): off at every boot, like the mode; only the owner switches it on
         # the AI scanner's entry plans waiting for their price (FR-41), id -> plan; in memory only, so a restart
         # (which boots in Off with the scanner off) drops them
@@ -639,13 +673,11 @@ class Engine(AnalysisMixin, AiMixin):
             self._login = acc.login
         start = self.day_start(now)
         if start != self._day:
-            first_day = self._day is None
             self._day = start
             self._day_start_equity = self.repo.first_equity_since(start) or acc.equity
             self._disconnects_today = 0
             self._sync_rollover()  # a new trading day: the broker's clock may have changed with daylight saving
-            if not first_day:
-                self._daily_drift_check(now)
+            self._daily_drift_check(now, start)
         w = self.wall()
         if w - self.t.peak >= 60:  # the recorded peak only grows with the 60 s equity snapshots
             self.t.peak = w
@@ -686,8 +718,7 @@ class Engine(AnalysisMixin, AiMixin):
 
     def week_start(self, now: datetime) -> datetime:
         """Monday's trading-day start of the week `now` is in (FR-49 weekly loss limit)."""
-        day = self.day_start(now)
-        return day - timedelta(days=day.weekday())
+        return week_start(now, self.risk_cfg.trading_day, self.rollover_utc())
 
     def bot_pnl(self, now: datetime, positions: list[Position], since: datetime | None = None) -> BotResult:
         """Today's result (or the result since `since`, e.g. the week's start) and the drawdown of the bot's OWN
@@ -945,23 +976,11 @@ class Engine(AnalysisMixin, AiMixin):
             self.repo.set_signal_status(signal.id, "paper")
             return
 
-        paused = self.spread_paused_reason(signal.symbol)
-        if paused:
-            self._signal_blocked(signal, event, paused)
-            return
-        live, why = self._at_market(signal, spec, tick)
-        if live is None:
-            self._signal_blocked(signal, event, why)
-            return
-        decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
-                               self._loss_per_lot(live), atr_ratio=self._vol_ratio(signal, cfg, bars),
-                               rollover_utc=self.rollover_utc())
-        if decision.verdict is Verdict.FORCE_OFF:
-            self._signal_blocked(signal, event, decision.reason)
-            self.modes.force_off(decision.reason)
-            return
-        if not decision.allowed:
-            self._signal_blocked(signal, event, decision.reason)
+        e = self._entry(signal, cfg, bars, spec=spec, tick=tick)
+        if e.live is None:
+            self._signal_blocked(signal, event, e.reason)
+            if e.force_off:
+                self.modes.force_off(e.reason)
             return
 
         if mode is Mode.APPROVE or ask:
@@ -969,14 +988,41 @@ class Engine(AnalysisMixin, AiMixin):
                 self._signal_blocked(signal, event, "an approval for this symbol is already pending")
                 return
             ttl = self.risk_cfg.approval_timeout_seconds
-            self.bus.put_approval(signal.id, {**event, "volume": decision.volume, "risk": decision.reason,
+            self.bus.put_approval(signal.id, {**event, "volume": e.volume, "risk": e.reason,
                                               "strategy": signal.strategy, "expires_in": ttl}, ttl)
-            self.repo.set_signal_status(signal.id, "pending", decision.reason)
-            self.bus.publish_event(EventType.APPROVAL_REQUEST, {**event, "volume": decision.volume,
-                                                                "risk": decision.reason, "expires_in": ttl,
+            self.repo.set_signal_status(signal.id, "pending", e.reason)
+            self.bus.publish_event(EventType.APPROVAL_REQUEST, {**event, "volume": e.volume,
+                                                                "risk": e.reason, "expires_in": ttl,
                                                                 "chart": chart})
             return
-        self.execute(live, decision.volume, self._magic_for(signal.strategy), actor="bot", tick=tick)
+        self.execute(e.live, e.volume, self._magic_for(signal.strategy), actor="bot", tick=e.tick)
+
+    def _entry(self, signal: Signal, cfg: StrategyConfig | None = None, bars: pd.DataFrame | None = None, *,
+               spec=None, tick=None, check_switch: bool = False) -> Entry:
+        """The one entry decision of every order path (FR-54): a strategy signal in Approve or Auto, the Yes on an
+        approval request, a confirmed setup and a manual trade. In this order: the pair's switch (`check_switch`:
+        a Yes on a request made before a brake switched the pair off), the account's instruments, a spread pause,
+        the price of NOW against the signal (drift), then the full risk check and the size. The size uses the
+        volatility ratio on every path, so a Yes sends the size its request showed."""
+        if check_switch and not self.bus.is_enabled(signal.strategy, signal.symbol):
+            return Entry(None, f"{signal.strategy.replace('_', ' ')} {signal.symbol} was switched off since the "
+                               "request", stage="market")
+        if why := self.not_offered(signal.symbol, ai=signal.strategy == AI_STRATEGY, strategy=signal.strategy):
+            return Entry(None, why, stage="market")
+        spec = spec or self.client.spec(signal.symbol)
+        tick = tick or self.client.tick(signal.symbol)
+        if why := self.spread_paused_reason(signal.symbol):
+            return Entry(None, why, stage="market")
+        live, why = self._at_market(signal, spec, tick)
+        if live is None:
+            return Entry(None, why, stage="market")
+        now = self.now()
+        decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now, signal.symbol), now,
+                               self.news, self._loss_per_lot(live), atr_ratio=self._vol_ratio(signal, cfg, bars),
+                               rollover_utc=self.rollover_utc())
+        if not decision.allowed:
+            return Entry(None, decision.reason, stage="risk", force_off=decision.verdict is Verdict.FORCE_OFF)
+        return Entry(live, decision.reason, decision.volume, tick, stage="risk")
 
     def _vol_ratio(self, signal: Signal, cfg: StrategyConfig | None, bars: pd.DataFrame | None) -> float | None:
         """The adaptive risk's volatility ratio (FR-49, risk config adaptive.high_vol_atr_ratio): the strategy's
@@ -1067,7 +1113,8 @@ class Engine(AnalysisMixin, AiMixin):
             return False, f"mode is {self.modes.mode.value}: switch to Approve or Auto first"
         if is_crypto(signal.symbol):
             return False, f"{signal.symbol}: {NO_CRYPTO}"
-        now = self.now()
+        if why := self.not_offered(signal.symbol, strategy=signal.strategy):  # a client account's instruments
+            return False, f"{why}; not sent"
         spec, tick = self.client.spec(signal.symbol), self.client.tick(signal.symbol)
         self.repo.add_signal(signal, self.modes.mode.value, "new")
         if bars is not None and len(bars):
@@ -1077,22 +1124,16 @@ class Engine(AnalysisMixin, AiMixin):
                  "strategy": signal.strategy}
         self.bus.publish_event(EventType.SIGNAL, event)
         head = f"{signal.side.value.upper()} {signal.symbol} @ {signal.entry} sl {signal.sl} tp {signal.tp}"
-        live, why = self._at_market(signal, spec, tick)
-        if live is None or (why := self.spread_paused_reason(signal.symbol)):
+        e = self._entry(signal, cfg, bars, spec=spec, tick=tick)
+        if e.live is None:
             self._charts.pop(signal.id, None)
-            self._signal_blocked(signal, event, why)
-            return False, f"{head}: not sent ({why})"
-        decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now, signal.symbol), now,
-                               self.news, self._loss_per_lot(live), rollover_utc=self.rollover_utc())
-        if not decision.allowed:
-            self._charts.pop(signal.id, None)
-            self._signal_blocked(signal, event, decision.reason)
-            if decision.verdict is Verdict.FORCE_OFF:
-                self.modes.force_off(decision.reason)
-            return False, f"{head}: not sent ({decision.reason})"
-        self.repo.set_signal_status(signal.id, "approved", decision.reason, decided_by=actor)
-        ok = self.execute(live, decision.volume, self._magic_for(signal.strategy), actor, tick=tick)
-        return ok, f"{head}: " + (f"sent, {decision.reason}" if ok else "order failed (see errors)")
+            self._signal_blocked(signal, event, e.reason)
+            if e.force_off:
+                self.modes.force_off(e.reason)
+            return False, f"{head}: not sent ({e.reason})"
+        self.repo.set_signal_status(signal.id, "approved", e.reason, decided_by=actor)
+        ok = self.execute(e.live, e.volume, self._magic_for(signal.strategy), actor, tick=e.tick)
+        return ok, f"{head}: " + (f"sent, {e.reason}" if ok else self._order_failed_text(signal.id))
 
     def _loss_per_lot(self, signal: Signal) -> float | None:
         try:
@@ -1113,7 +1154,11 @@ class Engine(AnalysisMixin, AiMixin):
             return False
         spec = self.client.spec(signal.symbol)
         t0 = time.perf_counter()
-        out = self.orders.open(signal, volume, magic, max_drift=max_drift_price(signal, spec, self.risk_cfg))
+        try:
+            out = self.orders.open(signal, volume, magic, max_drift=max_drift_price(signal, spec, self.risk_cfg))
+        except Exception as e:  # whatever failed, the signal is never left looking undecided (FR-54)
+            self.repo.set_signal_status(signal.id, "failed", f"error while sending: {e}"[:200])
+            raise
         latency_ms = int((time.perf_counter() - t0) * 1000)
         if out.unknown:  # the bridge failed during order_send: the reconciler adopts the position if it exists
             self.repo.set_signal_status(signal.id, "unknown", out.message)
@@ -1130,6 +1175,8 @@ class Engine(AnalysisMixin, AiMixin):
             self._error("orders", f"open {signal.symbol} failed: {out.message}", {"signal_id": signal.id})
             if out.needs_owner:
                 self.modes.force_off(f"terminal refuses trading ({rc.name(out.retcode)}): enable Algo Trading")
+            elif out.retcode == rc.LOCAL_ACCOUNT_REFUSED:  # wrong MT5 login, or a live account that is not allowed
+                self.modes.force_off(out.message)
             return False
         if tick is not None:
             spread = spread_points(tick, spec)  # the spread the trade was decided on, not the one after the fill
@@ -1158,12 +1205,16 @@ class Engine(AnalysisMixin, AiMixin):
 
     def manage_positions(self, now: datetime) -> None:
         trades = {t.position_ticket: t for t in self.repo.open_trades("live")}
-        for p in self.client.positions(set(self.magics)):
+        positions = self.client.positions(set(self.magics))
+        open_tickets = {p.ticket for p in positions}
+        for key in [k for k in self._retries if k[0] not in open_tickets]:  # the position is gone: nothing to retry
+            del self._retries[key]
+        for p in positions:
             t = trades.get(p.ticket)
             if t is None:
                 continue
             if t.expires_at is not None and now >= t.expires_at:
-                self.close_position(p, "time")
+                self._try_close(p, "time", now)
                 continue
             cfg = self.strat_cfgs.get(self.magics.get(p.magic, ""))
             if cfg is None:
@@ -1182,17 +1233,22 @@ class Engine(AnalysisMixin, AiMixin):
                 lots = float((Decimal(str(p.volume * mgmt.partial_fraction)) / step).to_integral_value(ROUND_FLOOR)
                              * step)
                 if spec.volume_min <= lots < p.volume:
+                    if not self._retry_due((p.ticket, "partial")):
+                        continue
                     out = self.orders.close(p, t.signal_id, volume=lots)
                     if out.ok:
+                        self._retry_done((p.ticket, "partial"))
                         logger.info("trade {} partial take-profit: {} of {} lots at {}", t.id, lots, p.volume,
                                     out.price)
                         self.repo.audit("system", "bot", "partial_close", {"trade_id": t.id, "lots": lots,
                                                                            "price": out.price})
+                    else:
+                        self._retry_failed((p.ticket, "partial"), f"partial close of {p.symbol} {p.ticket}", out)
                     continue
             # FR-48 stale exit: after the waiting time, a trade still under stale_min_r R is closed
             if mgmt.stale_after_bars is not None and now >= p.time + mgmt.stale_after_bars * tf \
                     and stale(p.side, p.price_open, t.initial_sl, price, mgmt.stale_min_r):
-                self.close_position(p, "stale")
+                self._try_close(p, "stale", now)
                 continue
             if mgmt.breakeven_at_r is None and mgmt.trail_atr_mult is None:
                 continue
@@ -1202,10 +1258,14 @@ class Engine(AnalysisMixin, AiMixin):
                 trail = float(atr(bars).iloc[-1]) * mgmt.trail_atr_mult if len(bars) > 20 else None
             new_sl = managed_sl(p.side, p.price_open, t.initial_sl, p.sl, price, mgmt.breakeven_at_r, trail,
                                 mgmt.trail_after_r)
-            if new_sl is not None:
+            if new_sl is not None and self._retry_due((p.ticket, "modify")):
                 out = self.orders.modify(p, new_sl, p.tp, t.signal_id)
                 if out.ok:
+                    self._retry_done((p.ticket, "modify"))
                     self.repo.update_trade(t.id, sl=spec.round_price(new_sl))
+                else:  # a stop too close to the price (our own refusal) is ordinary: wait, no error row
+                    self._retry_failed((p.ticket, "modify"), f"stop move of {p.symbol} {p.ticket}", out,
+                                       record=out.retcode != rc.LOCAL_REFUSED)
 
     def _management(self, strategy: str, symbol: str) -> tuple | None:
         """(Management, ATR of the strategy timeframe, the timeframe) for paper trades of a strategy with any
@@ -1221,14 +1281,79 @@ class Engine(AnalysisMixin, AiMixin):
         return m, a, timedelta(seconds=Timeframe(cfg.timeframe).seconds)
 
     def close_position(self, p: Position, reason: str) -> bool:
+        """Close now (Stop-and-close, Close all): always sent, every failure recorded."""
         out = self.orders.close(p, signal_id_from_comment(p.comment))
         if out.ok:
+            self._retry_done((p.ticket, "close"))
             self.reconciler.pending_reasons[p.ticket] = reason
             if out.requested:
                 self.reconciler.pending_requested[p.ticket] = out.requested
         else:
             self._error("orders", f"close {p.ticket} failed: {out.message}")
         return out.ok
+
+    def can_close_now(self, symbol: str, now: datetime) -> bool:
+        """Whether a close can fill: crypto always, anything else while forex is open. Not the weekend rule (its
+        Friday cut-off for entries comes before the market's close, and a due exit must still go out then)."""
+        try:
+            if self.client.spec(symbol).is_crypto:
+                return True
+        except (AdapterError, KeyError):
+            return True  # unknown: try, the broker answers
+        return forex_open(now)
+
+    def _try_close(self, p: Position, reason: str, now: datetime) -> bool:
+        """A close the bot decided by itself (time exit, stale exit). A closed market waits for its open; a failed
+        close is tried again with a growing wait, with one error row and one alert per episode (FR-54)."""
+        key = (p.ticket, "close")
+        if not self._retry_due(key):
+            return False
+        if not self.can_close_now(p.symbol, now):
+            r = self._retries.get(key)
+            if r is None:
+                logger.info("{} exit of {} {} waits for the market to open", reason, p.symbol, p.ticket)
+                r = self._retries[key] = Retry(f"{reason} exit of {p.symbol} {p.ticket}", self.wall(), 0.0)
+            r.last_error, r.next_at = "market closed", self.wall() + RETRY_BACKOFF_S[-1]
+            return False
+        out = self.orders.close(p, signal_id_from_comment(p.comment))
+        if out.ok:
+            self._retry_done(key)
+            self.reconciler.pending_reasons[p.ticket] = reason
+            if out.requested:
+                self.reconciler.pending_requested[p.ticket] = out.requested
+            return True
+        first = key not in self._retries or self._retries[key].attempts == 0
+        self._retry_failed(key, f"{reason} exit of {p.symbol} {p.ticket}", out)
+        if first:
+            self.bus.publish_event(EventType.ALERT, {
+                "title": f"Could not close {p.symbol} ({reason} exit)",
+                "message": f"{out.message}. The bot keeps trying, at most once a minute, and the position keeps its "
+                           "SL/TP at the broker meanwhile."})
+        return False
+
+    def _retry_due(self, key: tuple[int, str]) -> bool:
+        r = self._retries.get(key)
+        return r is None or self.wall() >= r.next_at
+
+    def _retry_failed(self, key: tuple[int, str], what: str, out, record: bool = True) -> None:
+        """Note a failed position action and when to try again; the error row is written once per episode."""
+        w = self.wall()
+        r = self._retries.get(key)
+        if r is None:
+            r = self._retries[key] = Retry(what, w, w)
+        if r.attempts == 0 and record:
+            self._error("orders", f"{what} failed: {out.message}")
+        r.attempts += 1
+        r.last_error = out.message
+        closed = out.retcode == rc.MARKET_CLOSED
+        r.next_at = w + (RETRY_BACKOFF_S[-1] if closed else RETRY_BACKOFF_S[min(r.attempts, len(RETRY_BACKOFF_S)) - 1])
+
+    def _retry_done(self, key: tuple[int, str]) -> None:
+        r = self._retries.pop(key, None)
+        if r is not None and r.attempts:
+            logger.info("{} went through after {} failed attempt(s)", r.what, r.attempts)
+            self.repo.audit("system", "bot", "retry_resolved", {"what": r.what, "attempts": r.attempts,
+                                                                "waited_s": round(self.wall() - r.since)})
 
     def close_all(self, reason: str) -> tuple[int, int]:
         positions = self.client.positions(set(self.magics))
@@ -1296,15 +1421,22 @@ class Engine(AnalysisMixin, AiMixin):
                 self._pause_strategy(trade.strategy, trade.symbol, f"{day_r:+.2f}R today (limit "
                                      f"-{sp.max_daily_loss_r:g}R)", "strategy_paused_daily_r")
 
-    def _daily_drift_check(self, now: datetime) -> None:
+    def _daily_drift_check(self, now: datetime, day: datetime | None = None) -> None:
         """FR-49: once a trading day, switch off the live strategy-pairs whose results are significantly below
-        their backtest (bot.analytics.scorecards), when the owner enabled drift_auto_pause."""
+        their backtest (bot.analytics.scorecards), when the owner enabled drift_auto_pause. It also runs on the
+        first day after a start (FR-54: a bot restarted every day used to never run it); the audit row of the day
+        keeps a restart on the same day from running it twice."""
         if not self.risk_cfg.drift_auto_pause:
             return
+        day = day or self.day_start(now)
         try:
             from bot.analytics.scorecards import drift_check
 
+            last = self.repo.audit_log(limit=1, action="drift_check")
+            if last and (last[0].details or {}).get("day") == day.isoformat():
+                return
             rows = drift_check(self.repo, self.risk_cfg.drift_tolerance, now)
+            self.repo.audit("system", "bot", "drift_check", {"day": day.isoformat(), "rows": len(rows)})
         except Exception as e:  # a failing check must never stop the loop
             logger.error("drift check failed: {}", e)
             return
@@ -1329,7 +1461,21 @@ class Engine(AnalysisMixin, AiMixin):
     def expire_approvals(self) -> None:
         for sid in self.bus.expired_approval_ids():
             self.repo.set_signal_status(sid, "expired", "no answer before the approval timeout")
-            self.bus.publish_event(EventType.APPROVAL_RESOLVED, {"signal_id": sid, "result": "expired"})
+            self._approval_resolved(sid, "expired")
+
+    def _approval_resolved(self, signal_id: str, result: str, by: str | None = None, row=None) -> None:
+        """Announce what became of an approval request, naming the trade (side and symbol), so the message people
+        read is "Trade idea BUY EURUSD expired" and not an internal id (FR-54)."""
+        data: dict = {"signal_id": signal_id, "result": result}
+        if by:
+            data["by"] = by
+        try:
+            row = row or self.repo.get_signal(signal_id)
+        except Exception:
+            row = None
+        if row is not None:
+            data.update(symbol=row.symbol, side=row.side, strategy=row.strategy)
+        self.bus.publish_event(EventType.APPROVAL_RESOLVED, data)
 
     def approve(self, signal_id: str, actor: str) -> tuple[bool, str]:
         if not self.client.connected:
@@ -1352,32 +1498,41 @@ class Engine(AnalysisMixin, AiMixin):
                         tp=row.tp, reason=row.reason, bar_time=row.bar_time, expires_at=row.expires_at,
                         config_version=row.config_version, timeframe=row.timeframe, created_at=row.created_at,
                         id=row.id, published_id=row.published_id)
-        # re-validate against the market NOW (price, spread, limits) before sending; size and send at the price
-        # of NOW with the signal's SL/TP: the risk is what the owner approved
-        now = self.now()
-        spec, tick = self.client.spec(signal.symbol), self.client.tick(signal.symbol)
-        live, why = self._at_market(signal, spec, tick)
-        if live is None or (why := self.spread_paused_reason(signal.symbol)):
-            self.repo.set_signal_status(signal_id, "rejected", why)
-            return False, why + "; not sent"
-        decision = check_entry(live, spec, tick, self.risk_cfg, self.account_state(now), now, self.news,
-                               self._loss_per_lot(live), rollover_utc=self.rollover_utc())
-        if not decision.allowed:
-            self.repo.set_signal_status(signal_id, "blocked", decision.reason)
-            if decision.verdict is Verdict.FORCE_OFF:
-                self.modes.force_off(decision.reason)
-            return False, decision.reason
+        # re-validate against the market NOW (switch, price, spread, limits) before sending; size and send at the
+        # price of NOW with the signal's SL/TP: the risk is what the owner approved
+        try:
+            e = self._entry(signal, check_switch=True)
+        except Exception as x:  # the request is used up: never leave its signal looking as if it still waits
+            self.repo.set_signal_status(signal_id, "failed", f"error while checking the entry: {x}"[:200])
+            raise
+        if e.live is None:
+            if e.stage == "risk":
+                self.repo.set_signal_status(signal_id, "blocked", e.reason)
+                if e.force_off:
+                    self.modes.force_off(e.reason)
+                return False, e.reason
+            self.repo.set_signal_status(signal_id, "rejected", e.reason)
+            return False, e.reason + "; not sent"
         self.repo.set_signal_status(signal_id, "approved", decided_by=actor)
-        ok = self.execute(live, decision.volume, self._magic_for(signal.strategy), actor, tick=tick)
-        self.bus.publish_event(EventType.APPROVAL_RESOLVED,
-                               {"signal_id": signal_id, "result": "sent" if ok else "failed", "by": actor})
-        return ok, "order sent" if ok else "order failed (see errors)"
+        ok = self.execute(e.live, e.volume, self._magic_for(signal.strategy), actor, tick=e.tick)
+        self._approval_resolved(signal_id, "sent" if ok else "failed", actor, row)
+        return ok, "order sent" if ok else self._order_failed_text(signal_id)
+
+    def _order_failed_text(self, signal_id: str) -> str:
+        """"order failed: <why>" from the signal's recorded reason, so the person who tapped (a client too, who
+        cannot open the Errors page) reads what happened."""
+        try:
+            row = self.repo.get_signal(signal_id)
+        except Exception:
+            row = None
+        why = (row.status_reason or "") if row is not None and row.status in ("failed", "unknown", "blocked") else ""
+        return f"order failed: {why}" if why else "order failed"
 
     def reject(self, signal_id: str, actor: str) -> tuple[bool, str]:
         if self.bus.take_approval(signal_id) is None:
             return False, "approval expired or already handled"
         self.repo.set_signal_status(signal_id, "rejected", f"rejected by {actor}", decided_by=actor)
-        self.bus.publish_event(EventType.APPROVAL_RESOLVED, {"signal_id": signal_id, "result": "rejected", "by": actor})
+        self._approval_resolved(signal_id, "rejected", actor)
         return True, "rejected"
 
     # ------------------------------------------------------------------ commands
@@ -1403,8 +1558,18 @@ class Engine(AnalysisMixin, AiMixin):
         try:
             ok, msg, *rest = self._dispatch(cmd)
             data = rest[0] if rest else {}
+        except AdapterError as e:  # an MT5 call failed mid-command: the connection grace decides, as in the loop
+            logger.warning("command {} interrupted by an MT5 error: {}", cmd.type.value, e)
+            self._error("mt5", f"command {cmd.type.value}: {e}")
+            ok, msg = False, f"MT5 call failed: {e}"
+        except INFRA_ERRORS as e:  # Redis/Postgres unreachable: infra_grace_seconds decides, as in the loop
+            self._infra_down("redis" if isinstance(e, redis.exceptions.RedisError) else "database", e)
+            ok, msg = False, "the database or Redis did not answer; check the status before repeating it"
         except Exception as e:
             logger.exception("command {} failed", cmd.type)
+            self._error("commands", f"{cmd.type.value} failed: {e}")
+            if cmd.type in ORDER_COMMANDS:  # a fault in an order path never leaves trading on (as _safe_step)
+                self.modes.force_off(f"command {cmd.type.value} failed: {e}")
             ok, msg = False, f"error: {e}"
         ack = Ack(cmd.id, ok, msg, {**data, "mode": self.modes.mode.value})
         self.bus.ack(ack)
@@ -1426,16 +1591,17 @@ class Engine(AnalysisMixin, AiMixin):
             if a.get("close_positions"):
                 ok, n = self.close_all("stop")
                 return ok == n, f"stopped; closed {ok}/{n} position(s)"
-            return True, "stopped; open positions left with their SL/TP"
+            return True, ("stopped; open positions keep their SL/TP and the bot still manages them (time exits "
+                          "and stop moves), it opens nothing new")
         if cmd.type is CommandType.CLOSE_ALL:
             if not self.client.connected:
                 return False, "MT5 not connected"
             ok, n = self.close_all("close_all")
             return ok == n, f"closed {ok}/{n} position(s)"
         if cmd.type is CommandType.APPROVE:
-            return self.approve(a["signal_id"], cmd.actor)
+            return self.approve(str(a.get("signal_id", "")), cmd.actor)
         if cmd.type is CommandType.REJECT:
-            return self.reject(a["signal_id"], cmd.actor)
+            return self.reject(str(a.get("signal_id", "")), cmd.actor)
         if cmd.type is CommandType.SET_SWITCH:
             self.bus.set_switch(a["strategy"], a.get("symbol"), bool(a["enabled"]))
             target = f"{a['strategy']}:{a['symbol']}" if a.get("symbol") else a["strategy"]

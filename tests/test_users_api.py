@@ -339,3 +339,33 @@ def test_access_problem_covers_users_and_accounts(api):
     assert "access of c@example.com ended" in repo.access_problem(acct)
     repo.update_user(uid, access_until=None, status="suspended")
     assert repo.access_problem(acct) == "user c@example.com is suspended"
+
+
+def test_unlinking_telegram_is_the_users_own_and_not_the_env_administrators(api):
+    client, repo, _, _ = api
+    h = client_login(client)
+    uid = repo.user_by_email("ann@example.com").id
+    repo.update_user(uid, telegram_chat_id=4242)
+    assert client.get("/me", headers=h).json()["telegram_linked"]
+    assert client.post("/me/telegram-unlink", headers=h).json() == {"ok": True}
+    assert repo.get_user(uid).telegram_chat_id is None and not client.get("/me", headers=h).json()["telegram_linked"]
+    assert repo.audit_log(action="telegram_unlinked")[0].actor == "ann@example.com"
+    r = client.post("/me/telegram-unlink", headers=client.owner)  # the .env administrator: TELEGRAM_CHAT_ID
+    assert r.status_code == 400 and "TELEGRAM_CHAT_ID" in r.json()["detail"]
+
+
+def test_suspending_an_account_switches_its_bot_off(api, executor):
+    client, repo, _, _ = api
+    eng, start = executor
+    h = client_login(client)
+    assert connect(client, h)["id"] == 2
+    assert client.post("/admin/accounts/2/activate", headers=client.owner).json()["status"] == "active"
+    start()
+    assert client.post("/mode?account=2", json={"mode": "watch"}, headers=h).json()["ok"]
+    assert eng.modes.mode is Mode.WATCH
+    out = client.post("/admin/accounts/2/suspend", headers=client.owner).json()
+    assert out["status"] == "suspended" and out["bot"] == "mode off"
+    assert eng.modes.mode is Mode.OFF and repo.get_account(2).status == "suspended"
+    assert repo.for_account(2).mode_changes()[0].reason == "account suspended by an admin"
+    assert repo.for_account(2).audit_log(action="account_suspended")[0].details["bot"] == "mode off"
+    assert client.post("/admin/accounts/2/suspend", headers=h).status_code == 403  # a client cannot

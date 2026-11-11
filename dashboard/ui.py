@@ -4,6 +4,8 @@ background; the tone helpers are pure and unit-tested."""
 
 from __future__ import annotations
 
+import html
+
 import pandas as pd
 import streamlit as st
 
@@ -124,14 +126,14 @@ def badges(items: list[tuple[str, str] | tuple[str, str, str | None]], container
 
 def header(title: str, subtitle: str | None = None, items: list[tuple] | None = None) -> None:
     st.title(title)
-    if subtitle:
-        st.html(f'<div class="nk-sub">{subtitle}</div>')
+    if subtitle:  # escaped: subtitles carry names people chose (account labels, logins), never markup (FR-54)
+        st.html(f'<div class="nk-sub">{html.escape(subtitle)}</div>')
     if items:
         badges(items)
 
 
 def card_title(text: str, container=None) -> None:
-    (container or st).html(f'<div class="nk-card-title">{text}</div>')
+    (container or st).html(f'<div class="nk-card-title">{html.escape(text)}</div>')
 
 
 def card(title: str | None = None, height: int | str = "content"):

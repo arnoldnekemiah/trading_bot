@@ -56,6 +56,9 @@ class Settings(BaseSettings):
 
     telegram_token: SecretStr | None = None
     telegram_chat_id: int | None = None
+    # Telegram user ids that may control the bot from the admin chat ("123,456"); empty = the private chat's owner,
+    # or a group's own Telegram admins (FR-54, bot/telegram_auth.py). /whoami shows an id.
+    telegram_admin_ids: str = ""
 
     # Telegram conversation mode (bot/assistant.py) through OpenRouter; off while the key is empty
     openrouter_api_key: SecretStr | None = None

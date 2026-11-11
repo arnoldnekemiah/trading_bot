@@ -36,6 +36,22 @@ def _crypto(name: str, data: dict) -> list[dict]:
     return [{"loc": "symbols", "msg": why} for s in syms if (why := crypto_refused(s, name))]
 
 
+def reload_bots(request: Request, user: str) -> dict:
+    """Ask the administrator's bot to load the configs just saved. Never raises: the new version is saved whatever
+    the bot answers, so a save is never reported as failed because of its reload (FR-54). `status`: ok, refused
+    (the bot answered no), offline (it loads the new version when it starts) or timeout; `fell_back`: the reload
+    switched a trading bot to Off (a limit or spread cap it needs is no longer set)."""
+    if not bus(request).bot_online(request.app.state.settings.heartbeat_stale_s):
+        return {"status": "offline", "ok": False, "fell_back": False,
+                "message": "bot offline: it loads the new version when it starts"}
+    try:
+        ack = send_command(request, user, CommandType.RELOAD_CONFIG)
+    except HTTPException as e:
+        return {"status": "offline" if e.status_code == 503 else "timeout", "ok": False, "fell_back": False,
+                "message": str(e.detail)}
+    return {"status": "ok" if ack["ok"] else "refused", **ack, "fell_back": "fell back to Off" in ack["message"]}
+
+
 def _seed(request: Request, name: str) -> tuple[int, dict]:
     settings = request.app.state.settings
     data = (load_risk_config(settings.config_dir) if name == "risk"
@@ -90,10 +106,7 @@ def save(name: str, body: ConfigIn, request: Request, p: Principal = Depends(req
                                   for err in e.errors()]) from e
     version = repo(request).save_config(name, model.model_dump(), user, body.comment)
     audit(request, user, "config_saved", {"name": name, "version": version, "comment": body.comment})
-    reload = None
-    if bus(request).bot_online(request.app.state.settings.heartbeat_stale_s):
-        reload = send_command(request, user, CommandType.RELOAD_CONFIG)
-    return {"name": name, "version": version, "reload": reload}
+    return {"name": name, "version": version, "reload": reload_bots(request, user)}
 
 
 # ------------------------------------------------------------------ scalping per pair (FR-43 Gold, FR-52 BTCUSD)
@@ -131,9 +144,7 @@ def set_scalping(body: ScalpingIn, request: Request, p: Principal = Depends(requ
         raise HTTPException(409, str(e)) from e
     except ValueError as e:  # not an option
         raise HTTPException(422, str(e)) from e
-    reload = None
-    if bus(request).bot_online(settings.heartbeat_stale_s):
-        reload = send_command(request, p.name, CommandType.RELOAD_CONFIG)
+    reload = reload_bots(request, p.name)
     options = scalping.status(repo(request), bus(request), settings.config_dir)
     this = next(o for o in options if (o["strategy"], o["symbol"]) == (body.strategy, body.symbol.upper()))
     return {**this, "options": options, "reload": reload}

@@ -18,7 +18,7 @@ from bot import retcodes as rc
 from bot.adapters.base import AdapterError
 from bot.domain import Filling, OrderAction, OrderRequest, OrderResult, Position, Side, Signal, SymbolSpec, Tick
 from bot.fills import managed_sl  # noqa: F401  (re-exported: the live manage loop and tests import it here)
-from bot.mt5_client import MT5Client
+from bot.mt5_client import ORDER_REFUSALS, MT5Client
 
 STRATEGY_PREFIX = {"quiet_range": "qr"}
 
@@ -123,22 +123,25 @@ class OrderManager:
         attempt = 0
         while attempt < self.max_attempts:
             attempt += 1
-            tick = self.client.tick(spec.base)
-            req = build(tick, fillings[fi])
+            try:  # the link failed before anything was sent: a clear "not sent", never a signal left undecided
+                tick = self.client.tick(spec.base)
+                req = build(tick, fillings[fi])
+                chk = self.client.order_check(req) if check and not isinstance(req, str) else None
+            except AdapterError as e:
+                logger.error("order for {} not sent, the MT5 link failed before the send: {}", spec.base, e)
+                return OrderOutcome(False, rc.LOCAL_DISCONNECTED, f"not sent, the MT5 link failed: {e}", attempt)
             if isinstance(req, str):
                 return OrderOutcome(False, rc.LOCAL_REFUSED, req, attempt)
-            if check:
-                chk = self.client.order_check(req)
-                if chk.retcode not in (0, rc.DONE):
-                    res = chk
-                    self._log(req, chk, attempt, signal_id)
-                    if chk.retcode == rc.INVALID_FILL and fi + 1 < len(fillings):
-                        fi += 1
-                        continue
-                    if chk.retcode in rc.RETRYABLE:
-                        self.sleep(self.retry_delay_s * attempt)
-                        continue
-                    break
+            if chk is not None and chk.retcode not in (0, rc.DONE):
+                res = chk
+                self._log(req, chk, attempt, signal_id)
+                if chk.retcode == rc.INVALID_FILL and fi + 1 < len(fillings):
+                    fi += 1
+                    continue
+                if chk.retcode in rc.RETRYABLE:
+                    self.sleep(self.retry_delay_s * attempt)
+                    continue
+                break
             try:
                 res = self.client.order_send(req)
             except AdapterError as e:  # never retried: a second send could double the position
@@ -146,6 +149,11 @@ class OrderManager:
                 self._log(req, res, attempt, signal_id)
                 logger.error("order_send {} {}: {}", req.action.value, req.symbol, res.comment)
                 return OrderOutcome(False, res.retcode, f"{rc.name(res.retcode)}: {res.comment}", attempt)
+            except ORDER_REFUSALS as e:  # our own account check refused it: nothing reached the terminal
+                res = OrderResult(rc.LOCAL_ACCOUNT_REFUSED, str(e))
+                self._log(req, res, attempt, signal_id)
+                logger.error("order_send {} {} refused: {}", req.action.value, req.symbol, e)
+                return OrderOutcome(False, res.retcode, str(e), attempt)
             self._log(req, res, attempt, signal_id)
             if res.retcode in rc.SUCCESS:
                 return OrderOutcome(True, res.retcode, res.comment, attempt, ticket=res.order or req.position,

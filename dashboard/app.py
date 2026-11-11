@@ -17,7 +17,7 @@ from pathlib import Path
 import streamlit as st
 
 from dashboard import login, nav, ui
-from dashboard.client import Api, ApiError
+from dashboard.client import Api, ApiError, ApiUnreachable
 from dashboard.common import MODE_LABEL, clear_session, is_live
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -40,15 +40,30 @@ def _sidebar_status(_api: Api, key: tuple) -> dict:
 
 
 def _me() -> dict | None:
-    """Who is logged in (role, accounts), read once per page load."""
+    """Who is logged in (role, accounts), read once per page load. None when the session is over (back to the
+    login) or, with `api_down` set, when the API could not be reached: the session is then kept (FR-54: an API
+    restart used to log everyone out, and each login costs a password and a 2FA code)."""
     try:
         me = Api(Api.from_session().base, st.session_state.get("token")).get("/me")
+    except ApiUnreachable as e:
+        st.session_state["api_down"] = str(e)
+        return None
     except ApiError as e:
         st.session_state.pop("token", None)
         st.session_state.setdefault("login_error", str(e))
         return None
     st.session_state["role"] = me.get("role", "client")
+    st.session_state["me"] = me  # the pages read the viewed account's status from it (dashboard/views.py)
     return me
+
+
+def _server_down() -> None:
+    st.title("Neketrader")
+    st.warning("Cannot reach the server. Your session is kept: nothing was logged out, and the bot keeps running "
+               "by itself.", icon=":material/cloud_off:")
+    st.caption(st.session_state.pop("api_down", ""))
+    if st.button("Try again", type="primary", icon=":material/refresh:", key="api_retry"):
+        st.rerun()
 
 
 def _account_label(a: dict) -> str:
@@ -109,6 +124,9 @@ if not st.session_state.get("token"):
     st.stop()
 
 me = st.session_state.get("me") if st.session_state.get("demo") else _me()
+if me is None and st.session_state.get("api_down") and st.session_state.get("token"):
+    st.navigation([st.Page(_server_down, title="Server unreachable", default=True)], position="hidden").run()
+    st.stop()
 if me is None:
     st.rerun()
 role = me.get("role", "client")

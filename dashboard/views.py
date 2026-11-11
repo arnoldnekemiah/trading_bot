@@ -12,6 +12,7 @@ from datetime import UTC, date, datetime, time, timedelta
 import pandas as pd
 import streamlit as st
 
+from bot import commands
 from bot.news import IMPACT_ICON, affected_symbols, feed_text, guard_text
 from dashboard import charts, fmt, reads, tables, ui
 from dashboard.client import Api
@@ -20,11 +21,14 @@ from dashboard.common import (
     MODE_LABEL,
     MODES,
     api,
+    ask_confirm,
     call,
+    command,
+    confirmed,
+    confirming,
     go_to,
     is_admin,
     last_result,
-    report,
 )
 
 # --------------------------------------------------------------------------- Live (FR-19)
@@ -33,8 +37,11 @@ from dashboard.common import (
 def _status_badges(s: dict, state: dict) -> list[tuple]:
     acc = state.get("account") or {}
     online, conn, age = s.get("online"), state.get("connected"), s.get("heartbeat_age_s")
-    items = [("Bot online" if online else "Bot OFFLINE", "green" if online else "red", ":material/smart_toy:"),
-             ("MT5 connected" if conn else "MT5 disconnected", "green" if conn else "red", ":material/lan:")]
+    items = [("Bot online" if online else "Bot OFFLINE", "green" if online else "red", ":material/smart_toy:")]
+    if not online:  # the state is the last one a stopped bot published: its MT5 link is not known now (FR-54)
+        items.append(("MT5: unknown (bot offline)", "gray", ":material/lan:"))
+    else:
+        items.append(("MT5 connected" if conn else "MT5 disconnected", "green" if conn else "red", ":material/lan:"))
     if acc:
         demo = acc.get("trade_mode") == "demo"
         items.append((f"{str(acc.get('trade_mode', '?')).title()} #{acc.get('login', '?')}",
@@ -42,8 +49,22 @@ def _status_badges(s: dict, state: dict) -> list[tuple]:
     if state.get("scalping"):  # read-only here: switched on the Strategies page (FR-43)
         items.append((f"Scalping ON · {', '.join(state['scalping'])}", "green", ":material/bolt:"))
     if age is not None:
-        items.append((f"heartbeat {age:.0f}s", "gray" if age < 10 else "orange", ":material/favorite:"))
+        late = age > (s.get("stale_after_s") or 20)
+        items.append((f"heartbeat {fmt.age(age)}" if late else f"heartbeat {age:.0f}s",
+                      "red" if late else "gray" if age < 10 else "orange", ":material/favorite:"))
     return items
+
+
+def _stale_warning(s: dict, state: dict) -> None:
+    """The bot is offline but its last state is still there: say so, before anyone reads it as current."""
+    if s.get("online") or not state:
+        return
+    try:
+        when = f"from {fmt.local(datetime.fromtimestamp(float(state['ts']), UTC), False)} Kampala"
+    except (KeyError, TypeError, ValueError):
+        when = "the bot published"
+    st.warning(f"Showing the last state {when}: the bot is offline, so prices, positions and mode are not "
+               "current. Open trades keep their SL/TP at the broker.", icon=":material/cloud_off:")
 
 
 def _next_event(state: dict) -> str:
@@ -78,11 +99,11 @@ def _approvals(a: Api) -> None:
                 st.markdown(f"**{p.get('volume')} lots @ {p['entry']}** · SL {p['sl']} · TP {p['tp']}  \n"
                             f"{p.get('reason', '')}")
                 st.caption(p.get("risk", ""))
-            if yes.button("Yes", key=f"ap_{p['signal_id']}", type="primary", icon=":material/check:",
+            if yes.button(commands.APPROVE_YES, key=f"ap_{p['signal_id']}", type="primary", icon=":material/check:",
                           width="stretch"):
-                report(call(a.post, f"/signals/{p['signal_id']}/approve"))
-            if no.button("No", key=f"rj_{p['signal_id']}", icon=":material/close:", width="stretch"):
-                report(call(a.post, f"/signals/{p['signal_id']}/reject"))
+                command(a.post, f"/signals/{p['signal_id']}/approve", wait="Sending the order…")
+            if no.button(commands.APPROVE_NO, key=f"rj_{p['signal_id']}", icon=":material/close:", width="stretch"):
+                command(a.post, f"/signals/{p['signal_id']}/reject")
 
 
 def _budget_bars(budget: dict) -> None:
@@ -106,11 +127,42 @@ def _trades_today_help(lim: dict) -> str:
             "Risk & limits.")
 
 
+def _viewed_account() -> dict | None:
+    """The account this page shows, from who is logged in (dashboard/app.py keeps it in the session)."""
+    accounts = (st.session_state.get("me") or {}).get("accounts") or []
+    wanted = st.session_state.get("account_id") or (1 if is_admin() else None)
+    return next((x for x in accounts if x.get("id") == wanted), None)
+
+
+def _not_running_yet(acct: dict | None) -> bool:
+    """A pending or suspended account has no bot to show or to command: say why instead of an OFFLINE page with
+    blank numbers (FR-54)."""
+    status = (acct or {}).get("status")
+    if status not in ("pending", "suspended"):
+        return False
+    name = f"#{acct['id']} {ui.account_label(acct)}"
+    ui.header("Live", name, [(status, "orange" if status == "pending" else "red", ":material/hourglass_top:")])
+    if status == "pending":
+        st.info(("This account is waiting to be activated (Accounts → Edit → Activate). " if is_admin() else
+                 f"This account is waiting for {ui.ADMIN} to activate it. ") + "Its bot then starts in Off.",
+                icon=":material/hourglass_top:")
+    else:
+        st.warning(("This account is suspended (Accounts → Edit). " if is_admin() else
+                    f"This account is suspended by {ui.ADMIN}. ") + "Its bot is Off and takes no commands; open "
+                   "trades keep their SL/TP at the broker.", icon=":material/block:")
+    return True
+
+
 def live() -> None:
     a = api()
+    if _not_running_yet(_viewed_account()):
+        return
+    account = getattr(a, "account", None)
 
     @st.fragment(run_every="2s")
     def status_panel() -> None:
+        if not st.session_state.get("token"):  # the session ended (expired, suspended): back to the login, not an
+            st.rerun()  # error every 2 s from a refresh that still holds the old token (FR-54)
         s = call(a.get, "/status")
         if s is None:
             return
@@ -119,15 +171,29 @@ def live() -> None:
         today = state.get("today") or {}
         budget = state.get("risk_budget") or {}
         mode = s.get("mode", "off")
+        online = bool(s.get("online"))
+        # the Mode card and the controls below are drawn outside this refresh: when the bot's mode or its being
+        # online changed elsewhere (Telegram, a fall-back to Off, a restart), redraw the page once. A read, never
+        # a send.
+        seen, now_seen = st.session_state.get("live_seen"), (account, mode, online)
+        st.session_state["live_seen"] = now_seen
+        if seen is not None and seen[0] == account and seen != now_seen:
+            _status_now.clear()
+            st.rerun()
         ui.header("Live", f"Kampala {fmt.local(datetime.now(UTC))} · broker "
                           f"{fmt.broker(state.get('server_time'), state.get('broker_offset_s', 0))}",
                   _status_badges(s, state))
         if state:
             ui.badges(tables.fidelity_items(state))  # FR-46 / FR-50: how faithfully it runs today
+        _stale_warning(s, state)
         _approvals(a)
 
         c = st.columns(5)
-        ui.kpi(c[0], "Mode", MODE_LABEL.get(mode, mode).upper(), help=MODE_HELP.get(mode))
+        if online:
+            ui.kpi(c[0], "Mode", MODE_LABEL.get(mode, mode).upper(), help=MODE_HELP.get(mode))
+        else:  # a stopped bot's mode key is its last one: a restarted bot always starts in Off (FR-54)
+            ui.kpi(c[0], "Mode", "OFFLINE", help=f"Last published: {MODE_LABEL.get(mode, mode)}. A restarted bot "
+                                                  "starts in Off.")
         ui.kpi(c[1], f"Equity · {acc.get('currency', '')}".rstrip(" ·"), fmt.money(acc.get("equity")),
                help=f"Balance {fmt.money(acc.get('balance'))}. Lots are sized from the current equity.",
                chart=reads.equity_spark(a))
@@ -243,36 +309,84 @@ def _events_panel(state: dict) -> None:
 
 
 @st.cache_data(ttl=2, show_spinner=False)
-def _mode_now(_a: Api, key: tuple) -> str:
+def _status_now(_a: Api, key: tuple) -> dict:
+    """What the controls need of the bot's status: its mode, whether it is online, and the little of its state the
+    Confirm questions quote (open bot trades, demo or live)."""
     try:
-        return (_a.get("/status") or {}).get("mode", "off")
+        s = _a.get("/status") or {}
     except Exception:
-        return "off"
+        return {"mode": "off", "online": False, "state": {}}
+    state = s.get("state") or {}
+    return {"mode": s.get("mode", "off"), "online": bool(s.get("online")),
+            "state": {"mode": s.get("mode", "off"), "account": state.get("account") or {},
+                      **({"positions": [{"ours": p.get("ours")} for p in state["positions"]]}
+                         if "positions" in state else {})}}
+
+
+def _send(a: Api, path: str, body: dict | None = None, wait: str = "Sending to the bot…") -> None:
+    """One command from the controls: send, then redraw the page with the bot's new mode."""
+    command(a.post, path, body, wait=wait)
+    _status_now.clear()
+    st.rerun()
 
 
 def _controls(a: Api) -> None:
+    """Mode, emergency stop and close all (FR-54). What only reduces risk is instant (Off, Watch, Approve, Stop);
+    what adds risk or closes trades asks first (Auto, Stop and close, Close all): the rule is bot/commands.py,
+    the same as in Telegram. Outside the 2 s refresh, so a question is never redrawn under the pointer."""
+    now = _status_now(a, (a.base, a.token, getattr(a, "account", None)))
+    current, online, state = now["mode"], now["online"], now["state"]
+    n = commands.bot_positions(state) if online else None
+    if not online:
+        st.info("The bot is offline: commands cannot reach it. Open trades keep their SL/TP at the broker.",
+                icon=":material/cloud_off:")
     left, right = st.columns([3, 2])
     with left, ui.card("Mode"):
-        current = _mode_now(a, (a.base, a.token, getattr(a, "account", None)))
-        choice = st.segmented_control("Switch the bot to", MODES, default=current, key="mode_choice",
-                                      format_func=lambda m: f"{ui.MODE_ICON[m]} {MODE_LABEL[m]}")
+        choice = st.segmented_control("Switch the bot to", MODES, default=current, key=f"mode_pick_{current}",
+                                      format_func=lambda m: f"{ui.MODE_ICON[m]} {MODE_LABEL[m]}",
+                                      disabled=not online)
         st.caption(MODE_HELP.get(choice or current, ""))
-        reason = st.text_input("Reason (goes to the audit log)", key="mode_reason", placeholder="optional")
-        if st.button("Apply mode", type="primary", disabled=choice in (None, current), icon=":material/check:"):
-            report(call(a.post, "/mode", {"mode": choice, "reason": reason or None}))
-            _mode_now.clear()
-    with right, ui.card("Emergency"):
-        ui.badges([("stops new entries at once", "red", ":material/warning:")])
-        how = st.radio("Switch to Off and...", ["leave open trades (broker SL/TP stay)", "close all bot positions"],
-                       key="stop_how")
-        sure = st.checkbox("I understand", key="stop_sure")
-        c1, c2 = st.columns(2)
-        if c1.button("Stop", type="primary", disabled=not sure, icon=":material/stop_circle:", width="stretch"):
-            report(call(a.post, "/stop", {"close_positions": how.startswith("close"),
-                                          "reason": "stop from dashboard"}))
-            _mode_now.clear()
-        if c2.button("Close all", disabled=not sure, icon=":material/cancel:", width="stretch"):
-            report(call(a.post, "/close-all"))
+        reason = st.text_input("Reason (goes to the audit log)", key="mode_reason", placeholder="optional",
+                               disabled=not online)
+        if not confirming("mode"):
+            if st.button("Apply mode", type="primary", disabled=not online or choice in (None, current),
+                         icon=":material/check:", key="mode_apply"):
+                body = {"mode": choice, "reason": reason or None}
+                if commands.needs_confirm("set_mode", body, current):
+                    ask_confirm("mode", bot_mode=current, **body)  # reruns: the question replaces the button
+                else:
+                    _send(a, "/mode", body)
+        elif (body := confirmed("mode", commands.confirm_question("set_mode", {"mode": "auto"}, state),
+                                f"{commands.CONFIRM}: switch to Auto", bot_mode=current)) is not None:
+            _send(a, "/mode", body)
+    with right:
+        with ui.card("Emergency"):
+            ui.badges([("stops new entries at once", "red", ":material/warning:")])
+            if not confirming("stop_close"):
+                c1, c2 = st.columns(2)
+                if c1.button("Stop", type="primary", disabled=not online, icon=":material/stop_circle:",
+                             width="stretch", key="stop_now"):
+                    _send(a, "/stop", {"close_positions": False, "reason": "stop from dashboard"},
+                          wait="Stopping…")
+                if c2.button("Stop and close…", disabled=not online, icon=":material/cancel:", width="stretch",
+                             key="stop_close"):
+                    ask_confirm("stop_close", bot_mode=current)
+                st.caption("Stop: mode Off now; open trades keep their SL/TP. Stop and close: also closes every "
+                           "bot position at market.")
+            elif confirmed("stop_close", commands.confirm_question("stop", {"close_positions": True}, state),
+                           f"{commands.CONFIRM}: stop and close", bot_mode=current) is not None:
+                _send(a, "/stop", {"close_positions": True, "reason": "stop from dashboard"},
+                      wait="Stopping and closing (up to 30 s)…")
+        with ui.card("Open positions"):
+            if not confirming("close_all"):
+                st.caption((f"{n} bot position(s) open. " if n is not None else "") + "Close all closes the bot's "
+                           "positions at market and leaves the mode as it is.")
+                if st.button("Close all…", disabled=not online or n == 0, icon=":material/cancel:",
+                             key="close_all"):
+                    ask_confirm("close_all", bot_mode=current)
+            elif confirmed("close_all", commands.confirm_question("close_all", {}, state),
+                           f"{commands.CONFIRM}: close all", bot_mode=current) is not None:
+                _send(a, "/close-all", wait="Closing (up to 30 s)…")
 
 
 # --------------------------------------------------------------------------- filters

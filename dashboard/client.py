@@ -19,6 +19,14 @@ class ApiError(Exception):
     pass
 
 
+class ApiUnreachable(ApiError):
+    """The API did not answer at all (down, restarting, network): nothing was refused, the session is still good."""
+
+
+class ApiAuthError(ApiError):
+    """The API refused the session (expired, suspended): the tab has been logged out."""
+
+
 def _detail(r: httpx.Response) -> str:
     try:
         detail = r.json().get("detail", r.text)
@@ -58,7 +66,7 @@ class Api:
             r = httpx.request(method, self.base + path, headers=self._headers(), params=self._params(params),
                               timeout=40, **kw)
         except httpx.HTTPError as e:
-            raise ApiError(f"API unreachable at {self.base}: {e}") from e
+            raise ApiUnreachable(f"API unreachable at {self.base}: {e}") from e
         if r.status_code == 401:
             detail = _detail(r)
             if not self.token:  # a login step itself
@@ -68,7 +76,7 @@ class Api:
 
             clear_session(demo=bool(st.session_state.get("demo")))
             st.session_state["login_error"] = msg  # shown on the login page (e.g. "your access is suspended")
-            raise ApiError(msg)
+            raise ApiAuthError(msg)
         if r.status_code >= 400:
             raise ApiError(f"{r.status_code}: {_detail(r)}")
         return r.json()
@@ -77,7 +85,7 @@ class Api:
         try:
             r = httpx.get(self.base + path, headers=self._headers(), timeout=120, params=self._params(params))
         except httpx.HTTPError as e:
-            raise ApiError(f"API unreachable at {self.base}: {e}") from e
+            raise ApiUnreachable(f"API unreachable at {self.base}: {e}") from e
         if r.status_code >= 400:
             raise ApiError(f"{r.status_code}: {r.text[:200]}")
         return r.content

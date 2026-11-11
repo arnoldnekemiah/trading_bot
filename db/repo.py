@@ -186,8 +186,15 @@ class Repo:
 
     def trades(self, kind: str | None = None, symbol: str | None = None, status: str | None = None,
                start: datetime | None = None, end: datetime | None = None, limit: int = 1000,
-               strategy: str | None = None) -> list[TradeRow]:
+               strategy: str | None = None, closed_start: datetime | None = None,
+               closed_end: datetime | None = None) -> list[TradeRow]:
+        """`start`/`end` bound the OPEN time (inclusive); `closed_start` (inclusive) and `closed_end` (exclusive)
+        bound the CLOSE time, so consecutive windows count every closed trade exactly once (FR-54)."""
         q = self._scope(sa.select(TradeRow).order_by(TradeRow.open_time.desc()).limit(limit), TradeRow)
+        if closed_start:
+            q = q.where(TradeRow.close_time >= closed_start)
+        if closed_end:
+            q = q.where(TradeRow.close_time < closed_end)
         if kind:
             q = q.where(TradeRow.kind == kind)
         if strategy:
@@ -327,6 +334,20 @@ class Repo:
             data = {**data, "version": version}
             s.add(StrategyConfigRow(name=name, version=version, created_by=actor, comment=comment, data=data))
             return version
+
+    def save_configs(self, items: list[tuple[str, dict, str | None]], actor: str) -> dict[str, int]:
+        """Several configs, each (name, data, comment), saved together as their next versions: all of them or none
+        (one transaction), so a page that changes two configs can never leave one saved without the other."""
+        out: dict[str, int] = {}
+        with self.session() as s:
+            for name, data, comment in items:
+                current = s.scalar(sa.select(sa.func.max(StrategyConfigRow.version))
+                                   .where(StrategyConfigRow.name == name))
+                version = (current or 0) + 1
+                s.add(StrategyConfigRow(name=name, version=version, created_by=actor, comment=comment,
+                                        data={**data, "version": version}))
+                out[name] = version
+        return out
 
     def seed_config(self, name: str, data: dict) -> tuple[int, dict]:
         existing = self.active_config(name)

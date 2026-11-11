@@ -194,8 +194,9 @@ def test_a_timed_out_command_gets_its_late_answer():
     asyncio.run(svc.late_answer(None, cmd, wait_s=0))
     other = Command(CommandType.CLOSE_ALL)
     asyncio.run(svc.late_answer(None, other, wait_s=0))
-    assert sent == ["Late answer to set mode: ✅ mode auto", "⚠️ Still no answer to close all: check /status before "
-                                                           "repeating it."]
+    assert sent == ['Late answer for "Switch to AUTO": ✅ mode auto',
+                    '⚠️ Still no answer for "Close all trades". It may or may not have been carried out: check '
+                    "/status before repeating it."]
 
 
 def test_resume_buttons_send_the_owners_mode_change():

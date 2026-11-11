@@ -1,10 +1,13 @@
-"""What every dashboard page shares (FR-51): API access, one way to report an action, account badges and page jumps.
+"""What every dashboard page shares (FR-51, FR-54): API access, one way to report an action, one Confirm step,
+account badges and page jumps.
 
 Two feedback patterns, each for its own case:
-- report(): the answer of a bot command (mode, stop, approvals, switches), a toast plus a "Last action" line that
-  survives the Live page's 2 s refresh;
+- command() / report(): a bot command (mode, stop, approvals, switches) sent with a spinner; its answer, or the
+  error, is a toast plus a "Last action" line that survives the Live page's 2 s refresh;
 - done() / act() / note(): a saved setting (users, accounts, risk, instruments): the page re-reads and shows what
-  was saved at the top.
+  was saved at the top, with what the bot did with it (reload_note()).
+One Confirm step (ask_confirm() / confirmed()) for what adds risk or closes trades; the rule and its wording are
+bot/commands.py, shared with Telegram.
 Pages never send anything on a rerun: every action is a button (never an on_change inside the Live fragment)."""
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from typing import Any
 
 import streamlit as st
 
+from bot import commands
 from dashboard import ui
 from dashboard.client import Api, ApiError
 
@@ -91,9 +95,23 @@ def last_result() -> None:
                                                icon=":material/check_circle:" if last[0] else ":material/error:")
 
 
-def done(msg: str) -> None:
-    """A setting was saved: close any open dialog, re-read (the sidebar too) and show `msg` at the top."""
-    st.session_state["page_note"] = msg
+def command(fn: Callable, path: str, body: dict | None = None, *, wait: str = "Sending to the bot…") -> dict:
+    """Send one bot command with a spinner (Stop and Close all may take up to 30 s). Its answer, or the error when
+    the API refused or could not reach the bot, becomes the "Last action" line, so a failure does not vanish with
+    the Live page's next 2 s refresh (FR-54)."""
+    try:
+        with st.spinner(wait):
+            res = fn(path, body) if body is not None else fn(path)
+    except ApiError as e:
+        res = {"ok": False, "message": str(e)}
+    report(res)
+    return res
+
+
+def done(msg: str, tone: str = "success") -> None:
+    """A setting was saved: close any open dialog, re-read (the sidebar too) and show `msg` at the top. `tone`:
+    success, info or warning (saved, but the bot is offline or fell back to Off)."""
+    st.session_state["page_note"] = (msg, tone)
     for k in ("manage_account", "me"):
         st.session_state.pop(k, None)
     st.rerun()
@@ -107,9 +125,85 @@ def act(fn: Callable, path: str, body: dict | None, msg: str) -> bool:
     return out is not None
 
 
+NOTE_BOX = {"success": (st.success, ":material/check_circle:"), "info": (st.info, ":material/info:"),
+            "warning": (st.warning, ":material/warning:")}
+
+
 def note() -> None:
-    if msg := st.session_state.pop("page_note", None):
-        st.success(msg, icon=":material/check_circle:")
+    if saved := st.session_state.pop("page_note", None):
+        msg, tone = saved if isinstance(saved, tuple) else (saved, "success")
+        box, icon = NOTE_BOX.get(tone, NOTE_BOX["success"])
+        box(msg, icon=icon)
+
+
+def reload_note(reload: dict | None) -> tuple[str, str]:
+    """(what the bot did with a config just saved, the tone to show it in), from the API's `reload` answer
+    (api/routes/configs.py reload_bots). A saved config is saved whatever the bot answered; this says whether the
+    bot runs it yet, and whether loading it switched the bot Off (FR-54)."""
+    r = reload or {}
+    status, msg = r.get("status") or ("ok" if r.get("ok") else "offline"), str(r.get("message") or "")
+    if status == "offline":
+        return "Bot offline: it loads the new version when it starts.", "info"
+    if status == "timeout":
+        return "The bot did not confirm the reload in time: check the Live page.", "warning"
+    if "fell back to Off" in msg:
+        return f"The bot reloaded it and fell back to Off: {msg.split('fell back to Off:', 1)[-1].strip()}.", "warning"
+    if status == "refused" or not r.get("ok", True):
+        return f"The bot did not reload it: {msg}.", "warning"
+    return "The bot reloaded it.", "success"
+
+
+def saved_note(saved: str, reload: dict | None) -> tuple[str, str]:
+    """"<saved>. <what the bot did>", with the tone of the second part."""
+    text, tone = reload_note(reload)
+    return f"{saved.rstrip('.')}. {text}", tone
+
+
+# --------------------------------------------------------------------------- one Confirm step (FR-54)
+
+CONFIRM_VALID_S = 60  # a question left unanswered this long is dropped: the market and the mode move on
+
+
+def ask_confirm(cid: str, bot_mode: str | None = None, **payload: Any) -> None:
+    """Park one action that waits for its Confirm (one at a time per browser tab). It is tied to the account being
+    looked at and, when given, to the bot's mode now (`bot_mode`): if either changes before the answer, nothing is
+    sent. `payload`: what the action needs once confirmed."""
+    st.session_state["confirm"] = {"id": cid, "payload": payload, "account": st.session_state.get("account_id"),
+                                   "mode": bot_mode, "asked_at": datetime.now(UTC).timestamp()}
+    st.rerun()
+
+
+def confirming(cid: str) -> bool:
+    c = st.session_state.get("confirm")
+    return bool(c) and c["id"] == cid
+
+
+def confirmed(cid: str, question: str, yes: str, *, bot_mode: str | None = None, yes_key: str | None = None,
+              no_key: str | None = None) -> dict | None:
+    """Draw the question of the parked action `cid` with its Confirm and Cancel buttons. Returns the action's
+    payload once, on Confirm; None otherwise. A question whose account or mode changed meanwhile, or older than
+    CONFIRM_VALID_S, is dropped with a line saying so."""
+    c = st.session_state.get("confirm")
+    if not c or c["id"] != cid:
+        return None
+    old = datetime.now(UTC).timestamp() - c["asked_at"] > CONFIRM_VALID_S
+    moved = c["account"] != st.session_state.get("account_id") or (bot_mode is not None and c["mode"] != bot_mode)
+    if old or moved:
+        st.session_state.pop("confirm", None)
+        st.info(f"{commands.CANCELLED} " + ("The question was left unanswered for more than a minute." if old
+                                            else "The account or the mode changed meanwhile."),
+                icon=":material/info:")
+        return None
+    st.warning(question, icon=":material/warning:")
+    c1, c2 = st.columns(2)
+    if c1.button(yes, key=yes_key or f"confirm_yes_{cid}", type="primary", icon=":material/check:",
+                 width="stretch"):
+        st.session_state.pop("confirm", None)
+        return c["payload"]
+    if c2.button(commands.CANCEL, key=no_key or f"confirm_no_{cid}", icon=":material/close:", width="stretch"):
+        st.session_state.pop("confirm", None)
+        st.rerun()
+    return None
 
 
 # --------------------------------------------------------------------------- accounts and navigation

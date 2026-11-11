@@ -13,7 +13,7 @@ ADMIN_PAGES = [s.target for group in nav.ADMIN_PAGES.values() for s in group]
 CLIENT_PAGES = [s.target for group in nav.pages_for("client", True).values() for s in group]
 
 
-def _page(name: str, empty: bool, role: str = "admin") -> None:
+def _page(name: str, empty: bool, role: str = "admin", sim: dict | None = None) -> None:
     import importlib
 
     import streamlit as st
@@ -22,7 +22,9 @@ def _page(name: str, empty: bool, role: str = "admin") -> None:
     from dashboard.demo import DemoApi
 
     if "api" not in st.session_state:
+        st.cache_data.clear()  # the pages' short caches are keyed by the API, not by the test: start clean
         st.session_state["api"] = DemoApi(empty=empty, role=role)
+        st.session_state["api"].sim.update(sim or {})  # the simulated bot this test starts with
     client.Api.from_session = classmethod(lambda cls: st.session_state["api"])
     st.session_state["token"] = "demo"
     st.session_state["role"] = role
@@ -30,8 +32,8 @@ def _page(name: str, empty: bool, role: str = "admin") -> None:
     getattr(importlib.import_module(f"dashboard.{module}"), fn)()
 
 
-def _run(name: str, empty: bool = False, role: str = "admin") -> AppTest:
-    at = AppTest.from_function(_page, args=(name, empty, role), default_timeout=30)
+def _run(name: str, empty: bool = False, role: str = "admin", sim: dict | None = None) -> AppTest:
+    at = AppTest.from_function(_page, args=(name, empty, role, sim), default_timeout=30)
     at.run()
     assert not at.exception, [e.value for e in at.exception]
     return at
@@ -92,6 +94,137 @@ def test_live_shows_kpis_tabs_brakes_and_the_fidelity_strip():
     assert any("Weekly loss limit" in b for b in bars) and any("Risk open at once" in b for b in bars)
 
 
+# --------------------------------------------------------------------------- Live controls (FR-54)
+
+
+def _mode_kpi(at: AppTest) -> str:
+    return next(m for m in at.metric if m.label == "Mode").value
+
+
+def test_a_mode_that_only_reduces_risk_applies_at_once_and_the_card_shows_it():
+    at = _run("views.live")  # the demo bot is in Auto
+    at.button_group(key="mode_pick_auto").set_value("watch").run()
+    at.button(key="mode_apply").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert _posted(at, "/mode") == [{"mode": "watch", "reason": None}]
+    assert _mode_kpi(at) == "WATCH" and at.button_group(key="mode_pick_watch").value == "watch"  # redrawn, new mode
+    assert any("Last action: mode watch" in x.value for x in at.success)
+    at.run()
+    assert len(_posted(at, "/mode")) == 1  # a rerun never sends it again
+
+
+def test_switching_to_auto_asks_first_and_cancel_sends_nothing():
+    at = _run("views.live", sim={"mode": "approve"})
+    at.button_group(key="mode_pick_approve").set_value("auto").run()
+    at.button(key="mode_apply").click().run()
+    assert not _posted(at, "/mode")  # Confirm first
+    assert any(w.value.startswith("Switch to AUTO? The bot will then place orders by itself") for w in at.warning)
+    assert not [b for b in at.button if b.key == "mode_apply"]  # the question replaced the button
+    at.button(key="confirm_no_mode").click().run()
+    assert not _posted(at, "/mode") and _mode_kpi(at) == "APPROVE"
+    at.button(key="mode_apply").click().run()
+    at.button(key="confirm_yes_mode").click().run()
+    assert _posted(at, "/mode") == [{"mode": "auto", "reason": None}] and _mode_kpi(at) == "AUTO"
+
+
+def test_switching_a_live_account_to_auto_says_it_is_real_money():
+    at = _run("views.live", sim={"mode": "watch", "trade_mode": "real"})
+    at.button_group(key="mode_pick_watch").set_value("auto").run()
+    at.button(key="mode_apply").click().run()
+    assert any("This account is LIVE: real money." in w.value for w in at.warning) and not _posted(at, "/mode")
+
+
+def test_a_mode_changed_elsewhere_reaches_the_mode_card():
+    """/off in Telegram, a fall-back to Off or a restart: the 2 s refresh notices and the controls are redrawn."""
+    at = _run("views.live")
+    at.session_state["api"].sim["mode"] = "off"
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert _mode_kpi(at) == "OFF" and at.button_group(key="mode_pick_off").value == "off"
+    assert not at.session_state["api"].posted  # a read, never a send
+
+
+def test_a_question_asked_for_one_account_is_dropped_when_another_is_picked():
+    """An administrator who asks for Auto on one account, picks another in the sidebar and then confirms must not
+    switch the other account's bot."""
+    at = _run("views.live", sim={"mode": "approve"})
+    at.button_group(key="mode_pick_approve").set_value("auto").run()
+    at.button(key="mode_apply").click().run()
+    at.session_state["account_id"] = 2  # the sidebar pick changed
+    at.run()
+    assert any("The account or the mode changed meanwhile" in i.value for i in at.info)
+    assert not [b for b in at.button if b.key == "confirm_yes_mode"] and not _posted(at, "/mode")
+
+
+def test_stop_is_instant_and_stop_and_close_and_close_all_ask_first():
+    at = _run("views.live")
+    at.button(key="stop_close").click().run()
+    assert not _posted(at, "/stop")
+    assert any(w.value == "Stop trading (mode OFF) and close the 1 bot trade now at market?" for w in at.warning)
+    at.button(key="confirm_no_stop_close").click().run()
+    at.button(key="close_all").click().run()
+    assert not _posted(at, "/close-all")
+    assert any(w.value == "Close the 1 bot trade now at market? The mode stays AUTO." for w in at.warning)
+    at.button(key="confirm_yes_close_all").click().run()
+    assert at.session_state["api"].posted == [("/close-all", None)] and _mode_kpi(at) == "AUTO"
+    at.button(key="stop_close").click().run()
+    at.button(key="confirm_yes_stop_close").click().run()
+    assert _posted(at, "/stop") == [{"close_positions": True, "reason": "stop from dashboard"}]
+
+    at = _run("views.live")
+    at.button(key="stop_now").click().run()  # plain Stop only reduces risk: no question
+    assert _posted(at, "/stop") == [{"close_positions": False, "reason": "stop from dashboard"}]
+    assert _mode_kpi(at) == "OFF"
+    assert not [c for c in at.checkbox if c.key == "stop_sure"]  # the old "I understand" box is gone
+
+
+def test_yes_and_no_use_telegrams_words_and_a_failed_answer_stays_on_screen():
+    at = _run("views.live")
+    assert at.button(key="ap_sigA").label == "Yes, trade" and at.button(key="rj_sigA").label == "No"
+    at.button(key="ap_sigA").click().run()
+    assert at.session_state["api"].posted == [("/signals/sigA/approve", None)]
+    assert any("Last action: order sent" in x.value for x in at.success)
+
+    at = _run("views.live", sim={"fail": {"/signals/sigA/reject": "504: bot did not answer in time"}})
+    at.button(key="rj_sigA").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    at.run()  # the next 2 s refresh: the error used to be gone by now
+    assert any("Last action: 504: bot did not answer in time" in e.value for e in at.error)
+
+
+def test_an_offline_bot_is_shown_as_offline_with_its_last_state_marked_old():
+    at = _run("views.live", sim={"online": False})
+    assert _mode_kpi(at) == "OFFLINE"  # not the stopped bot's last mode
+    badges = " | ".join(m.value for m in at.markdown)
+    assert "Bot OFFLINE" in badges and "MT5: unknown (bot offline)" in badges and "heartbeat 10 min" in badges
+    assert "MT5 connected" not in badges
+    assert any("Showing the last state from" in w.value and "not current" in w.value for w in at.warning)
+    assert any("commands cannot reach it" in i.value for i in at.info)
+    for key in ("mode_apply", "stop_now", "stop_close", "close_all"):
+        assert at.button(key=key).disabled, key
+
+
+def _pending_live() -> None:
+    import streamlit as st
+
+    from dashboard import client, views
+    from dashboard.demo import DemoApi
+
+    bob = DemoApi(role="client", pending=True)
+    client.Api.from_session = classmethod(lambda cls: bob)
+    st.session_state.update(token="demo", role="client", me=bob.me(), account_id=3)
+    views.live()
+
+
+def test_a_pending_account_says_it_waits_for_activation():
+    at = AppTest.from_function(_pending_live, default_timeout=30)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("waiting for the administrator to activate it" in i.value and "starts in Off" in i.value
+               for i in at.info)
+    assert not at.metric and not at.button  # no blank numbers, no controls for a bot that does not run yet
+
+
 def test_market_watch_points_the_administrator_to_instruments_when_nothing_is_offered():
     def page() -> None:
         import streamlit as st
@@ -150,6 +283,55 @@ def test_strategies_shows_the_lab_verdicts_with_their_tones_and_every_strategy()
     assert "edit_trend_pullback" in {b.key for b in at.button}  # off, still listed
     assert any("Exits (" in c.value for c in at.caption)
     assert any("switched off by a brake" in w.value for w in at.warning)
+
+
+def test_switches_are_applied_together_and_never_by_the_toggle_itself():
+    at = _run("strategy_views.strategies")
+    assert not [t for t in at.toggle if t.form_id != "switches"]  # FR-54: every switch sits in the form, so a
+    at.toggle(key="sw_0_order_block_EURUSD_1").set_value(False)  # toggle sends nothing by itself
+    at.toggle(key="sw_0_volume_profile_EURUSD_0").set_value(True)  # paused in the demo: back on
+    assert not _posted(at, "/switches")
+    at.button(key="sw_apply").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert sorted(_posted(at, "/switches"), key=lambda b: b["strategy"]) == [
+        {"strategy": "order_block", "symbol": "EURUSD", "enabled": False},
+        {"strategy": "volume_profile", "symbol": "EURUSD", "enabled": True}]
+    assert at.toggle(key="sw_1_order_block_EURUSD_0").value is False  # redrawn from the bot's own values
+    assert at.toggle(key="sw_1_volume_profile_EURUSD_1").value is True
+    assert any("order_block:EURUSD off; volume_profile:EURUSD on" in x.value for x in at.success)
+    at.button(key="sw_apply").click().run()
+    assert len(_posted(at, "/switches")) == 2  # nothing changed: nothing sent
+
+
+def test_a_switch_that_could_not_be_sent_is_redrawn_as_it_really_is():
+    at = _run("strategy_views.strategies", sim={"fail": {"/switches": "503: bot is offline (no heartbeat)"}})
+    at.toggle(key="sw_0_order_block_EURUSD_1").set_value(False)
+    at.button(key="sw_apply").click().run()
+    assert at.toggle(key="sw_1_order_block_EURUSD_1").value is True  # still on at the bot
+    assert any("Last action" in e.value and "not changed: 503" in e.value for e in at.error)
+
+
+def test_the_config_editor_saves_only_the_text_it_validated():
+    import yaml
+
+    at = _run("strategy_views.config_editor")
+    area = at.text_area[0]
+    data = yaml.safe_load(area.value)
+    data["approval_timeout_seconds"] = int(data["approval_timeout_seconds"]) + 60
+    area.set_value(yaml.safe_dump(data, sort_keys=False)).run()
+    at.button(key="cfg_validate").click().run()
+    assert not at.button(key="cfg_save").disabled and any("approval_timeout_seconds" in c.value for c in at.code)
+    data["approval_timeout_seconds"] += 60
+    at.text_area[0].set_value(yaml.safe_dump(data, sort_keys=False)).run()  # edited after the validation
+    assert at.button(key="cfg_save").disabled and not at.code  # the old diff is not the text that would be saved
+    assert any("validate again" in i.value for i in at.info)
+    at.button(key="cfg_validate").click().run()
+    at.button(key="cfg_save").click().run()
+    (saved,) = _posted(at, "/configs/risk")
+    assert saved["data"]["approval_timeout_seconds"] == data["approval_timeout_seconds"]
+    assert any("Saved Risk limits v11. The bot reloaded it." in x.value for x in at.success)
+    at.run()
+    assert len(_posted(at, "/configs/risk")) == 1
 
 
 def test_edit_in_the_config_editor_opens_that_config():
@@ -246,10 +428,46 @@ def test_instruments_offers_pairs_and_sets_caps_and_deviation_in_one_save():
     at.number_input(key="dev_EURUSD").set_value(6).run()
     assert not any("XAGUSD" in w.value for w in at.warning)
     at.button(key="inst_save").click().run()
-    assert {"symbols": ["XAUUSD", "EURUSD", "USDJPY", "XAGUSD"]} in _posted(at, "/admin/instruments")
-    (saved,) = _posted(at, "/configs/risk")
-    assert saved["data"]["symbols"]["XAGUSD"]["max_spread_points"] == 250.0
-    assert saved["data"]["symbols"]["EURUSD"]["deviation_points"] == 6
+    (saved,) = _posted(at, "/admin/instruments")  # FR-54: one request, saved together by the API
+    assert saved == {"symbols": ["XAUUSD", "EURUSD", "USDJPY", "XAGUSD"], "caps": {"XAGUSD": 250.0},
+                     "deviations": {"EURUSD": 6}, "base_risk_version": 10}
+    assert not _posted(at, "/configs/risk")  # no second, separate write
+    assert any("risk version 11" in s.value and "The bot reloaded it." in s.value for s in at.success)
+
+
+def test_instruments_asks_before_removing_the_spread_cap_of_a_pair_that_trades():
+    at = _run("admin_views.instruments")
+    at.number_input(key="cap_EURUSD").set_value(0.0).run()  # 0 = no cap: every EURUSD order would be blocked
+    at.button(key="inst_save").click().run()
+    assert not _posted(at, "/admin/instruments")  # Confirm first
+    assert any("EURUSD" in w.value and "goes Off" in w.value for w in at.warning)
+    at.button(key="confirm_no_inst_save").click().run()
+    assert not _posted(at, "/admin/instruments")  # Cancel sends nothing
+    at.button(key="inst_save").click().run()
+    at.button(key="confirm_yes_inst_save").click().run()
+    (saved,) = _posted(at, "/admin/instruments")
+    assert saved["caps"] == {"EURUSD": None}
+
+
+def test_a_saved_setting_says_when_the_bot_fell_back_to_off_or_is_offline():
+    """FR-54: Risk & limits and Instruments used to drop the bot's answer to the reload."""
+    at = _run("admin_views.instruments")
+    at.session_state["api"].sim["reload"] = {
+        "status": "ok", "ok": True, "fell_back": True,
+        "message": "configs reloaded: risk v11; fell back to Off: risk settings not set by the administrator: "
+                   "symbols.GBPUSD.max_spread_points"}
+    at.number_input(key="dev_EURUSD").set_value(6).run()
+    at.button(key="inst_save").click().run()
+    assert any("fell back to Off" in w.value and "GBPUSD" in w.value for w in at.warning)
+    assert not at.success
+
+    at = _run("risk_views.risk_limits")
+    at.session_state["api"].sim["reload"] = {"status": "offline", "ok": False, "fell_back": False,
+                                             "message": "bot offline: it loads the new version when it starts"}
+    at.number_input(key="rk_dl_10").set_value(1.5).run()
+    at.button(key="rk_save").click().run()
+    assert any("Saved as risk version 11" in i.value and "Bot offline: it loads the new version" in i.value
+               for i in at.info)
 
 
 # --------------------------------------------------------------------------- Overview
@@ -368,6 +586,24 @@ def test_client_gets_a_telegram_link_code():
     assert at.get("image") and any("Scan it with your phone" in c.value for c in at.caption)  # the QR code
 
 
+def test_the_connect_form_forgets_what_was_typed_after_a_connect():
+    """FR-54: the MT5 password must not stay in the browser tab's state once the server has sealed it."""
+    at = _run("client_views.my_account", role="client")
+    fields = {t.label: t for t in at.text_input}
+    fields["Name for it"].input("My demo")
+    fields["MT5 login (account number)"].input("81230000")
+    fields["Server"].input("Exness-MT5Trial9")
+    fields["MT5 password"].input("mt5-secret-Pa55")
+    next(b for b in at.button if b.label == "Connect").click().run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert _posted(at, "/accounts") == [{"label": "My demo", "mt5_login": 81230000,
+                                         "mt5_server": "Exness-MT5Trial9", "password": "mt5-secret-Pa55"}]
+    assert not [t for t in at.text_input if t.label == "MT5 password" and t.value]  # a fresh, empty form
+    assert at.session_state["connect_n"] == 1  # the form was rebuilt under a new key: its old state is dropped
+    at.run()
+    assert len(_posted(at, "/accounts")) == 1
+
+
 def test_the_administrator_has_a_my_account_page_too():
     at = _run("client_views.my_account")
     assert [t.label for t in at.tabs] == ["Telegram", "Security"]
@@ -475,6 +711,63 @@ def test_a_refused_session_returns_to_the_login_with_the_reason():
     at.run()
     assert at.session_state["login_error"] == "your access is suspended" and "token" not in at.session_state
     assert "tg_code" not in at.session_state
+
+
+def test_an_unreachable_api_keeps_the_session(monkeypatch):
+    """FR-54: an API restart used to log every user out (password and 2FA again)."""
+    import httpx
+
+    def down(*args, **kwargs):
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr(httpx, "request", down)
+    # the page tests above replace Api.from_session with the demo: this one needs the real client again
+    import streamlit as st
+
+    from dashboard import client
+
+    monkeypatch.setattr(client.Api, "from_session", classmethod(
+        lambda cls: cls("http://api.invalid", st.session_state.get("token"), st.session_state.get("account_id"))))
+    at = AppTest.from_file("../dashboard/app.py", default_timeout=30)
+    at.session_state["token"] = "t"
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert at.session_state["token"] == "t" and "login_error" not in at.session_state
+    assert any("Cannot reach the server. Your session is kept" in w.value for w in at.warning)
+    assert at.button(key="api_retry").label == "Try again" and not at.text_input  # not the login form
+
+
+def test_what_the_bot_did_with_a_saved_config():
+    from dashboard import fmt
+    from dashboard.common import reload_note, saved_note
+
+    assert reload_note({"status": "ok", "ok": True, "message": "configs reloaded: risk v3"}) == \
+        ("The bot reloaded it.", "success")
+    assert reload_note({"status": "offline", "ok": False}) == \
+        ("Bot offline: it loads the new version when it starts.", "info")
+    assert reload_note(None)[1] == "info"  # an older API answered no reload at all
+    text, tone = reload_note({"status": "ok", "ok": True, "message": "configs reloaded: risk v3; fell back to Off: "
+                                                                     "risk settings not set"})
+    assert tone == "warning" and text == "The bot reloaded it and fell back to Off: risk settings not set."
+    assert reload_note({"status": "timeout", "ok": False, "message": "bot did not answer in time"})[1] == "warning"
+    assert reload_note({"status": "refused", "ok": False, "message": "no"}) == \
+        ("The bot did not reload it: no.", "warning")
+    assert saved_note("Saved v3.", {"status": "ok", "ok": True}) == ("Saved v3. The bot reloaded it.", "success")
+    assert [fmt.age(x) for x in (None, 3, 600, 7200, 3 * 86400)] == ["-", "3 s", "10 min", "2 h", "3 d"]
+
+
+def test_names_people_chose_are_escaped_in_titles():
+    """An account label is typed by its client and shown on the administrator's Overview (FR-54)."""
+    def page() -> None:
+        from dashboard import ui
+
+        ui.card_title('#2 <img src=x onerror="alert(1)"> · ann@example.com')
+        ui.header("Live", "<b>bold</b> & co")
+
+    at = AppTest.from_function(page, default_timeout=30)
+    at.run()
+    shown = " ".join(str(h.proto.body) for h in at.get("html"))
+    assert "<img" not in shown and "&lt;img src=x" in shown and "&lt;b&gt;bold&lt;/b&gt; &amp; co" in shown
 
 
 @pytest.mark.parametrize("role", ["admin", "client"])

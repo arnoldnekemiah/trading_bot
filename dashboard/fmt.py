@@ -60,3 +60,17 @@ def pct(v: float | None) -> str:
 
 def num(v: float | None, digits: int = 2) -> str:
     return "-" if v is None else f"{v:,.{digits}f}"
+
+
+def age(seconds: float | None) -> str:
+    """How long ago, in the largest unit that reads well: 45 s, 6 min, 3 h, 2 d."""
+    if seconds is None:
+        return "-"
+    s = max(0.0, float(seconds))
+    if s < 90:
+        return f"{s:.0f} s"
+    if s < 5400:
+        return f"{s / 60:.0f} min"
+    if s < 2 * 86400:
+        return f"{s / 3600:.0f} h"
+    return f"{s / 86400:.0f} d"

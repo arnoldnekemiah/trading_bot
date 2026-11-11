@@ -14,12 +14,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from api.access import scope_for
 from api.auth import Principal, require_admin
 from api.deps import audit, bus, repo, send_command
 from api.routes.accounts import account_dict, check_ai_symbols, check_risk
+from api.routes.configs import reload_bots
 from api.routes.session import LOCK_AFTER, fail_key
 from bot.bus import OWNER_ACCOUNT, CommandType, EventType
 from bot.config import RiskConfig, load_risk_config
@@ -78,6 +79,11 @@ class AccountAdminIn(BaseModel):
 class InstrumentsIn(BaseModel):
     symbols: list[str] = Field(max_length=50)  # the pairs client accounts may trade (FR-39)
     comment: str | None = Field(None, max_length=200)
+    # FR-54: the page's other changes, saved in the same transaction as the list. Only the pairs named change;
+    # None (or 0) removes a pair's spread cap (every order on it is then blocked) or its own deviation
+    caps: dict[str, float | None] | None = None
+    deviations: dict[str, int | None] | None = None
+    base_risk_version: int | None = None  # the risk version the page was drawn from (409 when it moved on)
 
 
 def _user(request: Request, user_id: int):
@@ -421,19 +427,54 @@ def get_instruments(request: Request, p: Principal = Depends(require_admin)) -> 
 @router.put("/instruments")
 def put_instruments(body: InstrumentsIn, request: Request, p: Principal = Depends(require_admin)) -> dict:
     """Save the client list as a new version: client executors pick it up within a minute; every trade on a client
-    account must be on it."""
+    account must be on it. With `caps` / `deviations` the risk config's per-pair values are saved as a new risk
+    version in the same transaction (both or neither, FR-54), after everything was validated, and the
+    administrator's bot is asked to reload once (`reload`, api/routes/configs.py reload_bots)."""
     table = _instrument_table(request)
     known = {i["symbol"]: i for i in table["instruments"]}
     if crypto := [str(s).upper() for s in body.symbols if is_crypto(s)]:
         raise HTTPException(422, f"{', '.join(crypto)}: {NO_CRYPTO}")
     symbols = normalise(body.symbols)
-    unknown = [s for s in symbols if s not in known]
+    caps = {str(k).upper(): (v or None) for k, v in (body.caps or {}).items()}
+    devs = {str(k).upper(): (v or None) for k, v in (body.deviations or {}).items()}
+    unknown = [s for s in [*symbols, *caps, *devs] if s not in known]
     if unknown:
-        raise HTTPException(422, f"unknown to the bot: {', '.join(unknown)} (add them to WATCHLIST or a strategy "
-                                 f"first)")
+        raise HTTPException(422, f"unknown to the bot: {', '.join(sorted(set(unknown)))} (add them to WATCHLIST or "
+                                 f"a strategy first)")
     r = repo(request)
-    version = r.save_config(CLIENT_INSTRUMENTS, {"symbols": symbols}, p.name, body.comment)
-    audit(request, p.name, "instruments_saved", {"version": version, "symbols": symbols})
-    warnings = [f"{s}: no spread cap, so every order on it is blocked" for s in symbols
-                if known[s]["max_spread_points"] is None]
-    return {**_instrument_table(request), "warnings": warnings}
+    items: list[tuple[str, dict, str | None]] = []
+    risk_changes: list[str] = []
+    if caps or devs:
+        if body.base_risk_version is not None and body.base_risk_version != table["risk_version"]:
+            raise HTTPException(status.HTTP_409_CONFLICT, "the risk config changed since you opened this page (now "
+                                                          f"version {table['risk_version']}): reload the page")
+        active = r.active_config("risk")
+        data = dict(active[1]) if active else load_risk_config(request.app.state.settings.config_dir).model_dump()
+        data.pop("version", None)
+        syms = {k: dict(v or {}) for k, v in (data.get("symbols") or {}).items()}
+        for sym, cap in caps.items():
+            syms.setdefault(sym, {})["max_spread_points"] = cap
+        for sym, dev in devs.items():
+            syms.setdefault(sym, {})["deviation_points"] = dev
+        try:
+            model = RiskConfig.model_validate({**data, "symbols": syms})
+        except ValidationError as e:
+            raise HTTPException(422, [{"loc": ".".join(map(str, err["loc"])), "msg": err["msg"]}
+                                      for err in e.errors()]) from e
+        risk_changes = ([f"spread caps: {', '.join(sorted(caps))}"] if caps else []) + \
+            ([f"deviation: {', '.join(sorted(devs))}"] if devs else [])
+        items.append(("risk", model.model_dump(), body.comment or "Instruments: " + "; ".join(risk_changes)))
+    if symbols != table["offered"] or not items:  # the list alone is always a new version, as before
+        items.insert(0, (CLIENT_INSTRUMENTS, {"symbols": symbols}, body.comment))
+    versions = r.save_configs(items, p.name)
+    if CLIENT_INSTRUMENTS in versions:
+        audit(request, p.name, "instruments_saved", {"version": versions[CLIENT_INSTRUMENTS], "symbols": symbols})
+    reload = None
+    if "risk" in versions:
+        audit(request, p.name, "config_saved", {"name": "risk", "version": versions["risk"],
+                                                "comment": "Instruments: " + "; ".join(risk_changes)})
+        reload = reload_bots(request, p.name)
+    table = _instrument_table(request)
+    capped = {i["symbol"]: i["max_spread_points"] for i in table["instruments"]}
+    warnings = [f"{s}: no spread cap, so every order on it is blocked" for s in symbols if capped.get(s) is None]
+    return {**table, "warnings": warnings, "reload": reload, "saved": versions}

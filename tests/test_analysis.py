@@ -250,7 +250,10 @@ def test_ai_trade_by_itself_on_a_live_account(env):
     idea = dict(symbol="EURUSD", side="buy", sl=sl, tp=tp, reasoning="[strong] x", auto=True)
     refused = eng.handle_command(cmd("ai_trade", **idea))  # the live guard still holds without ALLOW_LIVE
     assert not refused.ok and "ALLOW_LIVE" in refused.message and env.broker.sent == []
+    assert eng.modes.mode is Mode.OFF  # FR-54: an order refused for the account falls back to Off
     env.client.allow_live = True  # the owner's ALLOW_LIVE=true
+    eng.handle_command(cmd("set_mode", mode="auto"))
+    eng.handle_command(cmd("ai_auto", enabled=True))
     ack = eng.handle_command(cmd("ai_trade", **idea))
     assert ack.ok, ack.message
     (sig,) = [s for s in env.repo.signals() if s.strategy == AI_STRATEGY and s.status == "filled"]

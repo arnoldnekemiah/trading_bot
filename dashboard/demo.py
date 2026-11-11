@@ -331,24 +331,39 @@ DEMO_QR = ('<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><rect
            'fill="#fff"/><rect x="10" y="10" width="40" height="40" fill="#111"/></svg>')
 
 
+RELOADED = {"status": "ok", "ok": True, "message": "configs reloaded: risk v11", "fell_back": False, "data": {}}
+
+
 class DemoApi:
     """The dashboard's Api with canned answers (same method names, same response shapes). `role="client"` answers
-    as the client Ann (account 2)."""
+    as the client Ann (account 2); with `pending` as Bob, whose account 3 still waits to be activated.
+
+    `sim` is the little the buttons change, so a page shows what it just did (FR-54): the bot's mode, whether it
+    is online, its switches, how old a stopped bot's last state is (`state_age_s`), the answer a saved config's
+    reload gets (`reload`), and `fail` ({path: message}: that POST or PUT is refused), for the page tests."""
 
     base, token = "demo", "demo"
 
-    def __init__(self, empty: bool = False, now: datetime = FIXED_NOW, role: str = "admin"):
-        self.empty, self.now, self.role = empty, now, role
+    def __init__(self, empty: bool = False, now: datetime = FIXED_NOW, role: str = "admin", pending: bool = False):
+        self.empty, self.now, self.role, self.pending = empty, now, role, pending
         self.base = "demo-empty" if empty else "demo"  # page caches are keyed by (base, token, account)
         self.account = None
         self.posted: list[tuple[str, dict | None]] = []
         self._cfg = _configs()
+        # a dict on purpose: scoped() copies the object and every copy must share it
+        self.sim: dict[str, Any] = {"mode": "off" if empty else "auto", "online": not empty, "switches": None,
+                                    "state_age_s": 600.0, "reload": dict(RELOADED), "fail": {}}
 
     def me(self) -> dict:
         accts = [] if self.empty else demo_accounts(self.now)
         if self.role == "admin":
             return {"name": "owner", "role": "admin", "user_id": None, "accounts": accts, "telegram_linked": True,
                     "telegram_bot": None, "access_until": None, "risk_ceiling_pct": 1.0,
+                    "client_instruments": list(CLIENT_INSTRUMENTS), "mfa": True}
+        if self.pending:
+            return {"name": "bob@example.com", "role": "client", "user_id": 2,
+                    "accounts": [a for a in accts if a["user_id"] == 2], "telegram_linked": False,
+                    "telegram_bot": "neketrader_bot", "access_until": None, "risk_ceiling_pct": 1.0,
                     "client_instruments": list(CLIENT_INSTRUMENTS), "mfa": True}
         return {"name": "ann@example.com", "role": "client", "user_id": 1,
                 "accounts": [a for a in accts if a["user_id"] == 1], "telegram_linked": not self.empty,
@@ -370,8 +385,21 @@ class DemoApi:
             state["instruments"] = {"offered": list(CLIENT_INSTRUMENTS), "ai": ["XAUUSD", "USDJPY"]}
             for q in state["quotes"].values():
                 q["max_spread"] = 300.0
-        return {"online": not self.empty, "heartbeat_age_s": None if self.empty else 1.4, "heartbeat": None,
-                "state": state, "mode": "off" if self.empty else "auto", "ai_scan": None}
+        sim = self.sim
+        online, age = bool(sim["online"]), None
+        if state:
+            state["mode"] = sim["mode"]
+            if sim.get("trade_mode"):  # a real-money account, for the pages' LIVE wording
+                state["account"]["trade_mode"] = sim["trade_mode"]
+            if sim["switches"] is None:  # the first read: the canned switches, then whatever the buttons made of them
+                sim["switches"] = dict(state["switches"])
+            state["switches"] = dict(sim["switches"])
+            if not online:  # a stopped bot: its last state stays, and gets older
+                state["ts"] = time.time() - float(sim["state_age_s"])
+            age = max(0.0, time.time() - state["ts"])
+        beat = None if self.empty else (1.4 if online else float(sim["state_age_s"]))
+        return {"online": online, "heartbeat_age_s": beat, "heartbeat": None, "state": state, "mode": sim["mode"],
+                "ai_scan": None, "state_age_s": age, "stale_after_s": 20.0, "stale": not online}
 
     def _approvals(self, params: dict) -> list:
         if self.empty:
@@ -510,8 +538,39 @@ class DemoApi:
                 return handler(path, params)
         raise KeyError(path)
 
+    def _refused(self, path: str) -> None:
+        if path in self.sim["fail"]:
+            from dashboard.client import ApiError
+
+            raise ApiError(self.sim["fail"][path])
+
+    def _command(self, path: str, body: dict) -> dict | None:
+        """The bot commands that change what the pages then show."""
+        sim = self.sim
+        if path == "/mode":
+            sim["mode"] = body.get("mode", sim["mode"])
+            return {"ok": True, "message": f"mode {sim['mode']}", "data": {"mode": sim["mode"]}}
+        if path == "/stop":
+            sim["mode"] = "off"
+            closed = "closed 1/1 position(s)" if body.get("close_positions") else "open positions keep their SL/TP"
+            return {"ok": True, "message": f"stopped; {closed}", "data": {"mode": "off"}}
+        if path == "/close-all":
+            return {"ok": True, "message": "closed 1/1 position(s)", "data": {"mode": sim["mode"]}}
+        if path == "/switches":
+            key = body["strategy"] + (f":{body['symbol']}" if body.get("symbol") else "")
+            sim["switches"] = {**(sim["switches"] or {}), key: bool(body.get("enabled"))}
+            return {"ok": True, "message": f"{key} {'on' if body.get('enabled') else 'off'}",
+                    "data": {"mode": sim["mode"]}}
+        if path.startswith("/signals/"):
+            done = "order sent" if path.endswith("/approve") else "rejected"
+            return {"ok": True, "message": done, "data": {"mode": sim["mode"]}}
+        return None
+
     def post(self, path: str, json: dict | None = None) -> Any:
         self.posted.append((path, json))
+        self._refused(path)
+        if (answer := self._command(path, json or {})) is not None:
+            return answer
         if path.endswith("/validate"):
             return {"ok": True, "normalized": json.get("data", {}) if json else {}}
         if path == "/admin/users" or path.endswith("/reinvite"):
@@ -527,13 +586,14 @@ class DemoApi:
             uid = int(path.split("/")[3])
             return next(u for u in demo_users(self.now) if u["id"] == uid)
         if path.startswith("/configs/"):  # a saved config: the next version
-            return {"name": path.split("/")[2], "version": 11, "reload": None}
+            return {"name": path.split("/")[2], "version": 11, "reload": dict(self.sim["reload"])}
         if path == "/scalping":
             body = json or {}
             options = demo_scalping()["options"]
             asked = (body.get("strategy", "scalp_reversion"), body.get("symbol", "XAUUSD"))
             this = next((o for o in options if (o["strategy"], o["symbol"]) == asked), options[0])
-            return {**this, "enabled": bool(body.get("enabled")), "version": 3, "options": options, "reload": None}
+            return {**this, "enabled": bool(body.get("enabled")), "version": 3, "options": options,
+                    "reload": dict(self.sim["reload"])}
         if path == "/me/telegram-code":
             return {"code": "t_demo123", "expires_at": _iso(self.now + timedelta(minutes=30)), "bot": "neketrader_bot",
                     "link": "https://t.me/neketrader_bot?start=t_demo123", "qr_svg": DEMO_QR}
@@ -549,8 +609,12 @@ class DemoApi:
 
     def put(self, path: str, json: dict | None = None) -> Any:
         self.posted.append((path, json))
+        self._refused(path)
         if path == "/admin/instruments":
-            return {**demo_instruments((json or {}).get("symbols") or []), "warnings": []}
+            body = json or {}
+            risk = bool(body.get("caps") or body.get("deviations"))
+            return {**demo_instruments(body.get("symbols") or []), "warnings": [], "risk_version": 11 if risk else 10,
+                    "reload": dict(self.sim["reload"]) if risk else None}
         return {"ok": True}
 
     def get_bytes(self, path: str, **params: Any) -> bytes:

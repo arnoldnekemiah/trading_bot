@@ -20,8 +20,21 @@ import yaml
 
 from bot.config import deep_merge
 from dashboard import fmt, reads, tables, ui
-from dashboard.client import Api
-from dashboard.common import call, go_to, is_admin, last_result, owner_api, report
+from dashboard.client import Api, ApiError
+from dashboard.common import (
+    ask_confirm,
+    call,
+    confirmed,
+    confirming,
+    done,
+    go_to,
+    is_admin,
+    last_result,
+    note,
+    owner_api,
+    report,
+    saved_note,
+)
 
 # --------------------------------------------------------------------------- Strategies
 
@@ -50,28 +63,50 @@ def _strategy_monitor(a: Api, state: dict) -> None:
                "trades · ❌ failed out of sample or in the holdout year. Live results are the forward test.")
 
 
-def _switches(a: Api, state: dict) -> None:
+def _switches(a: Api, state: dict, online: bool) -> None:
+    """The switches as one form: change any of them, then Apply switches sends the changes (FR-54: a toggle never
+    sends by itself). Each toggle's key carries the bot's own value, so a brake's pause, a change from Telegram or
+    a send that failed is redrawn as it really is."""
     with ui.card("Strategy & pair switches"):
-        st.caption("Pause a strategy, or one pair of it, without changing its settings. A brake (Risk & limits) "
-                   "switches a pair off by itself; switch it back on here once you have looked at it.")
+        st.caption("Pause a strategy, or one pair of it, without changing its settings: change the switches, then "
+                   "Apply switches. A brake (Risk & limits) switches a pair off by itself; switch it back on here "
+                   "once you have looked at it.")
         switches = state.get("switches", {})
         pauses = tables.brake_pauses(reads.brake_audit(a), datetime.now(UTC))
-
-        def toggle(key: str, strat: str, symbol: str | None) -> None:
-            report(call(a.post, "/switches", {"strategy": strat, "symbol": symbol,
-                                              "enabled": st.session_state[key]}))
-
-        for strat, symbols in reads.enabled(a).items():
-            if not symbols:
-                continue
-            row = st.columns([2, *([1] * len(symbols))], vertical_alignment="center")
-            k_all = f"sw_{strat}"
-            row[0].toggle(f"**{tables.strategy_label(strat)}**", value=switches.get(strat, True), key=k_all,
-                          on_change=toggle, args=(k_all, strat, None))
-            for col, sym in zip(row[1:], symbols, strict=True):
-                k = f"sw_{strat}_{sym}"
-                col.toggle(sym, value=switches.get(f"{strat}:{sym}", True), key=k, on_change=toggle,
-                           args=(k, strat, sym))
+        n = st.session_state.get("sw_n", 0)  # bumped on every Apply: the toggles start again from the bot's values
+        rows: list[tuple[str, str | None, bool, bool]] = []  # strategy, pair, the bot's value, the wanted value
+        with st.form("switches", border=False):
+            for strat, symbols in reads.enabled(a).items():
+                if not symbols:
+                    continue
+                row = st.columns([2, *([1] * len(symbols))], vertical_alignment="center")
+                cur = bool(switches.get(strat, True))
+                rows.append((strat, None, cur, row[0].toggle(f"**{tables.strategy_label(strat)}**", value=cur,
+                                                             key=f"sw_{n}_{strat}_{int(cur)}")))
+                for col, sym in zip(row[1:], symbols, strict=True):
+                    cur = bool(switches.get(f"{strat}:{sym}", True))
+                    rows.append((strat, sym, cur, col.toggle(sym, value=cur, key=f"sw_{n}_{strat}_{sym}_{int(cur)}")))
+            apply = st.form_submit_button("Apply switches", type="primary", icon=":material/check:",
+                                          disabled=not online, key="sw_apply")
+        if not online:
+            st.caption("The bot is offline: switches cannot reach it.")
+        if apply:
+            changes = [(strat, sym, new) for strat, sym, cur, new in rows if new != cur]
+            if not changes:
+                st.info("No switch was changed.", icon=":material/info:")
+            else:
+                ok, messages = True, []
+                with st.spinner("Sending to the bot…"):
+                    for strat, sym, new in changes:
+                        try:
+                            res = a.post("/switches", {"strategy": strat, "symbol": sym, "enabled": new})
+                        except ApiError as e:
+                            res = {"ok": False, "message": f"{strat}{':' + sym if sym else ''} not changed: {e}"}
+                        ok = ok and bool(res.get("ok"))
+                        messages.append(str(res.get("message", "")))
+                report({"ok": ok, "message": "; ".join(messages)})
+                st.session_state["sw_n"] = n + 1
+                st.rerun()
         for (strat, sym), why in pauses.items():
             st.warning(f"{tables.strategy_label(strat)} {sym} was switched off by a brake: {why}",
                        icon=":material/front_hand:")
@@ -103,31 +138,28 @@ def _scalping_card(a: Api, opt: dict) -> None:
         if not is_admin():
             return
         want = not card["on"]
-        confirm_key = f"scalp_confirm_{key}"
-        if st.session_state.get(confirm_key) is None:
+        cid = f"scalp_{key}"
+        if not confirming(cid):
             if st.button("Turn scalping on" if want else "Turn scalping off", key=f"scalp_switch_{key}",
                          icon=":material/bolt:", type="primary" if want else "secondary"):
-                st.session_state[confirm_key] = want
-                st.rerun()
+                ask_confirm(cid, enabled=want)
             return
-        target = st.session_state[confirm_key]
+        target = bool(st.session_state["confirm"]["payload"].get("enabled"))
         lab = opt.get("lab")
-        if target:
-            st.warning(f"{card['engine']} trades {opt['symbol']} by itself in Auto (in Approve it asks Yes/No). Lab: "
-                       f"{lab.get('verdict') if lab else 'not run'}. Up to {opt.get('per_day', 1)} scalps a day "
-                       "(Risk & limits → Trade frequency)." + (card["crypto_note"] or ""), icon=":material/warning:")
-        c1, c2 = st.columns(2)
-        if c1.button("Confirm: scalping on" if target else "Confirm: scalping off", key=f"scalp_confirm_yes_{key}",
-                     type="primary"):
-            st.session_state.pop(confirm_key, None)
+        question = (f"{card['engine']} trades {opt['symbol']} by itself in Auto (in Approve it asks Yes/No). Lab: "
+                    f"{lab.get('verdict') if lab else 'not run'}. Up to {opt.get('per_day', 1)} scalps a day "
+                    "(Risk & limits → Trade frequency)." + (card["crypto_note"] or "")) if target else \
+            (f"Turn {card['engine']} on {opt['symbol']} off? It opens no new scalps; its open trades keep their "
+             "SL/TP.")
+        payload = confirmed(cid, question, "Confirm: scalping on" if target else "Confirm: scalping off",
+                            yes_key=f"scalp_confirm_yes_{key}", no_key=f"scalp_confirm_no_{key}")
+        if payload is not None:
             res = call(a.post, "/scalping", {"strategy": opt["strategy"], "symbol": opt["symbol"], "enabled": target})
             if res is not None:
                 reads.clear()  # the monitor and the switches show the new pair list at once
-                report({"ok": True, "message": f"{opt.get('title', 'scalping')} {'on' if res.get('enabled') else 'off'}"
-                                               f" (version {res.get('version')})"})
-            st.rerun()
-        if c2.button("Cancel", key=f"scalp_confirm_no_{key}"):
-            st.session_state.pop(confirm_key, None)
+                text, tone = saved_note(f"{opt.get('title', 'scalping')} {'on' if res.get('enabled') else 'off'} "
+                                        f"(version {res.get('version')})", res.get("reload"))
+                report({"ok": tone != "warning", "message": text})  # what the bot really did with it (FR-54)
             st.rerun()
 
 
@@ -175,6 +207,7 @@ def strategies() -> None:
     a = owner_api()
     s = call(a.get, "/status") or {}
     state = s.get("state") or {}
+    online = bool(s.get("online"))
     ui.header("Strategies", "Your bot (account 1): each strategy's check on its last closed candle and its switches; "
                             "every strategy with its pairs, the lab's verdict and its exits. Client accounts trade "
                             "the signals it publishes.",
@@ -183,7 +216,7 @@ def strategies() -> None:
     tabs = st.tabs(["Monitor", "Strategies & pairs"], key="st_tabs")
     with tabs[0]:
         _strategy_monitor(a, state)
-        _switches(a, state)
+        _switches(a, state, online)
     with tabs[1]:
         _scalping(a)
         _strategy_cards(a)
@@ -322,6 +355,7 @@ def config_editor() -> None:
     ui.header("Config editor", "Every config as YAML, the advanced way to change anything. Validate shows the "
                                "change; each save is a new version, and each trade records the version that made it. "
                                "Risk limits have their own form on Risk & limits.")
+    note()
     names = call(a.get, "/configs") or ["risk"]
     names = ["risk", *[n for n in names if n != "risk"]]
     if st.session_state.get("cfg_pick") not in names:
@@ -346,12 +380,20 @@ def config_editor() -> None:
                 st.error(f"YAML error: {e}")
                 return
             c1, c2 = st.columns(2)
-            validated = None
+            vkey = f"valid_{name}"
             if c1.button("Validate", icon=":material/fact_check:", width="stretch", key="cfg_validate"):
-                validated = call(a.post, f"/configs/{name}/validate", {"data": data})
-                st.session_state[f"valid_{name}"] = validated
-            validated = validated or st.session_state.get(f"valid_{name}")
-            if validated and validated.get("ok"):
+                st.session_state[vkey] = {"text": text, "version": cur["version"],
+                                          "result": call(a.post, f"/configs/{name}/validate", {"data": data})}
+            checked = st.session_state.get(vkey)
+            validated = checked["result"] if checked else None
+            # FR-54: only the text that was validated can be saved, so the change shown is the change saved
+            fresh = bool(checked) and checked["text"] == text and checked["version"] == cur["version"]
+            if checked and not fresh:
+                st.info("The YAML changed since it was validated: validate again to see the change and save it.",
+                        icon=":material/info:")
+                c2.button(f"Save v{cur['version'] + 1}", type="primary", icon=":material/save:", width="stretch",
+                          key="cfg_save", disabled=True)
+            elif validated and validated.get("ok"):
                 def canon(d: dict) -> list[str]:
                     return yaml.safe_dump({k: v for k, v in d.items() if k != "version"},
                                           sort_keys=True).splitlines(True)
@@ -365,16 +407,12 @@ def config_editor() -> None:
                         res = call(a.post, f"/configs/{name}", {"data": data, "comment": comment or None})
                         if res:
                             reads.clear()
-                            st.success(f"Saved v{res['version']}.")
-                            if res.get("reload"):
-                                report(res["reload"])
-                            else:
-                                st.info("Bot offline: it will load the new version when it starts.")
-                            st.session_state.pop(f"valid_{name}", None)
+                            st.session_state.pop(vkey, None)
+                            done(*saved_note(f"Saved {_config_label(name)} v{res['version']}", res.get("reload")))
                 else:
                     st.info("No changes.", icon=":material/info:")
             elif validated:
-                st.error("Validation failed")
+                st.error("Validation failed", icon=":material/error:")
                 st.dataframe(pd.DataFrame(validated["errors"]), hide_index=True)
         with ui.card("Version history"):
             vers = call(a.get, f"/configs/{name}/versions") or []

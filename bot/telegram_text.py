@@ -14,7 +14,7 @@ from bot.news import IMPACT_ICON, affected_symbols, format_calendar
 MODE_COMMANDS = {"off": "off", "watch": "watch", "approve": "approve", "auto": "auto"}
 # Every command HELP advertises must be registered here (tests check it): a missing entry is silently ignored.
 TELEGRAM_COMMANDS = ["status", "plan", "analyze", "analyse", "news", "briefing", "ai", "scalp", "trade", "stop",
-                     "off", "watch", "approve", "auto", "closeall", "report", "new", "help", "start"]
+                     "off", "watch", "approve", "auto", "closeall", "report", "new", "help", "start", "whoami"]
 MT5_DOWN_ALERT_S = 120  # bot alive but MT5 disconnected this long -> "is the MT5 app open?"
 BLOCKED_ALERT_WINDOW_S = 900  # the same symbol/reason is reported at most once per 15 minutes
 EVENT_CONSUMER = "telegram"  # this service's cursor on the bot's event stream
@@ -22,10 +22,11 @@ EVENT_MAX_AGE_S = 6 * 3600  # after a long outage, older events are dropped inst
 PLAN_MAX_AGE_S = 900  # a trade plan older than this is stale (its zones and prices have moved on)
 LATE_ACK_WAIT_S = 30  # a command that timed out: look for the bot's answer again after this long
 RESUME_VALID_S = 12 * 3600  # a "Resume" button from a restart works this long (an old button never resumes)
+MAX_SEND_TRIES = 5  # an event whose message fails for a passing reason is tried this many times, then dropped
 HELP = ("/status - mode, equity, positions\n"
         "/plan - zones the bot is watching, with entry, SL, TP and size\n"
         "/analyze SYMBOL - chart, trend, levels, news and every strategy's verdict; a setup that triggers now "
-        "comes with a Take-it button (Approve/Auto only)\n"
+        "comes with a Take button (Approve/Auto only; it asks for Confirm first)\n"
         "/news [hours] - economic calendar for your instruments (default 48 h)\n"
         "/briefing - the morning briefing now (sessions, news, each instrument's bias, levels and setups)\n"
         "/ai - AI trading is retired: the bot trades its rule strategies only (/analyze and the chat still read the "
@@ -33,17 +34,19 @@ HELP = ("/status - mode, equity, positions\n"
         "/scalp - scalping options and their lab verdicts; /scalp gold on|off, /scalp btc fade on|off, "
         "/scalp btc breakout on|off switch one (a Confirm button first; BTCUSD is the one crypto pair, your "
         "account only)\n"
-        "/trade SYMBOL buy|sell [stop points] - one test trade through the bot's own pipeline (Approve: Yes/No "
-        "first; Auto: sent at once; Off/Watch: refused); 1R target, closes after 30 min\n"
+        "/trade SYMBOL buy|sell [stop points] - one test trade through the bot's own pipeline, after a Confirm "
+        "button (Approve: then Yes/No; Auto: sent; Off/Watch: refused); 1R target, closes after 30 min\n"
         "/stop - stop trading now (mode Off; open trades keep their SL/TP)\n"
-        "/stop close - stop and close every bot position\n"
-        "/off /watch /approve /auto - change mode\n"
-        "/closeall - close every bot position (mode unchanged)\n"
+        "/stop close - stop and close every bot position (a Confirm button first)\n"
+        "/off /watch /approve /auto - change mode (/auto asks for Confirm)\n"
+        "/closeall - close every bot position (mode unchanged; a Confirm button first)\n"
         "/report [days] - performance PDF (default 7 days)\n"
         "/new - start a new conversation\n"
+        "/whoami - your Telegram user id (TELEGRAM_ADMIN_IDS limits who may control the bot)\n"
         "Approvals arrive with Yes/No buttons.\n"
         "Or just write, e.g. \"why no trade today?\", \"how did this week go?\", \"switch to watch\", "
-        "\"turn on volume profile for EURUSD\". Anything that changes the bot waits for your Confirm button.")
+        "\"turn on volume profile for EURUSD\". Anything the chat proposes waits for your Confirm button; so do "
+        "the commands that add risk or close trades. Confirm buttons expire after a few minutes.")
 TELEGRAM_TEXT_LIMIT = 4000
 
 
@@ -59,6 +62,51 @@ def chunks(text: str, size: int = TELEGRAM_TEXT_LIMIT) -> list[str]:
             cur = ""
         cur += line
     return [c for c in [*out, cur] if c.strip()] or [""]
+
+
+# --------------------------------------------------------------------------- sending helpers
+
+
+class RetryLater(Exception):
+    """A message could not be sent for a passing reason (network, flood wait): the same event is tried again."""
+
+    def __init__(self, delay: float = 5.0):
+        super().__init__(f"retry in {delay:g} s")
+        self.delay = delay
+
+
+def keyboard(buttons: list[tuple[str, str]] | None):
+    """Inline buttons: two short ones side by side (Confirm / Cancel, Yes / No), more than two one per row."""
+    if not buttons:
+        return None
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+    made = [InlineKeyboardButton(lbl, callback_data=cb) for lbl, cb in buttons]
+    return InlineKeyboardMarkup([made] if len(made) <= 2 else [[b] for b in made])
+
+
+def passing_failure(e: Exception) -> float | None:
+    """Seconds to wait before a failed send is tried again when the failure passes by itself (the network, a flood
+    wait); None when repeating cannot help (a bad request, a chat that blocked the bot)."""
+    from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
+
+    if isinstance(e, RetryAfter):
+        wait = e.retry_after
+        return float(wait.total_seconds() if hasattr(wait, "total_seconds") else wait) + 1.0
+    if isinstance(e, BadRequest):
+        return None
+    return 5.0 if isinstance(e, TimedOut | NetworkError) else None
+
+
+def actor_for(user) -> str:
+    """The audit actor of a Telegram user (the actor columns hold 40 characters)."""
+    if user is None:
+        return "telegram"
+    return f"telegram:{getattr(user, 'username', None) or getattr(user, 'id', '')}"[:40]
+
+
+def command_word(text: str) -> str:
+    return text.strip().split()[0].lstrip("/").split("@")[0].lower() if text.strip() else ""
 
 
 # --------------------------------------------------------------------------- pure helpers (tested)
@@ -219,6 +267,23 @@ def _px(v) -> str:
     return f"{v:.5f}".rstrip("0").rstrip(".") if isinstance(v, float) else str(v)
 
 
+def approval_resolved_text(d: dict) -> str:
+    """What became of a trade idea, naming the trade: "Trade idea BUY EURUSD expired: nobody answered in time."."""
+    name = (f"{str(d.get('side', '')).upper()} {d['symbol']}".strip() if d.get("symbol")
+            else f"#{d.get('signal_id', '?')}")
+    by = f" by {who(d['by'])}" if d.get("by") else ""
+    result = d.get("result")
+    if result == "expired":
+        return f"⌛ Trade idea {name} expired: nobody answered in time. Nothing was sent."
+    if result == "failed":
+        return f"❌ Trade idea {name}: Yes{by}, but the order failed (the reason follows)."
+    if result == "sent":
+        return f"Trade idea {name}: Yes{by}, order sent."
+    if result == "rejected":
+        return f"Trade idea {name}: No{by}. Nothing was sent."
+    return f"Trade idea {name}: {result}{by}"
+
+
 def format_event(ev: dict) -> tuple[str, list[tuple[str, str]] | None] | None:
     """Text (+ optional inline buttons [(label, callback_data)]) for a bus event; None = not alerted."""
     t, d = ev.get("type"), ev.get("data", {})
@@ -230,7 +295,7 @@ def format_event(ev: dict) -> tuple[str, list[tuple[str, str]] | None] | None:
                 f"Tap Yes within {mins} min (price is re-checked before sending).")
         return text, [("✅ Yes, trade", f"ap:{d['signal_id']}"), ("❌ No", f"rj:{d['signal_id']}")]
     if t == EventType.APPROVAL_RESOLVED:
-        return f"Approval {d['signal_id']}: {d['result']}" + (f" by {who(d['by'])}" if d.get("by") else ""), None
+        return approval_resolved_text(d), None
     if t == EventType.TRADE_OPENED:
         return (f"🟢 TRADE OPENED: {d['side'].upper()} {d['volume']} lots {d['symbol']} @ {_px(d['price'])}\n"
                 f"SL {_px(d['sl'])} | TP {_px(d['tp'])} | ticket {d['ticket']}\n"

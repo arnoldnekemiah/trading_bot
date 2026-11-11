@@ -66,15 +66,17 @@ places orders.
 
 | Mode | Analyses market | Places orders | Use it for |
 |---|---|---|---|
-| Off | No | No | Default on start. Still connected; shows prices and account. |
+| Off | No | No new ones (open trades are still managed: time exits, stop moves) | Default on start. Still connected; shows prices and account. |
 | Watch | Yes | No | Logs "paper" signals with entry, SL and TP to compare against what the market did. |
-| Approve | Yes | Only after the owner taps Yes | Each signal goes to the dashboard and Telegram with Yes / No and an expiry (default 60 s). |
+| Approve | Yes | Only after the owner taps Yes | Each signal goes to the dashboard and Telegram with Yes / No and an expiry (`approval_timeout_seconds`, 300 s in the shipped risk config). |
 | Auto | Yes | Yes, within risk limits | Only after Watch and Approve results are trusted. |
 
 **Controls available in every mode**
 
 - **Stop:** switch to Off immediately, choosing to leave open trades or close all of them.
 - **Close all:** flatten every position the bot opened (identified by magic number).
+- **Confirm steps (FR-54):** what adds risk or closes trades asks first (switching to Auto, a manual trade, taking
+  a setup, Close all, Stop-and-close); what only reduces risk is carried out at once (Off, Watch, plain Stop).
 - **Per-strategy and per-symbol switches:** e.g. range engine on EURUSD only.
 - **Mode changes from:** the dashboard (primary) and Telegram commands (`/status`, `/off`, `/watch`, `/approve`,
   `/auto`, `/closeall`) as backup.
@@ -539,6 +541,51 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   commands), account and person. My account for administrators too (Telegram, Security).
   (f) Logging out, or a refused session, clears the whole browser-tab session, so the next person in the tab sees
   none of the previous one's codes or links. No page sends anything on a rerun (a test reruns every page).
+- FR-53 is not used (it was the sweep + fair-value-gap engine, which failed the lab on every pair and was removed
+  on the owner's request, 2026-11-08).
+- FR-54 Safety and correctness across the engine, Telegram and the dashboard (owner request 2026-11-11: "improve
+  the algorithm and workflows throughout"; owner choices: fix engine gaps only, with no new strategy and no claim of
+  a better edge, since the lab of 2026-11-05 rates no strategy-pair "holds up"; a Confirm step for what adds risk or
+  closes trades and none for what reduces risk; four phases, FR-54 to FR-57).
+  (a) The confirm rule, in one place (`bot/commands.py` `needs_confirm`, `confirm_question`, the button labels and
+  outcome texts every surface uses): switching to Auto, a manual trade, taking a setup, Close all and
+  Stop-and-close ask first; Off, Watch, plain Stop and Approve (where each trade still waits for its Yes) are
+  carried out at once. A parked action lives on the bus (`Bus.put_confirm` / `take_confirm`, like the approvals):
+  it expires (5 minutes; 2 for an order at the price of now), works once, and only for the person who asked.
+  (b) Engine. One entry decision (`Engine._entry`) for a strategy signal, the Yes on a request, a confirmed setup and
+  a manual trade: the pair's switch (a Yes on a pair a brake switched off meanwhile is refused), the account's
+  instruments (Take and `/trade` on a client account too), spread pause, price drift, then the risk check, sized with
+  the volatility ratio on every path so a Yes sends the size its request showed. An order refused for the account
+  (wrong MT5 login, a live account that is not allowed: `LOCAL_ACCOUNT_REFUSED`) falls back to Off; a link failure
+  before the send is a recorded "not sent" and never a signal left as new; a fault in an order command is
+  recorded and falls back to Off, a database or Redis fault inside a command uses the infra grace. "order failed:
+  <why>" replaces "see errors" (clients cannot open that page). A close the bot decides by itself waits for a closed
+  market (`can_close_now`) and backs off after a failure (1, 2, 5, 15, 30, then 60 s; one error row and one alert
+  per episode; partial closes and stop moves too); Stop-and-close and Close all are always sent. Open trades stay
+  managed in Off (time exits, stop moves): deliberate, and the Stop answer says so. Latent bugs: the weekly loss
+  window with `trading_day: broker` now starts with Monday's trading day (`risk.week_start`), and the drift
+  auto-pause also runs on the first day after a start (an audit row keeps it to once a day).
+  (c) Telegram (`bot/telegram_auth.py`, `bot/telegram_lanes.py`). Who controls the bot: the private chat's owner as
+  before; `TELEGRAM_ADMIN_IDS` when set; in a group without it, the group's Telegram admins, while other members
+  may read the status and reduce risk (`/off`, `/watch`, `/stop`); `/whoami`. Only new messages are handled (an
+  edited message re-ran its command), other groups get no answer, and a command written while the service was
+  down is not carried out (except `/stop` and `/off`). Buttons: the tap is answered first, the result is written
+  under the message or sent when it cannot be edited, a resolved trade idea loses its Yes/No wherever it was
+  answered and its follow-up names the trade; the scalp switch, the Take button and a client's account picker are
+  parked actions (the old never-expiring ones are refused). One lane per chat keeps a chat's commands in order
+  while the assistant (90 s limit), reports, briefings and analyses run on the side, so `/stop` never waits; no
+  fast lane for `/stop`, which could overtake a Confirm for Auto. A handler fault is answered, not silent. The
+  administrator's chat reads account 1 only (`repo.for_account`: reports, summaries, drift, the assistant); the
+  daily summary counts trades by close time, each in exactly one summary. The assistant cannot switch scalping and
+  a failed or stopped answer leaves no proposal behind. An alert that could not be sent is tried again (the cursor
+  waits); a Redis outage is reported as that; a mistyped `BRIEFING_UTC` is said once.
+  (d) Dashboard and API. Live: Off, Watch and Approve apply at once, Auto asks (and says so on a live account);
+  Stop is instant, Stop-and-close and Close all ask, and Close all says the mode stays. Strategy switches are one
+  form with an Apply button. A save shows what the bot did with it (reloaded, offline, or fell back to Off) and is
+  no longer reported as failed when only the reload failed; the config editor saves only the text it validated;
+  Instruments is one save and warns before a spread cap is removed. A stopped bot's last state is marked as old
+  and its controls are disabled; an API outage no longer logs everyone out; a pending account says it waits for the
+  administrator.
 
 ## Non-functional requirements
 

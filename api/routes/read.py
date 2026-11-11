@@ -20,12 +20,22 @@ router = APIRouter()
 
 @router.get("/status")
 def get_status(request: Request, sc: Scope = Depends(scoped)) -> dict:
+    """`state` is the bot's last published state and stays in Redis when the bot stops, so the answer says how old
+    it is (`state_age_s`) and whether to trust it (`stale`: the bot is offline, or its state is older than
+    `stale_after_s`): a dashboard must not show a dead bot's quotes, positions and mode as current (FR-54)."""
     b = sc.bus
     age = b.heartbeat_age()
     stale = request.app.state.settings.heartbeat_stale_s
-    return {"online": age is not None and age <= stale, "heartbeat_age_s": age, "heartbeat": b.heartbeat(),
-            "state": b.read_state(), "mode": b.read_mode().value, "ai_scan": b.read_ai_scan(),
-            "account_id": sc.account_id}
+    online = age is not None and age <= stale
+    state = b.read_state()
+    try:
+        state_age = max(0.0, datetime.now(UTC).timestamp() - float(state["ts"])) if state else None
+    except (KeyError, TypeError, ValueError):
+        state_age = None
+    return {"online": online, "heartbeat_age_s": age, "heartbeat": b.heartbeat(),
+            "state": state, "mode": b.read_mode().value, "ai_scan": b.read_ai_scan(),
+            "account_id": sc.account_id, "state_age_s": state_age, "stale_after_s": stale,
+            "stale": not online or (state_age is not None and state_age > stale)}
 
 
 @router.get("/ai-scorecard")

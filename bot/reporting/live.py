@@ -10,12 +10,15 @@ from bot.reporting.pdf import PdfReport, add_performance
 
 
 def period_report(repo, start: datetime, end: datetime, title: str, subtitle: str = "",
-                  notes: list[str] | None = None) -> bytes:
+                  notes: list[str] | None = None, by: str = "open") -> bytes:
+    """`by`: "open" takes the trades opened in [start, end] (as before); "close" takes the trades CLOSED in
+    [start, end), which is what a daily report needs: each closed trade in exactly one day's report."""
     rep = PdfReport(title, subtitle or f"{start:%Y-%m-%d %H:%M} -> {end:%Y-%m-%d %H:%M} UTC")
     if notes:
         rep.bullets(notes)
-    live = repo.trades_frame(kind="live", status="closed", start=start, end=end, limit=100_000)
-    paper = repo.trades_frame(kind="paper", status="closed", start=start, end=end, limit=100_000)
+    window = {"closed_start": start, "closed_end": end} if by == "close" else {"start": start, "end": end}
+    live = repo.trades_frame(kind="live", status="closed", limit=100_000, **window)
+    paper = repo.trades_frame(kind="paper", status="closed", limit=100_000, **window)
     # no account equity curve: it moves with deposits, withdrawals and manual trades; the curve is the bot's own result
     starting = repo.first_equity_since(start)
     add_performance(rep, live, starting, None, heading="Live trades (the bot's own)")

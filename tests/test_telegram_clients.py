@@ -3,10 +3,12 @@ accounts, and each client account's events relayed to its user's chat."""
 
 import asyncio
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import fakeredis
 import pytest
 
+from bot import commands
 from bot.alerts import TelegramService
 from bot.bus import Bus, EventType
 from bot.telegram_clients import CLIENT_HELP, NOT_LINKED, client_buttons
@@ -15,6 +17,8 @@ from db.repo import Repo
 pytestmark = pytest.mark.usefixtures("ai_trading")  # AI trading retired (FR-44): its dormant code switched on
 
 OWNER_CHAT, ANN_CHAT, BOB_CHAT = 999, 101, 202
+ANN = SimpleNamespace(id=ANN_CHAT, username="ann")  # in a private chat the Telegram user id is the chat id
+BOB = SimpleNamespace(id=BOB_CHAT, username="bob")
 
 
 @pytest.fixture
@@ -26,10 +30,10 @@ def svc(settings):
     s = TelegramService(settings.model_copy(update={"telegram_chat_id": OWNER_CHAT}), bus, repo)
     s.sent, s.commands = [], []
 
-    async def send_chat(app, chat_id, text, buttons=None):
+    async def send_chat(app, chat_id, text, buttons=None, **kw):
         s.sent.append((chat_id, text, buttons))
 
-    async def command(cmd, bus=None, follow_up=True):
+    async def command(cmd, bus=None, follow_up=True, chat_id=None):
         s.commands.append((cmd.type.value, cmd.args, cmd.actor, (bus or s.bus).namespace))
         return "✅ done"
 
@@ -47,6 +51,21 @@ def user(repo, email, chat=None, code=None, **kw) -> int:
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def online(svc, account_id: int, mode: str = "watch") -> None:
+    """The account's bot is running (a heartbeat and a published state)."""
+    b = svc.bus.for_account(account_id)
+    b.beat(mode=mode)
+    b.write_state({"mode": mode, "positions": [{"ours": True, "side": "buy", "volume": 0.1, "symbol": "EURUSD",
+                                                "price_open": 1.1, "profit": 0.0}]})
+
+
+def confirm_data(buttons) -> tuple[str, str]:
+    """The callback data of a question's Confirm and Cancel buttons."""
+    (yes, ok), (no, cancel) = buttons
+    assert commands.CONFIRM in yes and commands.CANCEL in no
+    return ok, cancel
 
 
 def test_linking_a_chat_with_a_one_time_code(svc):
@@ -76,13 +95,60 @@ def test_commands_go_to_the_clients_own_account_only(svc):
     assert run(svc.client_reply(ANN_CHAT, "/watch"))[0] == "✅ done"
     assert svc.commands[-1] == ("set_mode", {"mode": "watch", "reason": "telegram command"},
                                 "telegram:ann@example.com", f"acct:{a}")
-    assert run(svc.client_reply(ANN_CHAT, "/closeall"))[0] == "✅ done" and svc.commands[-1][0] == "close_all"
+    # closing trades asks first (FR-54); with the bot offline there is nothing to ask about
+    n = len(svc.commands)
+    assert "offline" in run(svc.client_reply(ANN_CHAT, "/closeall", ANN.id))[0] and len(svc.commands) == n
+    online(svc, a)
+    text, buttons = run(svc.client_reply(ANN_CHAT, "/closeall", ANN.id))
+    assert "Close the 1 bot trade now at market?" in text and len(svc.commands) == n  # nothing sent yet
+    ok, _ = confirm_data(buttons)
+    assert ok.startswith(f"ok:{a}:")
+    assert run(svc.client_button(ANN_CHAT, ok, ANN)) == ("✅ done", None) and svc.commands[-1][0] == "close_all"
+    assert svc.commands[-1][2] == "telegram:ann@example.com" and svc.commands[-1][3] == f"acct:{a}"
+    assert run(svc.client_button(ANN_CHAT, ok, ANN)) == (commands.EXPIRED, None)  # a second tap does nothing
+    assert len(svc.commands) == n + 1
     assert f"#{a} Ann demo" in run(svc.client_reply(ANN_CHAT, "/status"))[0]
     b = repo.add_account("Ann second", user_id=uid, status="active")
-    text, buttons = run(svc.client_reply(ANN_CHAT, "/auto"))
-    assert "which account" in text and [cb for _, cb in buttons] == [f"cm:auto:{a}", f"cm:auto:{b}"]
-    assert run(svc.client_button(ANN_CHAT, f"cm:auto:{b}")) == "✅ done" and svc.commands[-1][3] == f"acct:{b}"
+    online(svc, b)
+    text, buttons = run(svc.client_reply(ANN_CHAT, "/auto", ANN.id))
+    assert "which account" in text and [cb.rsplit(":", 1)[0] for _, cb in buttons] == [f"pk:{a}", f"pk:{b}"]
+    pick_b = buttons[1][1]
+    text, buttons = run(svc.client_button(ANN_CHAT, pick_b, ANN))  # the account chosen: Auto still asks
+    assert text.startswith("👉 Switch to AUTO?") and len(svc.commands) == n + 1
+    assert run(svc.client_button(ANN_CHAT, pick_b, ANN)) == (commands.EXPIRED, None)  # the picker works once
+    ok, cancel = confirm_data(buttons)
+    assert run(svc.client_button(ANN_CHAT, ok, ANN)) == ("✅ done", None)
+    assert svc.commands[-1][0] == "set_mode" and svc.commands[-1][3] == f"acct:{b}"
+    # Cancel sends nothing; the old never-expiring account buttons are refused
+    _, buttons = run(svc.client_reply(ANN_CHAT, "/watch", ANN.id))
+    text, buttons = run(svc.client_button(ANN_CHAT, buttons[0][1], ANN))  # watch reduces risk: sent at once
+    assert text == "✅ done" and buttons is None
+    _, buttons = run(svc.client_reply(ANN_CHAT, "/closeall", ANN.id))
+    _, buttons = run(svc.client_button(ANN_CHAT, buttons[0][1], ANN))
+    sent = len(svc.commands)
+    assert run(svc.client_button(ANN_CHAT, confirm_data(buttons)[1], ANN)) == (commands.CANCELLED, None)
+    assert run(svc.client_button(ANN_CHAT, f"cm:auto:{b}", ANN)) == (commands.OLD_BUTTON, None)
+    assert len(svc.commands) == sent
     assert run(svc.client_reply(ANN_CHAT, "/plan")) == (CLIENT_HELP, None)  # owner-only commands are not offered
+
+
+def test_a_confirm_button_expires_and_belongs_to_the_chat_that_asked(svc, monkeypatch):
+    from bot import bus as bus_mod
+
+    repo = svc.repo
+    ann = user(repo, "ann@example.com", chat=ANN_CHAT)
+    bob = user(repo, "bob@example.com", chat=BOB_CHAT)
+    a = repo.add_account("Ann demo", user_id=ann, status="active")
+    repo.add_account("Bob demo", user_id=bob, status="active")
+    online(svc, a)
+    _, buttons = run(svc.client_reply(ANN_CHAT, "/auto", ANN.id))
+    ok, _ = confirm_data(buttons)
+    assert "not yours" in run(svc.client_button(BOB_CHAT, ok, BOB))[0]  # Bob cannot use Ann's button
+    assert svc.commands == []
+    real = bus_mod.time.time
+    monkeypatch.setattr(bus_mod.time, "time", lambda: real() + commands.CONFIRM_TTL_S + 1)
+    assert run(svc.client_button(ANN_CHAT, ok, ANN)) == (commands.EXPIRED, None)  # too late
+    assert svc.commands == []
 
 
 def test_buttons_only_reach_the_chats_own_active_accounts(svc):
@@ -91,14 +157,15 @@ def test_buttons_only_reach_the_chats_own_active_accounts(svc):
     bob = user(repo, "bob@example.com", chat=BOB_CHAT)
     a = repo.add_account("Ann demo", user_id=ann, status="active")
     b = repo.add_account("Bob demo", user_id=bob, status="active")
-    assert run(svc.client_button(ANN_CHAT, f"cap:{a}:sig1")) == "✅ done"
+    assert run(svc.client_button(ANN_CHAT, f"cap:{a}:sig1", ANN)) == ("✅ done", None)
     assert svc.commands[-1][:2] == ("approve", {"signal_id": "sig1"}) and svc.commands[-1][3] == f"acct:{a}"
     n = len(svc.commands)
-    for data in (f"cap:{b}:sig2", f"crj:{b}:sig2", "cap:1:sig3", f"cm:auto:{b}", f"cm:plan:{a}", "ap:sig4"):
-        assert "not yours" in run(svc.client_button(ANN_CHAT, data)), data
+    for data in (f"cap:{b}:sig2", f"crj:{b}:sig2", "cap:1:sig3", f"ok:{b}:token", f"pk:{b}:token", "ap:sig4"):
+        text, buttons = run(svc.client_button(ANN_CHAT, data, ANN))
+        assert buttons is None and ("not yours" in text or text == commands.EXPIRED), data
     assert len(svc.commands) == n
     repo.update_user(ann, status="suspended")
-    assert run(svc.client_button(ANN_CHAT, f"crj:{a}:sig1")) == NOT_LINKED
+    assert run(svc.client_button(ANN_CHAT, f"crj:{a}:sig1", ANN)) == (NOT_LINKED, None)
     repo.update_user(ann, status="active", access_until=datetime.now(UTC) - timedelta(minutes=1))
     assert run(svc.client_reply(ANN_CHAT, "/status")) == (NOT_LINKED, None)
 
@@ -148,11 +215,13 @@ def test_a_client_switches_the_ai_scanner_for_their_own_account(svc):
     assert f"#{a} Ann live: AI scanner off" in text and "XAUUSD: sent for Yes/No" in text
     b = repo.add_account("Ann second", user_id=uid, status="active")
     text, buttons = run(svc.client_reply(ANN_CHAT, "/ai on"))
-    assert [cb for _, cb in buttons] == [f"cm:ai_on:{a}", f"cm:ai_on:{b}"]
-    assert run(svc.client_button(ANN_CHAT, f"cm:ai_on:{b}")) == "✅ done" and svc.commands[-1][3] == f"acct:{b}"
+    assert [cb.rsplit(":", 1)[0] for _, cb in buttons] == [f"pk:{a}", f"pk:{b}"]
     bob = user(repo, "bob@example.com", chat=BOB_CHAT)
     repo.add_account("Bob", user_id=bob, status="active")
-    assert run(svc.client_button(BOB_CHAT, f"cm:ai_on:{a}")) == "That account is not yours or not active."
+    assert run(svc.client_button(BOB_CHAT, buttons[0][1], BOB)) == (commands.EXPIRED, None)  # not Bob's chat
+    text, buttons = run(svc.client_reply(ANN_CHAT, "/ai on"))
+    assert run(svc.client_button(ANN_CHAT, buttons[1][1], ANN)) == ("✅ done", None)
+    assert svc.commands[-1][3] == f"acct:{b}"
 
 
 def test_the_scan_acts_for_client_accounts_whose_scanner_is_on(svc):
@@ -228,3 +297,56 @@ def test_the_administrator_is_shown_as_administrator():
     text, _ = format_event({"type": E.MODE_CHANGED, "data": {"from": "off", "to": "auto", "actor": "boss@example.com",
                                                               "source": "dashboard", "reason": None}})
     assert "by Administrator via dashboard" in text
+
+
+def test_a_client_event_that_could_not_be_sent_is_tried_again_not_lost(svc):
+    from bot.telegram_text import EVENT_CONSUMER, RetryLater
+
+    repo, bus = svc.repo, svc.bus
+    ann = user(repo, "ann@example.com", chat=ANN_CHAT)
+    a = repo.add_account("Ann demo", user_id=ann, status="active")
+    run(svc.relay_clients_once(None))
+    bus.for_account(a).publish_event(EventType.TRADE_CLOSED, {
+        "symbol": "EURUSD", "side": "buy", "close_reason": "tp", "close_price": 1.12, "profit": 20.0,
+        "r_multiple": 2.0})
+    before = bus.for_account(a).events_cursor(EVENT_CONSUMER)
+    fail = [True]
+
+    async def send_chat(app, chat_id, text, buttons=None, strict=False):
+        if fail and fail.pop():
+            raise RetryLater(0.0)  # the network dropped
+        svc.sent.append((chat_id, text, buttons))
+        return SimpleNamespace(message_id=1)
+
+    svc.send_chat = send_chat
+    assert run(svc.relay_clients_once(None)) == 0 and svc.sent == []
+    assert bus.for_account(a).events_cursor(EVENT_CONSUMER) == before  # still unread
+    assert run(svc.relay_clients_once(None)) == 1
+    assert svc.sent[0][0] == ANN_CHAT and "CLOSED EURUSD" in svc.sent[0][1]
+
+
+def test_a_clients_trade_idea_loses_its_buttons_when_it_is_resolved(svc):
+    repo, bus = svc.repo, svc.bus
+    ann = user(repo, "ann@example.com", chat=ANN_CHAT)
+    a = repo.add_account("Ann demo", user_id=ann, status="active")
+    edits = []
+
+    async def send_chat(app, chat_id, text, buttons=None, strict=False):
+        svc.sent.append((chat_id, text, buttons))
+        return SimpleNamespace(message_id=55)
+
+    async def edit(chat_id, message_id, reply_markup=None):
+        edits.append((chat_id, message_id, reply_markup))
+
+    svc.send_chat = send_chat
+    app = SimpleNamespace(bot=SimpleNamespace(edit_message_reply_markup=edit))
+    run(svc.relay_clients_once(app))
+    bus.for_account(a).publish_event(EventType.APPROVAL_REQUEST, {
+        "signal_id": "s1", "side": "buy", "volume": 0.1, "symbol": "EURUSD", "entry": 1.1, "sl": 1.09, "tp": 1.12,
+        "expires_in": 300})
+    run(svc.relay_clients_once(app))
+    bus.for_account(a).publish_event(EventType.APPROVAL_RESOLVED, {"signal_id": "s1", "result": "expired",
+                                                                   "symbol": "EURUSD", "side": "buy"})
+    run(svc.relay_clients_once(app))
+    assert edits == [(ANN_CHAT, 55, None)]
+    assert svc.sent[-1][1] == "⌛ Trade idea BUY EURUSD expired: nobody answered in time. Nothing was sent."

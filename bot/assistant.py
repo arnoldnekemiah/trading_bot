@@ -32,7 +32,7 @@ from loguru import logger
 from bot.ai_scanner import limits
 from bot.analysis import AI_MAX_HOLD_MINUTES, AI_RETIRED, ai_trading, chart_lines, check_ai_trade
 from bot.bus import Bus, Command, CommandType
-from bot.instruments import NO_CRYPTO, is_crypto, normalise
+from bot.instruments import NO_CRYPTO, SCALP_STRATEGIES, is_crypto, normalise
 from bot.news import format_calendar
 from bot.strategy_admin import ConfigChangeRefused, set_symbols, strategy_names
 
@@ -222,6 +222,7 @@ class Assistant:
         self._pending: dict[int, PendingAction] = {}
         self._analyses: dict[str, tuple[float, dict]] = {}  # symbol -> (time, ANALYZE data) for AI trade checks
         self._turn_images: list[tuple[str, bytes]] = []  # charts produced by tools in the current reply
+        self._tasks: set[asyncio.Task] = set()  # background work started by a tool (the report)
 
     # conversation ------------------------------------------------------------------
 
@@ -229,19 +230,26 @@ class Assistant:
         self._history.pop(chat_id, None)
         self._pending.pop(chat_id, None)
 
+    def drop_pending(self, chat_id: int) -> None:
+        """Forget a proposal that will get no Confirm button (its answer failed or was stopped), so nothing
+        half-proposed can be confirmed later (FR-54)."""
+        self._pending.pop(chat_id, None)
+
     async def reply(self, chat_id: int, text: str, actor: str) -> AssistantReply:
         history = self._history.setdefault(chat_id, [])
         messages = [{"role": "system", "content": self.system_prompt()}, *history, {"role": "user", "content": text}]
         proposed: PendingAction | None = None
-        answer = "That needed too many steps; please ask more specifically."
+        answer = ""
         photos: list[tuple[str, bytes]] = []
         for _ in range(MAX_STEPS):
             try:
                 msg, _model = await self.llm.complete(messages, tools())
             except LLMError as e:
                 logger.error("assistant: no model answered: {}", e)
-                return AssistantReply("The AI service did not answer (see the logs). Commands still work: /help",
-                                      photos=photos)
+                if proposed is not None:
+                    self.drop_pending(chat_id)
+                return AssistantReply("The AI service did not answer (see the logs). Nothing was changed. Commands "
+                                      "still work: /help", photos=photos)
             calls = msg.get("tool_calls") or []
             if not calls:
                 answer = (msg.get("content") or "").strip() or "I have no answer to that."
@@ -262,6 +270,11 @@ class Assistant:
                                                           base64.b64encode(png).decode()}}
                       for _, png in self._turn_images)]})
                 photos += self._turn_images
+        if not answer:  # the steps ran out before an answer: a proposal made on the way gets no Confirm button
+            if proposed is not None:
+                self.drop_pending(chat_id)
+                proposed = None
+            answer = "That needed too many steps and nothing was changed; please ask more specifically."
         history += [{"role": "user", "content": text}, {"role": "assistant", "content": answer}]
         del history[:-self.max_history]
         return AssistantReply(answer, proposed, photos)
@@ -515,7 +528,9 @@ limits ("ai_limits") and the entry plans waiting ("ai_entries")."""
     async def tool_send_report(self, days: int = 7) -> dict:
         if self.on_report is None:
             return {"error": "reports are not available here"}
-        asyncio.get_running_loop().create_task(self.on_report(max(1, min(int(days), 365))))
+        task = asyncio.get_running_loop().create_task(self.on_report(max(1, min(int(days), 365))))
+        self._tasks.add(task)  # keep a reference: an unreferenced task can be collected before it finishes
+        task.add_done_callback(self._tasks.discard)
         return {"result": f"the {days}-day report is being built and will arrive as a PDF"}
 
     # actions -------------------------------------------------------------------------
@@ -556,6 +571,10 @@ limits ("ai_limits") and the entry plans waiting ("ai_entries")."""
             name, sym = self._strategy(args.get("strategy")), self._symbol(args.get("symbol"))
             enabled = bool(args.get("enabled"))
             clean = {"strategy": name, "symbol": sym, "enabled": enabled}
+            if tool == "set_strategy_symbol" and name in SCALP_STRATEGIES:
+                # scalping has its own switch (lab settings, the lab verdict shown first): never through here
+                raise ToolInputError("Scalping is switched with /scalp or on the dashboard's Strategies page, not "
+                                     "from the chat.")
             if tool == "pause_strategy":
                 summary = f"{'Resume' if enabled else 'Pause'} {name} on {sym} (configuration unchanged)"
             else:

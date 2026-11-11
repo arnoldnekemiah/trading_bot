@@ -185,12 +185,15 @@ scripts/status.sh
 /trade USDJPY sell 150
 ```
 
-   In Approve the request arrives with Yes/No like any signal; in Auto it is sent at once; Off and Watch refuse it.
+   Telegram first asks you to Confirm (the button works for 2 minutes). Then in Approve the request arrives with
+   Yes/No like any signal; in Auto it is sent; Off and Watch refuse it.
    The stop is the given number of points, else 0.25% of the price (at least 300 points and 3 spreads); the target
    is 1R. The journal records it under the strategy `manual`.
 
-9. **Stop or pause**: `/stop` (mode Off, open trades keep their broker-side SL/TP), `/stop close` (also closes every
-   bot position), `/closeall`, or `scripts/stop.sh`. A restart always comes back in Off.
+9. **Stop or pause**: `/stop` (mode Off at once; open trades keep their broker-side SL/TP, and the bot still
+   manages them: a time exit or a stop move still happens in Off, it only opens nothing new), `/stop close` (also
+   closes every bot position) and `/closeall` (both ask you to Confirm first), or `scripts/stop.sh`. A restart
+   always comes back in Off.
 
 Keep the Mac on, on power and awake during the trading window (the bot holds a `caffeinate -dis` assertion while it
 runs) and MT5 open and logged in. A lost MT5 link keeps your mode for 60 s (`connection_grace_seconds`), then the bot
@@ -250,16 +253,29 @@ scripts/start.sh
   `.venv/bin/streamlit run dashboard/demo_app.py --server.port 8502` (canned data; add `?login=1` for the login
   page, `?role=client` for a client's view).
 - Telegram (@neketrader_bot, only your chat is obeyed):
+  - **who may control it** (FR-54): in a private chat, you, with nothing to set. If `TELEGRAM_CHAT_ID` is a group,
+    only that group's Telegram admins get the controls; every other member can read `/status` and reduce risk
+    (`/off`, `/watch`, `/stop`), so anyone there can stop the bot but not start it. To choose the people yourself,
+    put their Telegram user ids in `TELEGRAM_ADMIN_IDS` (`/whoami` shows an id). Edited messages are ignored, and
+    a command written while the Telegram service was down is not carried out when it comes back (except `/stop`
+    and `/off`);
+  - **Confirm steps** (FR-54): what adds risk or closes trades asks first with Confirm / Cancel buttons: `/auto`,
+    `/trade`, `/closeall`, `/stop close`, Resume AUTO and a Take button. The buttons expire (5 minutes; 2 for a
+    trade), work once, and only for the person who asked. What only reduces risk is carried out at once: `/off`,
+    `/watch`, plain `/stop`; so is `/approve`, where every trade still waits for its own Yes;
   - `/stop` - stop trading now (mode Off; open trades keep their broker-side SL/TP); `/stop close` - stop and close
     every bot position;
   - `/status`, `/off /watch /approve /auto`, `/closeall`, `/report [days]` (performance PDF, default 7 days);
+    reports, briefings and analyses are built on the side, so `/stop` never waits behind them or behind an
+    assistant answer;
   - `/plan` - the trade plan: fresh order-block / supply-demand zones with planned entry, SL, TP and lots (chart
     attached). It is also sent on every switch to Watch/Approve/Auto, and a "new zone" message when one forms;
-  - `/trade SYMBOL buy|sell [stop points]` - one test trade through the bot's pipeline (Approve: Yes/No first;
-    Auto: sent at once; Off/Watch: refused);
+  - `/trade SYMBOL buy|sell [stop points]` - one test trade through the bot's pipeline, after Confirm (Approve:
+    then Yes/No; Auto: sent; Off/Watch: refused);
   - `/analyze SYMBOL` - the M15 chart with key levels, trend on H4/H1/M15, levels with distances in ATR, open
     sessions, spread, news in the next 24 h, and every strategy's verdict and plan. A rule setup that triggers now
-    comes with a **Take** button: the bot re-checks it and sends it (Approve or Auto; your tap is the approval);
+    comes with a **Take** button (only when your own bot is the one running): it asks you to Confirm, then the bot
+    re-checks the setup and sends it (Approve or Auto);
   - `/news [hours]` - the economic calendar for your instruments (Kampala and UTC times, affected pairs, whether
     entries pause); a warning arrives ~30 minutes before each high-impact event on an enabled instrument;
   - `/ai` - says AI trading is retired (FR-44); `/ai off` still switches off a scanner left on by a bot that has not
@@ -280,8 +296,10 @@ scripts/start.sh
     sessions, today's high-impact news, each watchlist instrument's bias, nearest levels, plans and setups, with
     the charts of the first two watchlist pairs (`WATCHLIST` in `.env`; weekends: nothing, as no crypto is traded);
   - "Setup forming" alerts when price is within 0.3 ATR of an enabled strategy's trigger in its entry hours;
-  - approvals arrive with Yes/No buttons; alerts when the bot heartbeat goes stale, and when the bot runs but MT5
-    has been disconnected for 2 minutes (is the MT5 app open?).
+  - approvals arrive with Yes/No buttons, which are taken off the message once the idea is answered (here or on
+    the dashboard) or expires; the follow-up names the trade ("Trade idea BUY EURUSD expired"). Alerts when the bot
+    heartbeat goes stale, when Redis cannot be reached (said as that, not as a lost heartbeat), and when the bot
+    runs but MT5 has been disconnected for 2 minutes (is the MT5 app open?).
 - **Conversation mode** (optional, `bot/assistant.py`): put your OpenRouter key in `.env` (`OPENROUTER_API_KEY`;
   `OPENROUTER_MODEL` / `OPENROUTER_FALLBACK_MODELS` choose the models, an `@preset/<name>` works too) and restart
   (`scripts/start.sh` rebuilds the Telegram container). Then just write to the bot: "why no trade today?", "how did
@@ -316,8 +334,13 @@ scripts/start.sh
 - **News calendar.** A failing feed no longer empties the calendar after a restart (the archived week is read
   back). After 12 h without a feed answer the bot warns once (Telegram, dashboard, `/news`); it keeps trading.
 - **Telegram never misses an event** while its container restarts: events are kept in a Redis stream and sent when it
-  is back (approval requests whose window has passed and old plans are dropped). A command answered after its
-  timeout gets a "Late answer" message instead of a silent "no answer".
+  is back (approval requests whose window has passed and old plans are dropped). An alert that could not be sent
+  for a passing reason (the network, a flood wait) stays unread and is tried again, up to five times (FR-54). A
+  command answered after its timeout gets a "Late answer" message in the chat that asked, instead of a silent "no
+  answer".
+- **A close that fails is not hammered** (FR-54): a time exit that is due while the market is closed waits for the
+  open; a close the broker refuses is tried again after 1, 2, 5, 15, 30 and then every 60 seconds, with one error
+  row and one Telegram alert per episode. Stop-and-close and Close all are always sent at once.
 - **Dead-man's switch** (optional): `HEALTHCHECK_URL` in `.env` (see `.env.example`); an outside service warns you
   when the Mac or VPS is down entirely.
 - **Less bridge load.** The loop reads positions and server time once per step and bars only when a candle can have
@@ -483,6 +506,7 @@ New `.env` keys (`.venv/bin/python scripts/init_env.py` adds them; it generates 
 | `PUBLIC_URL` | the dashboard's address, used in invite links |
 | `NODE_PUBLIC_KEY` | from `.venv/bin/python scripts/node_keys.py` (keeps the private key in `~/.trading_bot/`) |
 | `TELEGRAM_BOT_USERNAME` | optional: the Telegram service publishes the bot's name at its start; client dashboards show a t.me link and a QR code to scan |
+| `TELEGRAM_ADMIN_IDS` | optional: the Telegram user ids that may control the bot from the admin chat, comma-separated (`/whoami` shows an id). Empty: you in a private chat; in a group, that group's Telegram admins |
 
 The schema moved to migration 0004 (users' link codes, sealed passwords, 2FA). The API container applies it on start;
 on this Mac you can also run `.venv/bin/alembic upgrade head`. Next: the Linux node agent that starts one Wine

@@ -214,7 +214,18 @@ def test_scalp_help_is_registered_and_the_confirm_button_saves_then_reloads(monk
     repo = _repo()
     sent = []
 
-    class Bus(_Bus):
+    import fakeredis
+
+    from bot import bus as bus_mod
+    from bot import commands
+
+    class Bus(bus_mod.Bus):  # a real bus (the Confirm buttons are parked on it) with the bot's answers stubbed
+        def read_state(self):
+            return _Bus().read_state()
+
+        def is_enabled(self, strategy, symbol):
+            return True
+
         def bot_online(self, stale):
             return True
 
@@ -222,19 +233,33 @@ def test_scalp_help_is_registered_and_the_confirm_button_saves_then_reloads(monk
             sent.append(cmd)
             return SimpleNamespace(ok=True, message="configs reloaded")
 
+    bus = Bus(fakeredis.FakeRedis(decode_responses=True))
     svc = TelegramService(SimpleNamespace(telegram_chat_id=1, heartbeat_stale_s=30, config_dir=FIXTURE_CONFIG),
-                          bus=Bus(), repo=repo)
-    answer, buttons = asyncio.run(svc.scalp_command("/scalp btc fade on"))
+                          bus=bus, repo=repo)
+    arnold = SimpleNamespace(username="arnold", id=1)
+    answer, buttons = asyncio.run(svc.scalp_command("/scalp btc fade on", 1, arnold))
     assert "turn ON" in answer and "weekends" in answer and not sent
-    assert buttons == [("Confirm: btc fade on", "sc:scalp_reversion:BTCUSD:1"), ("Cancel", "sx:0")]
-    answer, buttons = asyncio.run(svc.scalp_command("/scalp"))
-    assert "Scalping on BTCUSD: band fade: off" in answer and buttons is None
-    result = asyncio.run(svc.scalp_confirm("scalp_reversion:BTCUSD:1", SimpleNamespace(username="arnold", id=1)))
+    (yes, ok), (no, cancel) = buttons
+    assert yes == f"✅ {commands.CONFIRM}: btc fade on" and ok.startswith("ok:1:")
+    assert no == f"❌ {commands.CANCEL}" and cancel.startswith("no:1:")
+    answer, none = asyncio.run(svc.scalp_command("/scalp"))
+    assert "Scalping on BTCUSD: band fade: off" in answer and none is None
+    # the Confirm button: saved once, then the bot reloads
+    result, _ = asyncio.run(svc.owner_button(1, arnold, "ok", ok.split(":", 1)[1]))
     assert result.startswith("✅ scalp_reversion v2 saved: BTCUSD on (lab not run). ✅ configs reloaded")
     assert repo.active_config("scalp_reversion")[1]["symbols"] == ["BTCUSD"]
     assert [c.type for c in sent] == [CommandType.RELOAD_CONFIG] and sent[0].actor == "telegram:arnold"
     (row,) = repo.audit_log(action="scalping")
     assert row.actor == "telegram:arnold" and row.source == "telegram"
-    result = asyncio.run(svc.scalp_confirm("order_block:BTCUSD:1", None))
+    # FR-54: a second tap does nothing, and neither does a new Confirm for what is already so (no duplicate version)
+    assert asyncio.run(svc.owner_button(1, arnold, "ok", ok.split(":", 1)[1])) == (commands.EXPIRED, None)
+    _, again = asyncio.run(svc.scalp_command("/scalp btc fade on", 1, arnold))
+    result, _ = asyncio.run(svc.owner_button(1, arnold, "ok", again[0][1].split(":", 1)[1]))
+    assert result.startswith("❌ Not changed") and "already on" in result
+    assert repo.active_config("scalp_reversion")[0] == 2 and len(sent) == 1
+    # the buttons used before FR-54 carried the change itself and never expired: refused
+    assert asyncio.run(svc.owner_button(1, arnold, "sc", "scalp_reversion:BTCUSD:0")) == (commands.OLD_BUTTON, None)
+    assert repo.active_config("scalp_reversion")[1]["symbols"] == ["BTCUSD"]
+    result = asyncio.run(svc.scalp_confirm("order_block", "BTCUSD", True, "telegram:arnold"))
     assert result.startswith("❌ Not changed")
-    assert len(scalping.status(repo, Bus(), FIXTURE_CONFIG)) == 3
+    assert len(scalping.status(repo, bus, FIXTURE_CONFIG)) == 3

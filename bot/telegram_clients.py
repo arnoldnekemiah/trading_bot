@@ -14,23 +14,38 @@ and the owner's scan then acts for every client account whose scanner is on (ai_
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import secrets
 import time
+from datetime import UTC, datetime
 
 from loguru import logger
 
+from bot import commands
 from bot.ai_scanner import Target, entries_lines
 from bot.analysis import AI_RETIRED, ai_trading
 from bot.bus import OWNER_ACCOUNT, Command, CommandType, EventType
 from bot.domain import utcnow
 from bot.instruments import ai_pairs, client_symbols
-from bot.telegram_text import EVENT_CONSUMER, MODE_COMMANDS, event_stale, format_event, format_status, parse_command
+from bot.telegram_auth import age_s, late_text, too_late
+from bot.telegram_text import (
+    EVENT_CONSUMER,
+    MAX_SEND_TRIES,
+    MODE_COMMANDS,
+    RetryLater,
+    command_word,
+    event_stale,
+    format_event,
+    format_status,
+    keyboard,
+    parse_command,
+    passing_failure,
+)
 
 CLIENT_COMMANDS = ["start", "help", "status", "off", "watch", "approve", "auto", "closeall", "ai"]
 CLIENT_HELP = ("/status - your accounts: mode, equity, positions\n"
-               "/off /watch /approve /auto - switch your account's mode\n"
+               "/off /watch /approve /auto - switch your account's mode (/auto asks for Confirm)\n"
                "/ai - AI trading is retired: the bot trades its rule strategies only\n"
-               "/closeall - close your account's bot positions (Off stays your choice)\n"
+               "/closeall - close your account's bot positions (a Confirm button first; the mode stays)\n"
                "/help - this list\n"
                "Trade ideas in Approve come here with Yes/No buttons.")
 AI_WORDS = {"ai_on": True, "ai_off": False}  # client buttons cm:ai_on:<account> / cm:ai_off:<account>
@@ -47,6 +62,15 @@ def client_buttons(out: tuple[str, list[tuple[str, str]] | None], account_id: in
     mapped = [(label, f"c{data[:2]}:{account_id}:{data[3:]}") for label, data in buttons or []
               if data[:3] in ("ap:", "rj:")]
     return text, mapped or None
+
+
+NOT_YOURS = "That account is not yours or not active."
+
+
+def client_actor(user) -> str:
+    """A client's audit actor (the actor columns hold 40 characters; a long email is cut, never an error that
+    would use up an approval without sending its order)."""
+    return f"telegram:{user.email}"[:40]
 
 
 def _usable(user) -> bool:
@@ -125,13 +149,16 @@ class ClientsMixin:
 
     # answers --------------------------------------------------------------------------------------
 
-    async def client_command(self, user, account_id: int, word: str) -> str:
+    async def client_command(self, user, account_id: int, word: str, chat_id: int,
+                             tg_user_id: int | None = None) -> tuple[str, list[tuple[str, str]] | None]:
+        """One command for one of the client's accounts: (answer, buttons). The same confirm rule as everywhere
+        (bot/commands.py): /auto and /closeall come back as a question with Confirm / Cancel."""
+        actor = client_actor(user)
         if word in AI_WORDS:
-            cmd = Command(CommandType.AI_AUTO, {"enabled": AI_WORDS[word]}, actor=f"telegram:{user.email}",
-                          source="telegram")
+            cmd = Command(CommandType.AI_AUTO, {"enabled": AI_WORDS[word]}, actor=actor, source="telegram")
         else:
-            cmd = parse_command(f"/{word}", actor=f"telegram:{user.email}")
-        return await self._command(cmd, bus=self.bus.for_account(account_id), follow_up=False)
+            cmd = parse_command(f"/{word}", actor=actor)
+        return await self.request(cmd, chat_id=chat_id, user_id=tg_user_id, account_id=account_id)
 
     def client_ai_status(self, accounts: list) -> str:
         parts = []
@@ -150,7 +177,8 @@ class ClientsMixin:
             parts.append("\n".join(lines))
         return "\n\n".join(parts)
 
-    async def client_reply(self, chat_id: int, text: str) -> tuple[str, list[tuple[str, str]] | None]:
+    async def client_reply(self, chat_id: int, text: str,
+                           tg_user_id: int | None = None) -> tuple[str, list[tuple[str, str]] | None]:
         """The answer to a command from a non-owner chat: (text, buttons)."""
         parts = text.strip().split()
         word = parts[0].lstrip("/").split("@")[0].lower() if parts else ""
@@ -176,53 +204,109 @@ class ClientsMixin:
                 return "The AI scanner is not available right now (the administrator's AI service is off).", None
             word = f"ai_{arg}"
         if len(accounts) == 1:
-            return await self.client_command(user, accounts[0].id, word), None
-        return f"/{word}: which account?", [(f"#{a.id} {a.label}", f"cm:{word}:{a.id}") for a in accounts]
+            return await self.client_command(user, accounts[0].id, word, chat_id, tg_user_id)
+        # which account? The choice is parked on the bus: its buttons expire and work once (FR-54)
+        token = secrets.token_urlsafe(8)
+        await asyncio.to_thread(self.bus.put_confirm, token, {
+            "kind": "pick", "chat_id": chat_id, "user_id": tg_user_id, "word": word,
+            "accounts": [a.id for a in accounts]}, commands.CONFIRM_TTL_S)
+        return f"/{word}: which account?", [(f"#{a.id} {a.label}", f"pk:{a.id}:{token}") for a in accounts]
 
-    async def client_button(self, chat_id: int, data: str) -> str:
-        """A button tapped in a non-owner chat: only for that chat's own active accounts."""
+    async def client_refusal(self, chat_id: int, tg_user, kind: str, rest: str) -> str | None:
+        """Why this tap in a client chat is refused without touching the message, else None."""
+        if kind in ("ok", "no"):
+            acct, _, token = rest.partition(":")
+            if acct.isdigit():
+                return await self.confirm_refusal(int(acct), token, chat_id, getattr(tg_user, "id", None))
+        return None
+
+    async def client_button(self, chat_id: int, data: str,
+                            tg_user=None) -> tuple[str, list[tuple[str, str]] | None]:
+        """A button tapped in a non-owner chat: only for that chat's own active accounts. (text, next buttons)."""
         user = await asyncio.to_thread(self.client_user, chat_id)
         if user is None:
-            return NOT_LINKED
+            return NOT_LINKED, None
         kind, _, rest = data.partition(":")
         first, _, second = rest.partition(":")
         mine = {a.id for a in await asyncio.to_thread(self.client_accounts, user)}
-        if kind == "cm" and first == "ai_on" and not ai_trading():
-            return f"{AI_RETIRED}."
-        if kind == "cm" and second.isdigit() and int(second) in mine and (first in MODE_COMMANDS or first in AI_WORDS
-                                                                          or first == "closeall"):
-            return await self.client_command(user, int(second), first)
-        if kind in ("cap", "crj") and first.isdigit() and int(first) in mine and second:
+        uid = getattr(tg_user, "id", None)
+        if kind in ("ok", "no") and first.isdigit() and second:  # Confirm / Cancel: ok:<account>:<token>
+            if int(first) not in mine:
+                return NOT_YOURS, None
+            return await self.confirm_tap(kind == "ok", int(first), second, chat_id, tg_user)
+        if kind == "pk" and first.isdigit() and second:  # the account chosen for a command: pk:<account>:<token>
+            p = await asyncio.to_thread(self.bus.take_confirm, second)
+            if p is None or p.get("chat_id") != chat_id or p.get("kind") != "pick":
+                return commands.EXPIRED, None
+            word = str(p.get("word", ""))
+            if int(first) not in mine or int(first) not in (p.get("accounts") or []):
+                return NOT_YOURS, None
+            if word == "ai_on" and not ai_trading():
+                return f"{AI_RETIRED}.", None
+            if not (word in MODE_COMMANDS or word in AI_WORDS or word == "closeall"):
+                return commands.EXPIRED, None
+            return await self.client_command(user, int(first), word, chat_id, uid)
+        if kind in ("cap", "crj") and first.isdigit() and second:
+            if int(first) not in mine:
+                return NOT_YOURS, None
             cmd = Command(CommandType.APPROVE if kind == "cap" else CommandType.REJECT, {"signal_id": second},
-                          actor=f"telegram:{user.email}", source="telegram")
-            return await self._command(cmd, bus=self.bus.for_account(int(first)), follow_up=False)
-        return "That account is not yours or not active."
+                          actor=client_actor(user), source="telegram")
+            self._approval_msgs.pop((int(first), second), None)  # answered here: its buttons go with this edit
+            return await self._command(cmd, bus=self.bus.for_account(int(first)), chat_id=chat_id), None
+        if kind == "cm":  # the account buttons used before FR-54: they never expired
+            return commands.OLD_BUTTON, None
+        return NOT_YOURS, None
 
     # relay ----------------------------------------------------------------------------------------
 
-    async def send_chat(self, app, chat_id: int, text: str, buttons: list[tuple[str, str]] | None = None) -> None:
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-
-        markup = InlineKeyboardMarkup([[InlineKeyboardButton(lbl, callback_data=cb) for lbl, cb in buttons]]) \
-            if buttons else None
+    async def send_chat(self, app, chat_id: int, text: str, buttons: list[tuple[str, str]] | None = None,
+                        strict: bool = False):
+        """Send to a client's chat and return the message (None when it could not be sent). A blocked bot or a
+        deleted chat never stops the relay; with `strict` a passing failure raises RetryLater for a retry."""
         try:
-            await app.bot.send_message(chat_id=chat_id, text=text, reply_markup=markup)
-        except Exception as e:  # blocked bot, deleted chat: never stop the relay
+            return await app.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard(buttons))
+        except Exception as e:
             logger.error("telegram send to client chat {} failed: {}", chat_id, e)
+            if strict and (delay := passing_failure(e)) is not None:
+                raise RetryLater(delay) from e
+            return None
 
     async def relay_clients_once(self, app) -> int:
-        """Each client account's new events to its user's chat, read with the account's own cursor."""
+        """Each client account's new events to its user's chat, read with the account's own cursor. An event that
+        could not be sent for a passing reason stays unread (the cursor waits) and is tried again, a few times."""
         n = 0
+        wait = self.__dict__.setdefault("_relay_after", {})  # account -> not before this time (a flood wait)
         for acct, chat in (await asyncio.to_thread(self.client_routes)).items():
+            if time.time() < wait.get(acct, 0.0):
+                continue
             b = self.bus.for_account(acct)
             for entry_id, ev in await asyncio.to_thread(b.read_events, EVENT_CONSUMER, 50, None):
                 if ev.get("type") in CLIENT_EVENTS and not event_stale(ev, time.time()):
-                    out = format_event(ev)
-                    if out:
-                        await self.send_chat(app, chat, *client_buttons(out, acct))
+                    try:
+                        await self.relay_client_event(app, acct, chat, ev)
+                    except RetryLater as r:
+                        if self.note_retry((acct, entry_id)):
+                            logger.warning("event {} for account {} not sent yet ({}): trying again", entry_id,
+                                           acct, r)
+                            wait[acct] = time.time() + min(r.delay, 30.0)
+                            break  # this account's cursor stays here; a later round reads the event again
+                        logger.error("event {} for account {} dropped after {} tries", entry_id, acct,
+                                     MAX_SEND_TRIES)
+                self.forget_retry((acct, entry_id))
                 await asyncio.to_thread(b.set_events_cursor, EVENT_CONSUMER, entry_id)
                 n += 1
         return n
+
+    async def relay_client_event(self, app, acct: int, chat: int, ev: dict) -> None:
+        d = ev.get("data") or {}
+        if ev.get("type") == EventType.APPROVAL_RESOLVED:  # the idea's own message loses its Yes/No buttons
+            await self.strip_approval(app, acct, str(d.get("signal_id", "")))
+        out = format_event(ev)
+        if not out:
+            return
+        msg = await self.send_chat(app, chat, *client_buttons(out, acct), strict=True)
+        if ev.get("type") == EventType.APPROVAL_REQUEST and msg is not None:
+            self._approval_msgs[(acct, str(d.get("signal_id", "")))] = (chat, msg.message_id)
 
     async def relay_clients(self, app, every_s: float = 2.0) -> None:
         logger.info("relaying client accounts' events to their chats")
@@ -238,20 +322,15 @@ class ClientsMixin:
     # telegram handlers ----------------------------------------------------------------------------
 
     async def on_client_command(self, update, context) -> None:
+        """A message in a private chat that is not the administrator's (other groups are never answered: the
+        handlers' filter). One written while the service was down is not carried out when it comes back."""
         msg, chat = update.effective_message, update.effective_chat
         if chat.type != "private":
-            await msg.reply_text("Talk to the bot in a private chat.")
             return
-        text, buttons = await self.client_reply(chat.id, msg.text or "")
-        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-
-        markup = InlineKeyboardMarkup([[InlineKeyboardButton(lbl, callback_data=cb) for lbl, cb in buttons]]) \
-            if buttons else None
-        await msg.reply_text(text, reply_markup=markup)
-
-    async def on_client_button(self, update, context) -> None:
-        q = update.callback_query
-        result = await self.client_button(q.message.chat.id, q.data or "")
-        await q.answer(result[:190])
-        with contextlib.suppress(Exception):  # the message may be too old to edit
-            await q.edit_message_text(f"{q.message.text}\n\n{result}")
+        age = age_s(getattr(msg, "date", None), datetime.now(UTC))
+        if too_late(command_word(msg.text or ""), age):
+            await msg.reply_text(late_text(age))
+            return
+        user = update.effective_user
+        text, buttons = await self.client_reply(chat.id, msg.text or "", getattr(user, "id", None))
+        await msg.reply_text(text, reply_markup=keyboard(buttons))

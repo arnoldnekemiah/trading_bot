@@ -57,6 +57,11 @@ class WrongLogin(RuntimeError):
     """The terminal is on another MT5 login than the executor's account: no order may reach it."""
 
 
+# order_send refuses before anything reaches the terminal. Deliberately not AdapterErrors: the order manager would
+# report "result unknown" for an order that was never sent (FR-54)
+ORDER_REFUSALS = (WrongLogin, LiveAccountRefused)
+
+
 class NotConnected(AdapterError):
     pass
 

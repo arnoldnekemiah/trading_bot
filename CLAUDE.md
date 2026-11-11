@@ -25,6 +25,14 @@ Product spec and workplan: `docs/PRD.md` (FR-x / NFR-x ids). Setup state and run
   account trades live only with the admin's per-account `allow_live` AND `ALLOW_LIVE=true` in its executor's env.
   The signal engine places no orders and never touches per-account data. Account 1 is the owner's. Claude places no orders on any account, the owner's or a client's.
 - The bot is the only writer of the mode key. Every mode change writes `mode_changes` + `audit_log`.
+- Confirm rule (FR-54, owner decision 2026-11-11): whether a command waits for a Confirm, and its question, labels
+  and outcome texts, come from `bot/commands.py` on every surface (dashboard, API, Telegram, assistant). What adds
+  risk or closes trades asks first; what only reduces risk (Off, Watch, plain Stop) never does. A Telegram button
+  that acts carries a token parked on the bus (`Bus.put_confirm`), never the action itself.
+- Every order path decides its entry in `Engine._entry` (switch, instruments, spread pause, drift, risk, size).
+  Do not add a second copy of that decision.
+- The Telegram service reads the administrator's own data through `self.own` (`repo.for_account(1)`); the unscoped
+  repo there is for users, accounts and configs only.
 - Strategy, sizing, exit resolution and metrics are shared by live and backtest: `bot/strategies/`, `bot/risk.py`, `bot/fills.py`, `bot/analytics/metrics.py`. Do not fork them in `research/`.
 - Timestamps are UTC (tz-aware) everywhere. Config changes create a new version; never overwrite.
 

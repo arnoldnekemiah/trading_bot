@@ -18,13 +18,17 @@ from dashboard.common import (
     USER_TONE,
     account_badges,
     act,
+    ask_confirm,
     call,
+    confirmed,
+    confirming,
     done,
     go_to,
     is_live,
     note,
     owner_api,
     owner_of,
+    saved_note,
 )
 
 
@@ -36,19 +40,6 @@ def _until(d: date | None) -> str | None:
 def _muted(text: str) -> str:
     """Grey text as HTML: markdown would turn an email into a link."""
     return f'<div class="nk-muted">{html.escape(text)}</div>'
-
-
-def _risk_update(a, update: dict, comment: str) -> int | None:
-    """Fields of the risk config saved as a new version (the bots reload it; client bots within a minute)."""
-    owner = a.scoped(None)
-    risk = call(owner.get, "/configs/risk")
-    if not risk:
-        return None
-    data = {k: v for k, v in risk["data"].items() if k != "version"}
-    r = call(owner.post, "/configs/risk", {"data": {**data, **update}, "comment": comment})
-    if r:
-        reads.clear()
-    return r["version"] if r else None
 
 
 # --------------------------------------------------------------------------- Overview (FR-40, FR-51)
@@ -174,28 +165,37 @@ def instruments() -> None:
     st.caption(f"Client list version {t.get('version') or '-'}, risk config v{t.get('risk_version')}. Saved changes "
                "reach client bots within a minute. See an account's current spreads on its Live → Market watch. "
                "Crypto is not listed: the bot does not trade it.")
-    if st.button("Save changes", type="primary", icon=":material/save:", key="inst_save", disabled=not changed):
-        saved = []
-        if offered != offered_now:
-            if call(a.put, "/admin/instruments", {"symbols": offered}) is None:
-                return
-            saved.append("pairs offered to clients: " + (", ".join(offered) or "none"))
-        if caps or devs:
-            risk = call(a.get, "/configs/risk")
-            if not risk:
-                return
-            syms = {k: dict(v) for k, v in (risk["data"].get("symbols") or {}).items()}
-            for sym, cap in caps.items():
-                syms.setdefault(sym, {})["max_spread_points"] = cap
-            for sym, dev in devs.items():
-                syms.setdefault(sym, {})["deviation_points"] = dev
-            what = ([f"spread caps: {', '.join(caps)}"] if caps else []) + \
-                ([f"deviation: {', '.join(devs)}"] if devs else [])
-            version = _risk_update(a, {"symbols": syms}, "Instruments: " + "; ".join(what))
-            if version is None:
-                return
-            saved.append("; ".join(what) + f" (risk version {version})")
-        done("Saved " + "; ".join(saved) + ".")
+    # FR-54: a pair that trades (a strategy on it, or offered to clients) and loses its cap blocks its orders and
+    # switches a trading bot Off: that asks first
+    strategies = {i["symbol"]: i["strategies"] for i in rows}
+    uncapped = sorted(s for s, cap in caps.items() if cap is None and (strategies.get(s) or s in offered))
+    body = {"symbols": offered, "caps": caps, "deviations": devs, "base_risk_version": t.get("risk_version")}
+    if not confirming("inst_save"):
+        if st.button("Save changes", type="primary", icon=":material/save:", key="inst_save", disabled=not changed):
+            if uncapped:
+                ask_confirm("inst_save", **body)
+            else:
+                _save_instruments(a, body, offered != offered_now)
+    elif (parked := confirmed("inst_save", f"{', '.join(uncapped) or 'These pairs'}: without a spread cap every "
+                                           "order is blocked, and a bot in Approve or Auto goes Off.",
+                              "Confirm: save without the cap")) is not None:
+        _save_instruments(a, parked, parked["symbols"] != offered_now)
+
+
+def _save_instruments(a, body: dict, list_changed: bool) -> None:
+    """One request for everything the page changed: the API validates it all, then saves the client list and the
+    risk config's per-pair values together (both or neither) and asks the bot to reload once."""
+    res = call(a.put, "/admin/instruments", body)
+    if res is None:
+        return
+    reads.clear()
+    caps, devs = body.get("caps") or {}, body.get("deviations") or {}
+    saved = (["pairs offered to clients: " + (", ".join(body["symbols"]) or "none")] if list_changed else []) + \
+        ([f"spread caps: {', '.join(caps)}"] if caps else []) + ([f"deviation: {', '.join(devs)}"] if devs else [])
+    text = "Saved " + "; ".join(saved) + (f" (risk version {res['risk_version']})" if caps or devs else "")
+    if caps or devs:
+        done(*saved_note(text, res.get("reload")))
+    done(text + ".")
 
 
 # --------------------------------------------------------------------------- Users (FR-28, FR-51)

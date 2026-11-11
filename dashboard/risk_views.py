@@ -15,7 +15,7 @@ import pandas as pd
 import streamlit as st
 
 from dashboard import reads, tables, ui
-from dashboard.common import call, done, note, owner_api
+from dashboard.common import call, done, note, owner_api, saved_note
 
 HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 SCOPES = {"pair": "One count per pair, shared by the rule strategies (the first to fire takes the day)",
@@ -237,6 +237,11 @@ def _review(a, data: dict, new: dict, version: int) -> None:
             return
         st.dataframe(pd.DataFrame(changes), hide_index=True,
                      column_config={"setting": st.column_config.TextColumn(width="medium")})
+        gone = [k for k, v in (new.get("limits") or {}).items()
+                if v is None and (data.get("limits") or {}).get(k) is not None]
+        if gone:  # FR-54: said before the save, not found out from a bot that went Off
+            st.warning("Saving this switches a bot in Approve or Auto to Off: without " + ", ".join(gone) + " no "
+                       "order can be sized or checked.", icon=":material/warning:")
         comment = st.text_input("What changed and why (audit log)", key=f"rk_comment_{version}")
         if st.button(f"Save as risk version {version + 1}", type="primary", icon=":material/save:",
                      key="rk_save", disabled=invalid):
@@ -251,8 +256,8 @@ def _review(a, data: dict, new: dict, version: int) -> None:
             res = call(a.post, "/configs/risk", {"data": body, "comment": comment or "Risk & limits"})
             if res:
                 reads.clear()
-                done(f"Saved as risk version {res['version']} ({len(changes)} change(s)). The bots reload it; client "
-                     "bots within a minute.")
+                done(*saved_note(f"Saved as risk version {res['version']} ({len(changes)} change(s)); client bots "
+                                 "load it within a minute", res.get("reload")))
 
 
 def risk_limits() -> None:
