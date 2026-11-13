@@ -150,6 +150,7 @@ class Timers:
     account: float = 0.0
     access: float = 0.0
     configs: float = 0.0
+    terminal: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -210,6 +211,9 @@ class Engine(AnalysisMixin, AiMixin):
         self._retries: dict[tuple[int, str], Retry] = {}
         self._managing: dict | None = None  # the bot's open trades it manages: {positions, next_time_exit}
         self._managed: dict[int, Managed] = {}  # position ticket -> its live management state (FR-56)
+        # wall time since the MT5 terminal could not be read after a reconnect (FR-58): the mode is kept, no new
+        # entries are taken, and it is read again every 5 s until it answers or connection_grace_seconds pass
+        self._terminal_unchecked_since: float | None = None
         # (strategy, symbol) -> (wall time read, the ATR of the strategy timeframe as known at any moment)
         self._atr_asof: dict[tuple[str, str], tuple[float, AtrAsOf | None]] = {}
         self._cfg_seen: dict[str, int] = {}  # the active config versions last looked at (refresh_configs)
@@ -529,7 +533,10 @@ class Engine(AnalysisMixin, AiMixin):
         self.refresh_account(now)
         self.check_limits()
         self.check_spreads(now)
-        if not self.infra_down:  # Redis/Postgres just failed: no new entries until they answer again
+        self.recheck_terminal()
+        # Redis/Postgres just failed, or the terminal has not answered since a reconnect: no new entries until
+        # they answer again
+        if not self.infra_down and self._terminal_unchecked_since is None:
             self.collect_signals(now)
             self.check_ai_entries(now)
         self.paper.update(now)
@@ -1067,6 +1074,9 @@ class Engine(AnalysisMixin, AiMixin):
         a Yes on a request made before a brake switched the pair off), the account's instruments, a spread pause,
         the price of NOW against the signal (drift), then the full risk check and the size. The size uses the
         volatility ratio on every path, so a Yes sends the size its request showed."""
+        if self._terminal_unchecked_since is not None:
+            return Entry(None, "the MT5 terminal has not answered since the reconnect; trying again",
+                         stage="market")
         if check_switch and not self.bus.is_enabled(signal.strategy, signal.symbol):
             return Entry(None, f"{signal.strategy.replace('_', ' ')} {signal.symbol} was switched off since the "
                                "request", stage="market")
@@ -1786,16 +1796,20 @@ class Engine(AnalysisMixin, AiMixin):
     def _recheck_preconditions(self, why: str) -> str | None:
         """After a switch, a config reload or a reconnect: a trading mode whose preconditions no longer hold
         (risk settings missing for an enabled symbol, Algo Trading off) falls back to Off with the reason,
-        instead of every later signal being blocked silently."""
+        instead of every later signal being blocked silently. A terminal that cannot be READ (a passing IPC error
+        just after a reconnect) is not such a reason: the mode is kept and the terminal read again (FR-58)."""
         if not self.modes.trading:
             return None
-        problem = self._mode_precondition(self.modes.mode)
+        problem = self._mode_precondition(self.modes.mode, transient_ok=True)
         if problem:
             logger.warning("mode {} no longer allowed after {}: {}", self.modes.mode.value, why, problem)
             self.modes.force_off(f"{problem} (after {why})")
         return problem
 
-    def _mode_precondition(self, to: Mode) -> str | None:
+    def _mode_precondition(self, to: Mode, transient_ok: bool = False) -> str | None:
+        """Why the mode `to` may not be used now, else None. A change you ask for is strict: a terminal that
+        cannot be read refuses it. With `transient_ok` (re-checking a mode already chosen) an unreadable terminal
+        only starts the re-check of recheck_terminal(); a terminal that answers "Algo Trading off" is a reason."""
         if not self.client.connected:
             return "MT5 is not connected"
         if to in (Mode.APPROVE, Mode.AUTO):
@@ -1804,11 +1818,46 @@ class Engine(AnalysisMixin, AiMixin):
                 return "risk settings not set by the administrator: " + ", ".join(missing)
             try:
                 term = self.client.terminal_info()
-                if not term.trade_allowed:
-                    return "Algo Trading is disabled in the MT5 terminal"
             except Exception as e:
+                if transient_ok and self.risk_cfg.connection_grace_seconds:
+                    if self._terminal_unchecked_since is None:
+                        self._terminal_unchecked_since = self.wall()
+                        logger.warning("terminal check failed ({}): keeping mode {}, no new entries, reading it "
+                                       "again for up to {} s", e, to.value, self.risk_cfg.connection_grace_seconds)
+                    return None
                 return f"terminal check failed: {e}"
+            self._terminal_unchecked_since = None
+            if not term.trade_allowed:
+                return "Algo Trading is disabled in the MT5 terminal"
         return None
+
+    def recheck_terminal(self) -> None:
+        """While the terminal has not answered since a reconnect: read it again every 5 s. It answers: entries
+        resume (or, Algo Trading off, the bot falls back to Off); still silent after connection_grace_seconds:
+        Off, with the reason. It used to fall back to Off at the first failed read (4 Nov 2026)."""
+        since = self._terminal_unchecked_since
+        if since is None:
+            return
+        if not self.modes.trading:
+            self._terminal_unchecked_since = None
+            return
+        w = self.wall()
+        if w - self.t.terminal < 5:
+            return
+        self.t.terminal = w
+        grace = self.risk_cfg.connection_grace_seconds
+        try:
+            term = self.client.terminal_info()
+        except Exception as e:
+            if w - since >= grace:
+                self._terminal_unchecked_since = None
+                self.modes.force_off(f"the MT5 terminal could not be checked for more than {grace} s: {e}")
+            return
+        self._terminal_unchecked_since = None
+        if not term.trade_allowed:
+            self.modes.force_off("Algo Trading is disabled in the MT5 terminal (after reconnect)")
+            return
+        logger.info("terminal answers again after {:.0f} s: entries resume", w - since)
 
     # ------------------------------------------------------------------ snapshots / state
 

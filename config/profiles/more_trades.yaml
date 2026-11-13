@@ -1,0 +1,152 @@
+# Strategy and risk profile 'more_trades' (FR-58, owner decision 2026-11-13: as many trades as possible).
+# Made from active.yaml: only the seven strategy-pairs named in their evidence differ, and the
+# risk block changes how often the bot may trade, never how much it may lose (loss limits, risk %, spread
+# caps are refused in a profile). Strategies not named here (the scalpers) keep their settings.
+#   .venv/bin/python scripts/set_profile.py more_trades --dry-run   # what would change
+#   .venv/bin/python scripts/set_profile.py more_trades             # apply
+# Back: scripts/set_profile.py active, then on Risk & limits: trades per pair per day 1 (shared per pair),
+# 1 open trade per pair, 4 in total, news pause 30 / 30 min, infra grace 0 s, and your earlier drift cap.
+name: more_trades
+description: 'The owner''s choice of 2026-11-13 (FR-58): as many trades as possible. The active profile with looser filters
+  on seven strategy-pairs and looser trade caps. In the lab (2023-2026, in-sample) the changed pairs trade about 970 times
+  a year instead of about 570, at a lower average R (four of them below zero). Not tested out of sample; no pair holds
+  up in the lab of 2026-11-05.'
+keep_others: true
+risk:
+  trades_per_day_scope: strategy_pair
+  max_trades_per_symbol_per_day: 3
+  limits.max_open_trades_per_symbol: 2
+  limits.max_open_trades_total: 8
+  max_entry_drift_points: null
+  infra_grace_seconds: 120
+  news.minutes_before: 15
+  news.minutes_after: 15
+strategies:
+  order_block:
+    EURUSD:
+      params:
+        confirm: touch
+        displacement_atr: 1.2
+        exit.rr: 3.0
+        max_zone_age_bars: 96
+        session.end_utc: '12:00'
+        session.start_utc: 07:00
+        trend_filter: ema
+      evidence: 'EURUSD: active setting, 2023-01-02 to 2026-10-16 417 trades (2.1/week) avg +0.026R, sum +10.9R; holdout
+        year 103 trades +16.6R (in-sample choice, not an independent test)'
+    GBPUSD:
+      params:
+        confirm: touch
+        displacement_atr: 1.2
+        exit.min_stop_atr: 1.0
+        exit.rr: 1.5
+        max_zone_age_bars: 96
+        session.end_utc: '17:00'
+        session.start_utc: 07:00
+        trend_filter: ema
+      evidence: 'GBPUSD: more_trades (FR-58): session from 07:00 instead of 12:00; lab 2023-2026 in-sample 137/yr avg -0.090R
+        (active setting 71/yr avg +0.043R); more trades, a lower average; not an independent test'
+    USDJPY:
+      params:
+        confirm: touch
+        displacement_atr: 1.2
+        exit.min_stop_atr: 1.0
+        exit.rr: 3.0
+        max_zone_age_bars: 48
+        session.end_utc: '17:00'
+        session.start_utc: 07:00
+        trend_filter: none
+      evidence: 'USDJPY: more_trades (FR-58): impulse 1.2 ATR instead of 2.0; lab 2023-2026 in-sample 136/yr avg -0.119R
+        (active setting 30/yr avg +0.110R); more trades, a lower average; not an independent test'
+    XAUUSD:
+      params:
+        confirm: touch
+        displacement_atr: 1.2
+        exit.rr: 3.0
+        max_zone_age_bars: 48
+        session.end_utc: '17:00'
+        session.start_utc: 07:00
+        trend_filter: none
+      evidence: 'XAUUSD: active setting, 2023-01-02 to 2026-10-16 720 trades (3.6/week) avg +0.013R, sum +9.2R; holdout
+        year 182 trades +2.3R (in-sample choice, not an independent test)'
+  session_breakout:
+    EURUSD:
+      params:
+        buffer_atr: 0.0
+        entry_end_utc: '11:00'
+        max_range_atr: null
+        range_end_utc: 08:00
+        rr: 2.0
+        sl: range_mid
+        trend_filter: none
+        tz: Europe/London
+        htf_trend: none
+      evidence: 'EURUSD: more_trades (FR-58): no H1 trend filter; lab 2023-2026 in-sample 187/yr avg +0.003R (active setting
+        133/yr avg +0.038R); more trades, a lower average; not an independent test'
+    USDJPY:
+      params:
+        buffer_atr: 0.0
+        entry_end_utc: '11:00'
+        max_range_atr: null
+        range_end_utc: 07:00
+        rr: 2.0
+        sl: range_mid
+        trend_filter: none
+        htf_trend: none
+      evidence: 'USDJPY: more_trades (FR-58): no H1 trend filter; lab 2023-2026 in-sample 161/yr avg +0.019R (active setting
+        120/yr avg +0.027R); more trades, a lower average; not an independent test'
+    XAUUSD:
+      params:
+        buffer_atr: 0.0
+        entry_end_utc: '11:00'
+        max_range_atr: null
+        range_end_utc: 06:00
+        rr: 2.0
+        sl: atr
+        trend_filter: none
+        htf_trend: none
+      evidence: 'XAUUSD: more_trades (FR-58): no H1 trend filter; lab 2023-2026 in-sample 191/yr avg +0.020R (active setting
+        136/yr avg +0.066R); more trades, a lower average; not an independent test'
+  supply_demand:
+    XAUUSD:
+      params:
+        base_max_range_atr: 1.0
+        confirm: rejection
+        displacement_atr: 1.2
+        exit.rr: 3.0
+        session.end_utc: '17:00'
+        session.start_utc: 07:00
+        trend_filter: none
+      evidence: 'XAUUSD: active setting, 2023-01-02 to 2026-10-16 415 trades (2.1/week) avg +0.015R, sum +6.1R; holdout
+        year 107 trades +3.4R (in-sample choice, not an independent test)'
+  volume_profile:
+    GBPUSD:
+      params:
+        breakout_volume_mult: 0.0
+        exit.rr: 1.5
+        poc_trend: none
+        profile_end_utc: 00:00
+        profile_start_utc: 00:00
+        session.end_utc: '17:00'
+        session.start_utc: 07:00
+        setups:
+        - breakout
+        - va_reversal
+        - poc_bounce
+      evidence: 'GBPUSD: more_trades (FR-58): adds the value-area reversal setup; lab 2023-2026 in-sample 89/yr avg -0.038R
+        (active setting 45/yr avg +0.068R); more trades, a lower average; not an independent test'
+    XAUUSD:
+      params:
+        breakout_volume_mult: 0.0
+        exit.rr: 1.5
+        poc_trend: none
+        profile_end_utc: 00:00
+        profile_start_utc: 00:00
+        session.end_utc: '17:00'
+        session.start_utc: 07:00
+        setups:
+        - breakout
+        - va_reversal
+        - poc_bounce
+      evidence: 'XAUUSD: more_trades (FR-58): adds the value-area reversal setup; lab 2023-2026 in-sample 67/yr avg -0.044R
+        (active setting 34/yr avg +0.171R); more trades, a lower average; not an independent test'

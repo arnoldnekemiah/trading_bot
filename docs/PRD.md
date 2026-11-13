@@ -671,6 +671,36 @@ Seven components, each a separate module with its own tests; IDs (FR-x) are for 
   (`/ai-scorecard`, `/scorecards/ai`) are removed; Analytics may be up to 60 s behind a trade that just closed.
   (d) Docs. The README's research verdicts and the header comments of five strategy YAML files say that the lab
   of 2026-11-05 supersedes them (no pair "holds up"); brake pauses are switched back on on the Strategies page.
+- FR-58 More trades (owner request 2026-11-13: "the bot is too uptight ... I need as many trades as possible").
+  (a) What the bot's own logs showed for 28 Oct to 11 Nov: it was in Approve or Auto only 15% of the time (about 52
+  hours; about 3 of the 55 weekday trading hours from 5 to 11 Nov), so most missed trades were missed because it was
+  not trading at all. When it ran, few signals were refused: one trade per pair per day shared by every strategy on
+  the pair, one open trade per pair, and an absolute entry-drift cap of about 20 points (a BTCUSD scalp refused after
+  a $1.91 move). In the lab trade lists, the caps chosen below take today's 645 trades a year to about 962 (+49%),
+  with the bot in Auto all day.
+  (b) Owner choices: the bot still boots in Off after every restart (asked and kept); the needless fall-backs to Off
+  stop; the caps are loosened a lot; the live pairs' filters are loosened; one set of settings for every account,
+  so a client's live account trades the same looser settings whenever its bot runs (its own risk % and the client
+  pair list still apply).
+  (c) A terminal that cannot be READ right after an MT5 reconnect (a passing IPC error) no longer switches the bot
+  to Off: the mode is kept, no new entries are taken, the terminal is read again every 5 s, and the bot falls back
+  to Off only after `connection_grace_seconds` without an answer. A terminal that answers "Algo Trading off" still
+  switches it Off at once, and your own switch to Approve or Auto is still refused while the terminal cannot be read.
+  (d) The preset `config/profiles/more_trades.yaml`, applied with `scripts/set_profile.py more_trades` (`--dry-run`
+  first prints each current value next to the new one, read from the database). Strategies: the active profile with
+  seven strategy-pairs loosened: session breakout on EURUSD, USDJPY and XAUUSD without the H1 trend filter, order
+  blocks on USDJPY at a 1.2 ATR impulse instead of 2.0 and on GBPUSD from 07:00 instead of 12:00, volume profile on
+  GBPUSD and XAUUSD with the value-area reversal setup. In the lab (2023-2026, in-sample) these pairs trade about
+  970 times a year instead of about 570, at a lower average R, four of them below zero. Risk: each strategy its own
+  daily count per pair (`trades_per_day_scope: strategy_pair`), 3 a day, 2 open trades per pair, 8 in total, no
+  absolute drift cap in points (the 0.3R rule stays), a 120 s grace for a database or Redis blip, news pause 15
+  minutes before and after instead of 30. Loss limits, the risk per trade, spread caps, SL/TP and the demo/live
+  guard are unchanged.
+  (e) Profiles gained two keys. `keep_others: true` leaves the strategies a profile does not name as they are
+  (without it they are switched off, as before, which would have switched off the scalpers). A `risk:` block of
+  dotted keys becomes one new risk version with only those values changed; a block naming a loss limit, the risk
+  per trade, the live default risk, the minimum-lot risk, the open-risk cap, the drawdown start or a spread cap is
+  refused and nothing is saved: those stay on the dashboard's Risk & limits page.
 
 ## Non-functional requirements
 

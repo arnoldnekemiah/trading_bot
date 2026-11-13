@@ -121,3 +121,74 @@ def test_an_mt5_error_inside_a_command_leaves_the_mode_to_the_connection_grace(e
     assert not ack.ok and "MT5 call failed" in ack.message
     assert env.repo.errors()[0].component == "mt5"
     assert env.engine.modes.mode is Mode.APPROVE
+
+
+# ------------------------------------------------------------------ a terminal that cannot be read after a reconnect
+# (FR-58)
+
+
+def _auto(env, grace: int = 60):
+    env.complete_risk(connection_grace_seconds=grace)  # the fixture's grace is 0: fall back at once, as before
+    assert env.engine.handle_command(cmd("set_mode", mode="auto")).ok
+    return env.engine
+
+
+def _terminal_fails(env, monkeypatch, fail: list):
+    real = env.client.terminal_info
+
+    def terminal_info():
+        if fail and fail[0]:
+            raise AdapterError("terminal_info returned None: (-10002, 'IPC recv failed')")
+        return real()
+
+    monkeypatch.setattr(env.client, "terminal_info", terminal_info)
+
+
+def test_a_failed_terminal_read_after_a_reconnect_keeps_the_mode_and_takes_no_entries(env, monkeypatch):
+    """4 Nov 2026: one failed read right after a reconnect switched the bot to Off for the rest of the day."""
+    eng = _auto(env)
+    fail = [True]
+    _terminal_fails(env, monkeypatch, fail)
+    assert eng._recheck_preconditions("reconnect") is None
+    assert eng.modes.mode is Mode.AUTO and eng._terminal_unchecked_since is not None
+    env.tick()  # a candle closes: no entry while the terminal is unchecked
+    assert env.strat.fired == 0 and env.broker.sent == []
+    fail[0] = False  # it answers again
+    env.tick()
+    assert eng._terminal_unchecked_since is None and eng.modes.mode is Mode.AUTO
+    env.tick()
+    assert env.strat.fired == 1 and env.repo.open_trades("live")  # entries resumed
+
+
+def test_a_terminal_that_stays_silent_falls_back_to_off_after_the_grace(env, monkeypatch):
+    eng = _auto(env)
+    _terminal_fails(env, monkeypatch, [True])
+    eng._recheck_preconditions("reconnect")
+    for _ in range(9):  # 54 wall seconds: within the 60 s grace
+        env.tick(minutes=0, wall_s=6.0)
+    assert eng.modes.mode is Mode.AUTO
+    env.tick(minutes=0, wall_s=7.0)
+    assert eng.modes.mode is Mode.OFF
+    assert "could not be checked for more than 60 s" in env.bus.read_state()["off_reason"]["reason"]
+
+
+def test_algo_trading_off_still_falls_back_at_once(env, monkeypatch):
+    eng = _auto(env)
+    env.broker.algo_trading = False
+    assert "Algo Trading is disabled" in (eng._recheck_preconditions("reconnect") or "")
+    assert eng.modes.mode is Mode.OFF
+
+
+def test_your_own_switch_to_auto_is_still_refused_while_the_terminal_cannot_be_read(env, monkeypatch):
+    env.complete_risk()
+    _terminal_fails(env, monkeypatch, [True])
+    ack = env.engine.handle_command(cmd("set_mode", mode="auto"))
+    assert not ack.ok and "terminal check failed" in ack.message
+    assert env.engine.modes.mode is Mode.OFF and env.engine._terminal_unchecked_since is None
+
+
+def test_without_a_connection_grace_a_failed_read_falls_back_at_once(env, monkeypatch):
+    eng = _auto(env, grace=0)
+    _terminal_fails(env, monkeypatch, [True])
+    assert "terminal check failed" in (eng._recheck_preconditions("reconnect") or "")
+    assert eng.modes.mode is Mode.OFF

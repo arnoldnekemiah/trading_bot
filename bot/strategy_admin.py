@@ -104,9 +104,18 @@ def nest_params(dotted: dict) -> dict:
     return nested
 
 
+# A profile's `risk:` block may change how often the bot trades (FR-58), never how much it may lose or risk: these
+# stay with the dashboard's Risk & limits (the owner's values). A key is refused when it is one of these or under one.
+PROFILE_RISK_REFUSED = ("limits.risk_per_trade_pct", "limits.max_daily_loss_pct", "limits.max_drawdown_pct",
+                        "max_weekly_loss_pct", "live_default_risk_pct", "min_lot_max_risk_pct", "drawdown_peak_since",
+                        "max_open_risk_pct", "symbols", "version")
+
+
 def load_profile(path: Path) -> dict:
-    """A strategy profile (FR-37, written by research/profiles.py): {name, description, strategies: {strategy:
-    {symbol: {params, evidence}}}}. Refuses unknown strategies."""
+    """A strategy profile (FR-37, written by research/profiles.py, or by hand): {name, description, strategies:
+    {strategy: {symbol: {params, evidence}}}}, optionally `keep_others: true` (strategies it does not name keep
+    their settings) and a `risk:` block of dotted risk-config keys (FR-58). Refuses unknown strategies and any
+    `risk:` key that is a loss limit, a risk amount or a spread cap (PROFILE_RISK_REFUSED)."""
     import yaml
 
     if not path.exists():
@@ -115,17 +124,101 @@ def load_profile(path: Path) -> dict:
     unknown = sorted(set(data.get("strategies") or {}) - set(strategy_names()))
     if unknown:
         raise ConfigChangeRefused(f"{path}: unknown strategies {unknown}")
+    refused = [k for k in (data.get("risk") or {})
+               if any(k == r or k.startswith(r + ".") for r in PROFILE_RISK_REFUSED)]
+    if refused:
+        raise ConfigChangeRefused(f"{path}: a profile may not change {', '.join(sorted(refused))}: loss limits, risk "
+                                  "amounts and spread caps are set on the dashboard's Risk & limits page")
     return data
+
+
+def profile_risk(repo, profile: dict) -> tuple[dict, dict] | None:
+    """(the active risk config, the risk config with the profile's `risk:` block applied), both as plain data, or
+    None when the profile has no `risk:` block. The result is validated: an invalid value refuses the profile."""
+    block = profile.get("risk") or {}
+    if not block:
+        return None
+    from bot.config import deep_merge
+
+    active = repo.active_config("risk")
+    # normalised as every save does (defaults filled in), so the comparison shows only real differences
+    current = validate_config("risk", active[1]).model_dump() if active else load_risk_config().model_dump()
+    current.pop("version", None)
+    try:
+        new = validate_config("risk", deep_merge(current, nest_params(block))).model_dump()
+    except ValueError as e:
+        raise ConfigChangeRefused(f"invalid risk settings in profile {profile.get('name')}: {e}") from None
+    new.pop("version", None)
+    return current, new
+
+
+def _plan(profile: dict) -> dict[str, dict]:
+    """strategy -> {symbol: {params, evidence}} that the profile sets. With `keep_others` only the strategies it
+    names; without, every strategy (those it does not name get no instruments, as before). Crypto left out."""
+    wanted = profile.get("strategies") or {}
+    names = [n for n in strategy_names() if n in wanted] if profile.get("keep_others") else strategy_names()
+    return {name: {s: v for s, v in (wanted.get(name) or {}).items() if not is_crypto(s)} for name in names}
+
+
+def _flat(d: dict, prefix: str = "") -> dict:
+    out = {}
+    for k, v in (d or {}).items():
+        key = f"{prefix}{k}"
+        if isinstance(v, dict):
+            out.update(_flat(v, key + "."))
+        else:
+            out[key] = v
+    return out
+
+
+def profile_changes(repo, profile: dict, config_dir: Path | None = None) -> list[str]:
+    """What applying the profile would change, in plain lines, read from the active versions (the dry run's diff,
+    FR-58): pairs added or removed, each changed setting per pair (current -> new; "default" when a pair has no
+    value of its own), strategies left as they are or switched off, and each risk value. Saves nothing."""
+    lines = []
+    plan = _plan(profile)
+    for name in strategy_names():
+        _, data = active_or_seed(repo, name, config_dir)
+        now = sorted(str(s).upper() for s in data.get("symbols") or [])
+        if name not in plan:
+            lines.append(f"{name}: kept as it is ({', '.join(now) or 'no pairs'})")
+            continue
+        per_sym = plan[name]
+        new = sorted(per_sym)
+        if not new and not now:
+            continue
+        if not new:
+            lines.append(f"{name}: switched off (was {', '.join(now)})")
+            continue
+        added, removed = sorted(set(new) - set(now)), sorted(set(now) - set(new))
+        if added:
+            lines.append(f"{name}: adds {', '.join(added)}")
+        if removed:
+            lines.append(f"{name}: removes {', '.join(removed)}")
+        for s in new:
+            cur = _flat((data.get("overrides") or {}).get(s) or {})
+            want = _flat(nest_params(per_sym[s].get("params") or {}))
+            for k in sorted(set(cur) | set(want)):
+                a, b = cur.get(k, "default"), want.get(k, "default")
+                if a != b:
+                    lines.append(f"{name} {s}: {k} {a} -> {b}")
+    risk = profile_risk(repo, profile)
+    if risk is not None:
+        cur, new = (_flat(x) for x in risk)
+        for k in sorted(_flat(nest_params(profile.get("risk") or {}))):
+            a, b = cur.get(k, "default"), new.get(k)
+            lines.append(f"risk {k}: {a} -> {b}" + ("" if a != b else " (unchanged)"))
+    return lines
 
 
 def apply_profile(repo, profile: dict, *, actor: str = "owner", source: str = "cli",
                   config_dir: Path | None = None) -> dict[str, int]:
     """Every strategy gets exactly the profile's instruments and settings (a new config version each, with the
-    evidence in the comment); strategies the profile does not name are switched off (no instruments). Crypto pairs
-    in a profile are left out (never traded). All changes are checked first, so a refused one saves nothing.
-    Nothing here changes the mode or places orders."""
-    wanted = profile.get("strategies") or {}
-    plan = {name: {s: v for s, v in (wanted.get(name) or {}).items() if not is_crypto(s)} for name in strategy_names()}
+    evidence in the comment); strategies the profile does not name are switched off (no instruments), unless the
+    profile says `keep_others: true` (they keep their settings, FR-58). A `risk:` block becomes one new risk
+    version with only those values changed (FR-58). Crypto pairs in a profile are left out (never traded). All
+    changes are checked first, so a refused one saves nothing. Nothing here changes the mode or places orders."""
+    plan = _plan(profile)
     for name, per_sym in plan.items():  # validate everything before saving anything
         _, data = active_or_seed(repo, name, config_dir)
         trial = {**data, "symbols": sorted(per_sym), "overrides": {s: nest_params(v.get("params") or {})
@@ -134,6 +227,7 @@ def apply_profile(repo, profile: dict, *, actor: str = "owner", source: str = "c
             validate_config(name, trial)
         except ValueError as e:
             raise ConfigChangeRefused(f"invalid {name} settings in profile {profile.get('name')}: {e}") from None
+    risk_change = profile_risk(repo, profile)  # validated here too, before anything is saved
     active = repo.active_config("risk")
     risk: RiskConfig = validate_config("risk", active[1] if active else load_risk_config().model_dump())  # type: ignore[assignment]
     missing = sorted({s for per_sym in plan.values() for s in per_sym if risk.symbol(s).max_spread_points is None})
@@ -145,6 +239,10 @@ def apply_profile(repo, profile: dict, *, actor: str = "owner", source: str = "c
         note = f"profile {profile.get('name', '?')}" + "".join(f"; {v.get('evidence', '')}" for v in per_sym.values())
         versions[name], _ = set_symbols(repo, name, sorted(per_sym), actor=actor, source=source, note=note,
                                         overrides={s: nest_params(v.get("params") or {}) for s, v in per_sym.items()})
+    if risk_change is not None:
+        keys = sorted(_flat(nest_params(profile.get("risk") or {})))
+        versions["risk"] = repo.save_config("risk", risk_change[1], actor,
+                                            f"profile {profile.get('name', '?')}: {', '.join(keys)}")
     repo.audit(actor, source, "config_profile", {"profile": profile.get("name"), "versions": versions})
     return versions
 

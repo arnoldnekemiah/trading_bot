@@ -82,8 +82,27 @@ scripts/status.sh
      estimate, not a test.
    - `patient`: the lab's choice per pair below, about 2-3 trades a week.
 
-   `research/profiles.py` rebuilds both files in `config/profiles/` after a new lab run. The per-pair commands below
-   still work for single changes.
+   - `more_trades` (owner choice 2026-11-13, FR-58): as many trades as possible. The `active` settings with seven
+     strategy-pairs loosened (session breakout without the H1 trend filter; order blocks on USDJPY at a 1.2 ATR
+     impulse and on GBPUSD from 07:00; volume profile with its value-area reversal setup), plus looser trade caps:
+     each strategy its own count per pair, 3 a day, 2 open trades per pair, 8 in total, no absolute drift cap in
+     points, a 2-minute grace for a database or Redis blip, the news pause 15 minutes before and after. Your scalpers
+     and every other strategy it does not name stay as they are. In the lab the changed pairs trade about 970 times
+     a year instead of 570, at a lower average R (four of the seven below zero): this buys measurements on demo, not
+     an edge. It applies to every account, a client's live account too.
+
+```bash
+.venv/bin/python scripts/set_profile.py more_trades --dry-run   # every value that would change: now -> new
+.venv/bin/python scripts/set_profile.py more_trades             # apply (new versions; the bot reloads)
+```
+
+     Back: `scripts/set_profile.py active`, then on Risk & limits set trades per pair per day 1 (shared per pair),
+     1 open trade per pair, 4 in total, news pause 30 / 30 minutes, infra grace 0 s, and your earlier drift cap.
+     The biggest limit on trade count stays the hours the bot spends in Auto: a restart always comes back in Off and
+     waits for your Resume tap in Telegram.
+
+   `research/profiles.py` rebuilds `active` and `patient` in `config/profiles/` after a new lab run. The per-pair
+   commands below still work for single changes.
 
    **The patient set, pair by pair.** Was active before 2026-10-28: `session_breakout` on **XAUUSD** (Asian range until
    08:00 London, entry on the first close beyond it until 09:00 London) and `volume_profile` on **USDJPY**. To trade
